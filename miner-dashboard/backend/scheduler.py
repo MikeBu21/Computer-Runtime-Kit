@@ -5,6 +5,13 @@ import time
 import subprocess
 from datetime import datetime, timedelta
 
+# Ausgabe sofort ins Log, nicht erst wenn der Puffer voll ist.
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 MINER_FILE = 'miners.json'
 HA_DEVICES_FILE = 'ha_devices.json'
 GPIO_PINS_FILE = 'gpio_pins.json'
@@ -52,18 +59,59 @@ def now_str():
 
 
 def _parse_hhmm(raw):
-    """'HH:MM' → (hour, minute) oder None."""
+    """Uhrzeit → (Stunde, Minute).
+
+    Akzeptiert 06:00, 6:00, 6.00 und auch nur die Stunde (6 → 06:00).
+    """
     try:
-        s = str(raw or "").strip()
-        if len(s) < 4 or ":" not in s:
+        s = str(raw or "").strip().replace(".", ":")
+        if not s:
             return None
-        hh, mm = s.split(":", 1)
-        h, m = int(hh), int(mm)
+        if ":" in s:
+            hh, mm = s.split(":", 1)
+            h, m = int(hh), int(mm or 0)
+        else:
+            digits = "".join(ch for ch in s if ch.isdigit())
+            if not digits or len(digits) > 4:
+                return None
+            if len(digits) <= 2:
+                h, m = int(digits), 0
+            elif len(digits) == 3:
+                h, m = int(digits[0]), int(digits[1:])
+            else:
+                h, m = int(digits[:2]), int(digits[2:])
         if 0 <= h <= 23 and 0 <= m <= 59:
             return h, m
     except (TypeError, ValueError):
         pass
     return None
+
+
+def normalize_hhmm(raw):
+    """Lesbare HH:MM-Form, oder der Originaltext wenn keine Uhrzeit erkennbar ist."""
+    parsed = _parse_hhmm(raw)
+    if not parsed:
+        return str(raw or "").strip()
+    return f"{parsed[0]:02d}:{parsed[1]:02d}"
+
+
+def scheduled_action(pause_hhmm, resume_hhmm, now_dt):
+    """Gewünschter Zustand zur Uhrzeit: 'pause' oder 'resume'.
+
+    Liegt die Pause vor dem Resume, ist das Gerät dazwischen aus.
+    Liegt die Pause nach dem Resume (über Mitternacht), läuft es nur
+    zwischen Resume und Pause.
+    """
+    pause = _parse_hhmm(pause_hhmm)
+    resume = _parse_hhmm(resume_hhmm)
+    if not pause or not resume or now_dt is None or pause == resume:
+        return None
+    pause_min = pause[0] * 60 + pause[1]
+    resume_min = resume[0] * 60 + resume[1]
+    now_min = now_dt.hour * 60 + now_dt.minute
+    if pause_min < resume_min:
+        return "pause" if pause_min <= now_min < resume_min else "resume"
+    return "resume" if resume_min <= now_min < pause_min else "pause"
 
 
 def time_crossed(target_hhmm, prev_dt, now_dt):
@@ -186,13 +234,24 @@ def scheduler_loop():
             pw = miner.get('password')
 
             if miner.get('time_pause'):
+                sent = False
                 if time_crossed(miner.get('pause_time'), prev, now_dt) and should_send(ip, 'pause'):
                     print(f'⏸ Zeit erreicht für PAUSE bei {ip} ({miner.get("pause_time")})')
                     run_api(miner, 'pause')
-
+                    sent = True
                 if time_crossed(miner.get('resume_time'), prev, now_dt) and should_send(ip, 'resume'):
                     print(f'▶ Zeit erreicht für RESUME bei {ip} ({miner.get("resume_time")})')
                     run_api(miner, 'resume')
+                    sent = True
+                # Verpasster Termin (Neustart, falsches Format): jetzt den Zustand herstellen.
+                if not sent:
+                    want = scheduled_action(miner.get('pause_time'), miner.get('resume_time'), now_dt)
+                    if want == 'pause' and should_send(ip, 'pause'):
+                        print(f'⏸ Zeitplan holt PAUSE nach bei {ip} ({miner.get("pause_time")}–{miner.get("resume_time")})')
+                        run_api(miner, 'pause')
+                    elif want == 'resume' and should_send(ip, 'resume'):
+                        print(f'▶ Zeitplan holt RESUME nach bei {ip} ({miner.get("resume_time")}–{miner.get("pause_time")})')
+                        run_api(miner, 'resume')
 
             if miner.get('time_ths'):
                 if time_crossed(miner.get('low_time'), prev, now_dt) and should_send(ip, 'low'):
@@ -209,24 +268,46 @@ def scheduler_loop():
             entity_id = dev.get('entity_id')
             if not entity_id or not dev.get('time_pause'):
                 continue
+            sent = False
             if time_crossed(dev.get('pause_time'), prev, now_dt) and should_send(entity_id, 'pause'):
                 print(f'⏸ Zeit erreicht für AUS bei {entity_id}')
                 run_ha_action(entity_id, 'pause')
+                sent = True
             if time_crossed(dev.get('resume_time'), prev, now_dt) and should_send(entity_id, 'resume'):
                 print(f'▶ Zeit erreicht für EIN bei {entity_id}')
                 run_ha_action(entity_id, 'resume')
+                sent = True
+            if not sent:
+                want = scheduled_action(dev.get('pause_time'), dev.get('resume_time'), now_dt)
+                if want == 'pause' and should_send(entity_id, 'pause'):
+                    print(f'⏸ Zeitplan holt AUS nach bei {entity_id}')
+                    run_ha_action(entity_id, 'pause')
+                elif want == 'resume' and should_send(entity_id, 'resume'):
+                    print(f'▶ Zeitplan holt EIN nach bei {entity_id}')
+                    run_ha_action(entity_id, 'resume')
 
         for pin in gpio_pins:
             pin_no = pin.get('pin')
             if pin_no is None or not pin.get('time_pause'):
                 continue
             gid = str(pin.get('id') or f"gpio:{pin_no}")
+            sent = False
             if time_crossed(pin.get('pause_time'), prev, now_dt) and should_send(gid, 'pause'):
                 print(f'⏸ Zeit erreicht für GPIO AUS bei {gid}')
                 run_gpio_action(pin, 'pause')
+                sent = True
             if time_crossed(pin.get('resume_time'), prev, now_dt) and should_send(gid, 'resume'):
                 print(f'▶ Zeit erreicht für GPIO EIN bei {gid}')
                 run_gpio_action(pin, 'resume')
+                sent = True
+            if not sent:
+                want = scheduled_action(pin.get('pause_time'), pin.get('resume_time'), now_dt)
+                if want == 'pause' and should_send(gid, 'pause'):
+                    print(f'⏸ Zeitplan holt GPIO AUS nach bei {gid}')
+                    run_gpio_action(pin, 'pause')
+                elif want == 'resume' and should_send(gid, 'resume'):
+                    print(f'▶ Zeitplan holt GPIO EIN nach bei {gid}')
+                    run_gpio_action(pin, 'resume')
 
         _last_loop_at = now_dt
         time.sleep(30)

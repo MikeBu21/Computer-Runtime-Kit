@@ -14,6 +14,7 @@ from control_algorithm.consumption_history import (
     ARCHIVE_SCHEDULE_MINUTE,
     actual_base_consumption_kwh,
     archive_day_from_timeseries,
+    seed_today_consumption_history,
     build_consumption_forecast_display,
     build_day_record,
     corrected_base_consumption_for_anomaly,
@@ -165,6 +166,68 @@ class TestConsumptionHistory(unittest.TestCase):
             d = date.today().isoformat()
             self.assertTrue(archive_day_from_timeseries(tmp, d, samples, max_days=60))
             self.assertFalse(archive_day_from_timeseries(tmp, d, samples, max_days=60))
+
+    def test_archive_replaces_seeded_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = empty_history()
+            history["days"] = [
+                {
+                    "date": "2026-11-21",
+                    "seeded": True,
+                    "total_verbrauch_kwh": 1.0,
+                    "total_base_kwh": 1.0,
+                    "hourly_base_kwh": [0.0] * 16 + [0.2] * 8,
+                    "hourly_verbrauch_kwh": [0.0] * 16 + [0.2] * 8,
+                    "hourly_hydro_kwh": [0.0] * 24,
+                    "hourly_verbrauch_pct": [0.0] * 24,
+                    "hourly_base_pct": [0.0] * 24,
+                    "weekday": 5,
+                }
+            ]
+            save_history(tmp, history)
+            samples = [
+                {"m": 0, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 0.0},
+                {"m": 60, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 0.0},
+            ]
+            self.assertTrue(
+                archive_day_from_timeseries(tmp, "2026-11-21", samples, max_days=60)
+            )
+            day = load_history(tmp)["days"][0]
+            self.assertFalse(day.get("seeded"))
+            self.assertGreater(day["total_verbrauch_kwh"], 1.0)
+
+    def test_seed_does_not_replace_archived_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().isoformat()
+            history = empty_history()
+            history["days"] = [
+                {
+                    "date": today,
+                    "seeded": False,
+                    "total_verbrauch_kwh": 12.0,
+                    "total_base_kwh": 10.0,
+                    "hourly_base_kwh": [0.5] * 24,
+                    "hourly_verbrauch_kwh": [0.5] * 24,
+                    "hourly_hydro_kwh": [0.0] * 24,
+                    "hourly_verbrauch_pct": [1 / 24] * 24,
+                    "hourly_base_pct": [1 / 24] * 24,
+                    "weekday": date.today().weekday(),
+                }
+            ]
+            save_history(tmp, history)
+            samples = [
+                {"m": 0, "betrieb": 4.0, "miner_kw": 1.0},
+                {"m": 30, "betrieb": 4.0, "miner_kw": 1.0},
+            ]
+            with patch(
+                "energy_timeseries_24h.load_timeseries_state",
+                return_value={"date": today, "samples": samples},
+            ):
+                result = seed_today_consumption_history(tmp)
+            self.assertEqual(result.get("skipped"), "archived")
+            day = load_history(tmp)["days"][0]
+            self.assertFalse(day.get("seeded"))
+            self.assertEqual(day["total_base_kwh"], 10.0)
 
     def test_maybe_archive_daily_before_schedule(self):
         with tempfile.TemporaryDirectory() as tmp:

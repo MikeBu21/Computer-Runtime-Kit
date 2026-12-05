@@ -3181,7 +3181,7 @@ def _purchase_hold_above_sockel(
     live: Optional[Dict[str, Any]],
 ) -> bool:
     """Linearzukauf im Fenster oder Planungs-Halt, und der Ladestand liegt über dem Sockel."""
-    if not settings:
+    if not settings or settings.get("manual_off"):
         return False
     linear = _flag_on(settings.get("linear_zukauf"))
     planning = bool(settings.get("planning_hold"))
@@ -3928,8 +3928,15 @@ def _read_holding_retry(settings: Dict[str, Any], serial: int, address: int) -> 
     raise OSError(str(last or "Lesen fehlgeschlagen"))
 
 
-def _program_restore_rows(settings: Optional[Dict[str, Any]]) -> List[tuple]:
-    """Gespeicherte Programmziele. Ohne Snapshot nichts schreiben, insbesondere nicht SOC 20."""
+def _program_restore_rows(
+    settings: Optional[Dict[str, Any]],
+    keep_cloud_charge: bool = False,
+) -> List[tuple]:
+    """Gespeicherte Programmziele. Ohne Snapshot nichts schreiben, insbesondere nicht SOC 20.
+
+    keep_cloud_charge: Programm-Laden nicht auf den Snapshot-Nullwert setzen. Ein
+    Zwangsladen aus der Deye-App bleibt sonst nur wenige Sekunden an.
+    """
     if not settings:
         return []
     socs = _coerce_program_list(settings.get("program_soc"), highest=100)
@@ -3941,7 +3948,10 @@ def _program_restore_rows(settings: Optional[Dict[str, Any]]) -> List[tuple]:
     for index in range(PROGRAM_SLOTS):
         rows.append((REG_PROGRAM_POWER + index, f"Program {index + 1} Power", powers[index]))
         rows.append((REG_PROGRAM_SOC + index, f"Program {index + 1} SOC", socs[index]))
-        rows.append((REG_PROGRAM_CHARGE + index, f"Program {index + 1} Charging", charges[index]))
+        charge = int(charges[index])
+        if keep_cloud_charge and charge == 0:
+            continue
+        rows.append((REG_PROGRAM_CHARGE + index, f"Program {index + 1} Charging", charge))
     return rows
 
 
@@ -4120,7 +4130,11 @@ def _stopped_for_soc(
     live: Optional[Dict[str, Any]] = None,
     now: Optional[datetime] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Settings, wenn der Hold nicht schreiben darf. Nur eine echte Elektrikergrenze stoppt."""
+    """Settings, wenn der Hold nicht schreiben darf. Nur der Sockel stoppt.
+
+    Ein noch gesetztes soc_stop über dem Sockel bricht Planung und Linearzukauf
+    nicht ab. Sonst bleibt der Zukauf aus, obwohl der Ladestand im Fenster liegt.
+    """
     floor = _electrician_soc_limit(settings, now)
     soc = _live_soc(live)
     if floor is not None and soc is None:
@@ -4129,8 +4143,6 @@ def _stopped_for_soc(
     if floor is not None and soc is not None and soc <= float(floor):
         if settings.get("real_mode") or not settings.get("soc_stop"):
             return save_settings({"real_mode": False, "soc_stop": True})
-        return settings
-    if settings.get("soc_stop") and floor is not None:
         return settings
     return None
 
@@ -4161,7 +4173,9 @@ def apply_soc_gate(
             return save_settings({"real_mode": False, "soc_stop": True})
         return settings
     if settings.get("soc_stop"):
-        if _resume_ready(settings, live, now):
+        # Planung über dem Sockel, oder Linearzukauf noch im Fenster: der Stopp
+        # darf den Halt nicht festhalten, bevor der Sockel erreicht ist.
+        if _resume_ready(settings, live, now) or _linear_window_kw(settings, live, now) is not None:
             return save_settings({"soc_stop": False})
         if settings.get("real_mode") and _soc_limit_blocks(settings, live, now):
             return save_settings({"real_mode": False, "soc_stop": True})
@@ -4171,8 +4185,50 @@ def apply_soc_gate(
     return settings
 
 
-def _release_writes(item: Dict[str, Any], settings: Optional[Dict[str, Any]] = None) -> List[tuple]:
-    """Haltung einmal lösen: Elektrikerwerte, und die Programmziele nur aus dem Snapshot."""
+def _device_forces_grid_charge(
+    settings: Dict[str, Any],
+    serial: int,
+    item: Dict[str, Any],
+) -> bool:
+    """True, wenn der Wechselrichter gerade Netzladen oder Programm-Grid hat.
+
+    Das setzt die Deye-App als Zwangsladen. Nur oberhalb des Sockels und ohne
+    händisches BMS-Aus bleibt es stehen. Am Sockel und bei manuell aus schreibt
+    die Freigabe die Elektrikerwerte, auch Netzladen aus.
+    Ein Lesefehler lässt die Elektrikerwerte stehen.
+    """
+    if not serial or not (settings or {}).get("modbus_host"):
+        return False
+    host = settings.get("modbus_host") or ""
+    port = int(settings.get("modbus_port") or 0)
+    unit = int(settings.get("modbus_unit") or 1)
+    try:
+        enable = item.get("grid_charge_register")
+        if enable is not None:
+            word = int(read_solarman_span(host, port, unit, int(serial), int(enable), 1, timeout=1.5)[0]) & 0xFFFF
+            if word == 1:
+                return True
+        modes = read_solarman_span(
+            host, port, unit, int(serial), REG_PROGRAM_CHARGE, PROGRAM_SLOTS, timeout=1.5
+        )
+        for mode in modes:
+            if int(mode) & 0x3 in (1, 3):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _release_writes(
+    item: Dict[str, Any],
+    settings: Optional[Dict[str, Any]] = None,
+    keep_cloud_charge: bool = False,
+) -> List[tuple]:
+    """Haltung einmal lösen: Elektrikerwerte, und die Programmziele nur aus dem Snapshot.
+
+    keep_cloud_charge lässt Netzladen und Programm-Laden aus, wenn der Snapshot
+    dort 0 wäre. Sonst überschreibt das Ausschalten der Planung den Cloud-Befehl.
+    """
     if item.get("register") is None:
         return []
     idle_w = _idle_grid_w(settings)
@@ -4190,7 +4246,9 @@ def _release_writes(item: Dict[str, Any], settings: Optional[Dict[str, Any]] = N
     if current is not None:
         rows.append((int(current), "Battery Grid Charging Current", _install_grid_charge_a(settings)))
     if enable is not None:
-        rows.append((int(enable), "Battery Grid Charging", _install_grid_charge(settings)))
+        charge = _install_grid_charge(settings)
+        if not (keep_cloud_charge and charge == 0):
+            rows.append((int(enable), "Battery Grid Charging", charge))
     if item.get("max_discharge_register") is not None:
         rows.append((REG_MAX_CHARGE, "Battery Max Charging Current", _install_value(settings, "install_max_charge_a")))
         rows.append(
@@ -4226,7 +4284,7 @@ def _release_writes(item: Dict[str, Any], settings: Optional[Dict[str, Any]] = N
     schedule = item.get("time_of_use_register")
     if schedule is not None:
         rows.append((int(schedule), "Time of Use", _install_time_of_use(settings)))
-        rows.extend(_program_restore_rows(settings))
+        rows.extend(_program_restore_rows(settings, keep_cloud_charge=keep_cloud_charge))
     return rows
 
 
@@ -4484,13 +4542,17 @@ def apply_write(
             _clear_release_pending(settings)
             return _write_result(False, "Aus. Es wird nichts geschrieben.")
         host = settings.get("modbus_host") or ""
-        writes = _release_writes(item, settings)
+        serial = int(link.get("serial") or 0) if link else 0
+        # Händisch aus und der Sockel schreiben die Elektrikerwerte vollständig zurück.
+        # Ein Cloud-Zwangsladen bleibt nur darüber und nur ohne manual_off stehen.
+        restore_electrician = bool(settings.get("manual_off")) or _soc_limit_blocks(settings, live)
+        keep_cloud = False if restore_electrician else _device_forces_grid_charge(settings, serial, item)
+        writes = _release_writes(item, settings, keep_cloud_charge=keep_cloud)
         if not host or not writes:
             _needs_release = False
             _release_sent = True
             _clear_release_pending(settings)
             return _write_result(False, "Aus. Es wird nichts geschrieben.")
-        serial = int(link.get("serial") or 0) if link else 0
         peak_flags = _read_peak_flags(item, settings, serial)
         writes = writes + _release_flag_row(item, peak_flags, settings)
         soc_now = _live_soc(live)
@@ -4498,7 +4560,11 @@ def apply_write(
             soc_now is not None and float(soc_now) >= SOC_FULL
         ):
             # Freigabe darf Netzladen und Kappung nicht ausknipsen, solange der Zukauf gilt.
+            # Ein Soll von 0 kW darf die Rampe im Fenster nicht auf 0 ziehen.
             keep_w = int(round(float(settings.get("target_grid_kw") or 0) * 1000))
+            ramp_kw = _linear_window_kw(settings, live)
+            if ramp_kw is not None:
+                keep_w = max(keep_w, int(round(float(ramp_kw) * 1000)))
             _append_purchase_hold(writes, item, keep_w, peak_flags, settings, replace=True)
         flags_unread = item.get("grid_peak_enable_register") is not None and peak_flags is None
         with _lock:
@@ -4506,6 +4572,8 @@ def apply_write(
                 return _write_result(False, "Aus. Es wird nichts geschrieben.")
             _forget_confirmed()
             result = _send_verified(settings, serial, writes, _idle_grid_w(settings))
+            charge_addr = item.get("grid_charge_register")
+            charge_held = charge_addr is not None and _confirmed.get(int(charge_addr)) == 1
             _reset_hold(None, settings)
             _forget_confirmed()
             _last_write["at"] = time.monotonic()
@@ -4521,20 +4589,27 @@ def apply_write(
                 )
                 verified = False
             if verified:
-                ha_errors = _sync_ha_release(settings)
+                keep_charge = keep_cloud or (charge_held and _purchase_hold_above_sockel(settings, live))
+                ha_errors = _sync_ha_release(settings, keep_grid_charge=keep_charge)
                 if ha_errors:
+                    # Modbus ist bestätigt. Ein HA-Lesefehler startet die Freigabe
+                    # nicht neu, sonst wird der Cloud-Zwangsladebefehl im Takt gelöscht.
                     result = _write_result(
-                        False,
-                        (result.get("write_text") or "") + " Abweichung nach Rücklesen: " + "; ".join(ha_errors) + ".",
+                        True,
+                        (result.get("write_text") or "")
+                        + " Home Assistant nicht nachgezogen: "
+                        + "; ".join(ha_errors)
+                        + ". Modbus-Freigabe ist abgeschlossen.",
                         result.get("raw"),
                     )
-                    verified = False
             if verified:
                 _release_sent = True
                 _release_attempts = 0
                 _release_pause_until = 0.0
                 _needs_release = False
-                if settings.get("soc_stop") or _soc_limit_blocks(settings, live):
+                if _soc_limit_blocks(settings, live) or (
+                    settings.get("soc_stop") and not _purchase_hold_above_sockel(settings, live)
+                ):
                     _soc_floor_released = True
                 _clear_release_block()
                 _clear_release_pending(settings)
@@ -4627,11 +4702,12 @@ def _ha_matches(entity: str, expected: str, current: str) -> bool:
         return False
 
 
-def _sync_ha_release(settings: Optional[Dict[str, Any]] = None) -> List[str]:
+def _sync_ha_release(settings: Optional[Dict[str, Any]] = None, keep_grid_charge: bool = False) -> List[str]:
     """Nach dem Ausschalten HA auf die Standeinstellung setzen und zurücklesen.
 
     Solar Sell folgt dem Elektriker-Soll. Mikrowechselrichter und Export-Abschaltung aus.
     Weicht der gelesene Zustand ab, kommt die Stelle in der Fehlerliste zurück.
+    keep_grid_charge: bestätigtes Modbus-Netzladen nicht per Home Assistant ausknipsen.
     """
     try:
         from ha_device_control import ha_service, read_ha_entity_state
@@ -4641,7 +4717,8 @@ def _sync_ha_release(settings: Optional[Dict[str, Any]] = None) -> List[str]:
     work_name = "Export First" if _idle_work_mode(settings) == WORK_MODE_EXPORT_FIRST else "Zero Export To CT"
     pattern_name = "Battery First" if _idle_energy_pattern(settings) == ENERGY_PATTERN_BATTERY_FIRST else "Load First"
     solar_service = "turn_on" if _install_solar_sell(settings) else "turn_off"
-    charge_service = "turn_on" if _install_grid_charge(settings) else "turn_off"
+    charge_on = _install_grid_charge(settings) or keep_grid_charge
+    charge_service = "turn_on" if charge_on else "turn_off"
     micro_service = "turn_on" if _install_microinverter(settings) else "turn_off"
     cutoff_service = "turn_on" if _flag_pref(settings, "install_export_cutoff", False) else "turn_off"
     # Entity-IDs folgen der Logger-IP aus Energie / Netzbezug. Punkte werden Unterstriche.
@@ -4810,8 +4887,8 @@ def apply_planning_hold(
 
     Nur bei eingeschaltetem Schalter. Aus schreibt keinen Zukauf. Hielt die Planung
     vorher einen Wert, wird er freigegeben. Der Rest der letzten Tage (0,02 kW) zählt nicht.
-    Nach einem SOC-Stopp bleibt der Schalter an; geschrieben wird erst wieder, wenn
-    der Ladestand über der SoC-Grenze des gerade geltenden Elektriker-Fensters liegt.
+    Liegt der Ladestand über dem Sockel, startet der Zukauf auch dann, wenn soc_stop
+    vom letzten Sockel noch gesetzt ist. Auf oder unter dem Sockel bleibt der Stopp.
     """
     if settings is None:
         settings = load_settings()
@@ -4834,7 +4911,8 @@ def apply_planning_hold(
                 return save_settings({"planning_hold": False})
             return settings
         if holding:
-            # Planung aus: Registerschreiben aus, Freigabe schreibt die gespeicherten Elektrikerwerte zurück.
+            # Planung aus, auch händisch: Schreiben aus. Die Freigabe stellt Elektrikerwerte
+            # zurück, lässt ein erkanntes Cloud-Zwangsladen aber stehen.
             return save_settings({"real_mode": False, "planning_hold": False})
         return settings
     _manual_write_hold = False
@@ -4852,13 +4930,17 @@ def apply_planning_hold(
     stopped = _stopped_for_soc(settings, live, now)
     if stopped is not None:
         return stopped
+    updates: Dict[str, Any] = {"real_mode": True, "target_grid_kw": kw, "planning_hold": True}
+    if settings.get("soc_stop"):
+        updates["soc_stop"] = False
     if (
         holding
         and settings.get("real_mode")
+        and not settings.get("soc_stop")
         and abs(float(settings.get("target_grid_kw") or 0) - kw) < 0.01
     ):
         return settings
-    return save_settings({"real_mode": True, "target_grid_kw": kw, "planning_hold": True})
+    return save_settings(updates)
 
 
 def apply_community_hold(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -5050,11 +5132,26 @@ def netzbezug_soc_rampe_kw(
     return round(peak_w * fraction / 1000.0, 2)
 
 
+def _linear_window_kw(
+    settings: Optional[Dict[str, Any]],
+    live: Optional[Dict[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> Optional[float]:
+    """Rampen-Soll, solange der Schalter an ist und der Ladestand im Fenster liegt."""
+    if not settings or not _flag_on(settings.get("linear_zukauf")):
+        return None
+    floor = _electrician_soc_limit(settings, now)
+    soc = _live_soc(live)
+    if floor is None or soc is None:
+        return None
+    return netzbezug_soc_rampe_kw(soc, floor, _gespeicherter_max_import_w(settings))
+
+
 def _grundverbrauch_floor_kw() -> Optional[float]:
     """Empfohlener Zukauf vom Grundverbrauchsrechner als Untergrenze in kW.
 
-    Fehlt der Wert, gibt es keine Untergrenze. Null ist gültig und hebt den
-    Linearzukauf nicht an.
+    Fehlt der Wert oder ist er 0, gibt es keine Untergrenze. 0 kW darf die
+    Rampe nicht auf 0 ziehen und hebt sie auch nicht an.
     """
     try:
         from grundverbrauch_rechner import recommended_import_kw
@@ -5065,9 +5162,12 @@ def _grundverbrauch_floor_kw() -> Optional[float]:
     try:
         if raw is None:
             return None
-        return round(max(0.0, float(raw)), 2)
+        kw = round(max(0.0, float(raw)), 2)
     except (TypeError, ValueError):
         return None
+    if kw < PLANNING_MIN_KW:
+        return None
+    return kw
 
 
 def _other_hold_active(settings: Dict[str, Any]) -> bool:
@@ -5123,15 +5223,20 @@ def apply_linear_zukauf(
             updates["real_mode"] = False
         return save_settings(updates)
     floor_kw = _grundverbrauch_floor_kw()
+    # Nur eine positive Empfehlung hebt die Rampe. 0 kW lässt sie stehen.
     if floor_kw is not None and floor_kw > kw:
         kw = floor_kw
+    updates: Dict[str, Any] = {"real_mode": True, "target_grid_kw": kw, "linear_hold": True}
+    if settings.get("soc_stop"):
+        updates["soc_stop"] = False
     if (
         holding
         and settings.get("real_mode")
+        and not settings.get("soc_stop")
         and abs(float(settings.get("target_grid_kw") or 0) - kw) < 0.01
     ):
         return settings
-    return save_settings({"real_mode": True, "target_grid_kw": kw, "linear_hold": True})
+    return save_settings(updates)
 
 
 def soll_netzbezug_kw(

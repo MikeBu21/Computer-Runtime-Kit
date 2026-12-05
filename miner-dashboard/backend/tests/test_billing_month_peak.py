@@ -109,11 +109,13 @@ class TestBillingMonthPeak(unittest.TestCase):
                 "hypothetical_kw": 6,
                 "tariff_eur_per_kw": 4.85,
             })
-            self.assertEqual(saved["peak_kw"], 2.89)
+            self.assertIsNone(saved["peak_kw"])
+            self.assertIsNone(saved["hypothetical_kw"])
             self.assertEqual(load_peak_entry(str(root))["tariff_eur_per_kw"], 4.85)
-            cleared = save_peak_entry(str(root), {"peak_kw": ""})
+            cleared = save_peak_entry(str(root), {"tariff_eur_per_kw": ""})
             self.assertIsNone(cleared["peak_kw"])
-            self.assertEqual(cleared["hypothetical_kw"], 6.0)
+            self.assertIsNone(cleared["hypothetical_kw"])
+            self.assertIsNone(cleared["tariff_eur_per_kw"])
 
 
 if __name__ == "__main__":

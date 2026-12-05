@@ -1362,6 +1362,7 @@ def save_zeitsteuerung():
         save_ha_devices,
     )
     from gpio_pins import pin_id as gpio_pin_id
+    from scheduler import normalize_hhmm
 
     with open(MINER_FILE) as f:
         miners = json.load(f)
@@ -1370,7 +1371,7 @@ def save_zeitsteuerung():
         miner['time_pause'] = f"time_pause_{ip}" in request.form
         miner['time_ths'] = f"time_ths_{ip}" in request.form
         for key in ['pause_time', 'resume_time', 'low_time', 'high_time']:
-            miner[key] = request.form.get(f"{key}_{ip}", '')
+            miner[key] = normalize_hhmm(request.form.get(f"{key}_{ip}", ''))
     with open(MINER_FILE, 'w') as f:
         json.dump(miners, f, indent=2)
 
@@ -1379,7 +1380,7 @@ def save_zeitsteuerung():
         eid = dev['entity_id']
         dev['time_pause'] = f"time_pause_{eid}" in request.form
         for key in ['pause_time', 'resume_time']:
-            dev[key] = request.form.get(f"{key}_{eid}", '')
+            dev[key] = normalize_hhmm(request.form.get(f"{key}_{eid}", ''))
     save_ha_devices(ha_devices)
 
     gpio_pins = load_gpio_pins_raw()
@@ -1391,7 +1392,7 @@ def save_zeitsteuerung():
         pin['id'] = gid
         pin['time_pause'] = f"time_pause_{gid}" in request.form
         for key in ['pause_time', 'resume_time']:
-            pin[key] = request.form.get(f"{key}_{gid}", '')
+            pin[key] = normalize_hhmm(request.form.get(f"{key}_{gid}", ''))
     save_gpio_pins(gpio_pins)
     return redirect('/zeitsteuerung')
 
@@ -2356,12 +2357,9 @@ def _dashboard_monatsspitze():
     entry = entry if isinstance(entry, dict) else {}
     calculated = measured.get("peak_kw")
     calculated_hypo = uncovered.get("peak_kw")
-    peak_kw = entry.get("peak_kw")
-    if not isinstance(peak_kw, (int, float)):
-        peak_kw = calculated if isinstance(calculated, (int, float)) else None
-    hypo_kw = entry.get("hypothetical_kw")
-    if not isinstance(hypo_kw, (int, float)):
-        hypo_kw = calculated_hypo if isinstance(calculated_hypo, (int, float)) else None
+    # Nur die Rechnung aus _highest_quarter. Eine gespeicherte Eingabe gilt nicht.
+    peak_kw = calculated if isinstance(calculated, (int, float)) else None
+    hypo_kw = calculated_hypo if isinstance(calculated_hypo, (int, float)) else None
     tariff = entry.get("tariff_eur_per_kw")
     if not isinstance(tariff, (int, float)):
         tariff = None
@@ -2373,13 +2371,13 @@ def _dashboard_monatsspitze():
         money = {}
     return {
         "peak_kw": peak_kw,
-        "peak_kw_calculated": calculated if isinstance(calculated, (int, float)) else None,
-        "peak_overridden": isinstance(entry.get("peak_kw"), (int, float)),
+        "peak_kw_calculated": peak_kw,
+        "peak_overridden": False,
         "text": _kw_text(peak_kw),
         "label": str(measured.get("label") or ""),
         "hypothetical_kw": hypo_kw,
-        "hypothetical_kw_calculated": calculated_hypo if isinstance(calculated_hypo, (int, float)) else None,
-        "hypothetical_overridden": isinstance(entry.get("hypothetical_kw"), (int, float)),
+        "hypothetical_kw_calculated": hypo_kw,
+        "hypothetical_overridden": False,
         "hypothetical_text": _kw_text(hypo_kw),
         "hypothetical_label": str(uncovered.get("label") or ""),
         "tariff_eur_per_kw": tariff,
@@ -2429,24 +2427,8 @@ def api_monatsspitze():
     if not isinstance(payload, dict):
         return jsonify({"ok": False, "error": "Ungültige Anfrage"}), 400
     updates = {}
-    for key in ("peak_kw", "hypothetical_kw", "tariff_eur_per_kw"):
-        if key in payload:
-            updates[key] = payload.get(key)
-    current = _dashboard_monatsspitze()
-
-    def _same_as_calculated(raw, calculated):
-        if raw is None or raw == "" or not isinstance(calculated, (int, float)):
-            return False
-        try:
-            value = float(str(raw).replace(",", "."))
-        except (TypeError, ValueError):
-            return False
-        return abs(value - float(calculated)) < 0.005
-
-    if _same_as_calculated(updates.get("peak_kw"), current.get("peak_kw_calculated")):
-        updates["peak_kw"] = None
-    if _same_as_calculated(updates.get("hypothetical_kw"), current.get("hypothetical_kw_calculated")):
-        updates["hypothetical_kw"] = None
+    if "tariff_eur_per_kw" in payload:
+        updates["tariff_eur_per_kw"] = payload.get("tariff_eur_per_kw")
     try:
         save_peak_entry(os.path.dirname(__file__), updates)
     except ValueError as exc:

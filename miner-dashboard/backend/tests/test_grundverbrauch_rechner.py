@@ -207,6 +207,37 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(report["base_history"][0]["date"], "2026-08-01")
         self.assertNotIn("pv_kwh", report["base_history"][0])
 
+    def test_partial_seeded_day_stays_on_the_year_curve(self):
+        hourly = [0.0] * 16 + [0.11, 0.13] + [0.12] * 6
+        report = build_report_from_parts(
+            [
+                {
+                    "date": "2026-11-08",
+                    "base_hourly": hourly,
+                    "hydro_hourly": [0.0] * 24,
+                    "pv_hourly": None,
+                    "seeded": True,
+                }
+            ],
+            [],
+            {},
+            efficiency=0.95,
+            today=date(2026, 11, 9),
+        )
+        row = report["base_history"][0]
+        self.assertEqual(row["date"], "2026-11-08")
+        self.assertTrue(row["partial"])
+        self.assertEqual(row["base_kwh"], 0.24)
+        self.assertEqual(report["days_used"], 0)
+        story = describe_history(
+            report["base_history"] + [{"date": "2026-11-07", "base_kwh": 10.0}],
+            date(2026, 11, 9),
+        )
+        self.assertEqual(story["year"][1]["base_kwh"], 0.24)
+        self.assertTrue(story["year"][1]["partial"])
+        self.assertEqual(story["highlights"]["quietest"]["base_kwh"], 10.0)
+        self.assertEqual(story["highlights"]["quietest"]["date"], "2026-11-07")
+
 
 class LockTests(unittest.TestCase):
     def test_weekly_follows_raw_inside_same_week(self):

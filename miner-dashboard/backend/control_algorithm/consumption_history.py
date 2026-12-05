@@ -322,23 +322,43 @@ def trim_fifo(history: Dict[str, Any], max_days: int) -> None:
         history["days"] = days[-max_days:]
 
 
+def _measured_base_hours(hourly: Any) -> int:
+    if not isinstance(hourly, list):
+        return 0
+    return sum(1 for value in hourly if float(value or 0) > 0.02)
+
+
+def _archive_should_replace(existing: Dict[str, Any], record: Dict[str, Any]) -> bool:
+    """Ein Schätzstand oder eine kürzere Messung weicht der volleren Tagesreihe."""
+    if existing.get("seeded"):
+        return True
+    return _measured_base_hours(record.get("hourly_base_kwh")) > _measured_base_hours(
+        existing.get("hourly_base_kwh")
+    )
+
+
 def archive_day_from_timeseries(
     base_dir: str,
     day_str: str,
     samples: List[Dict[str, Any]],
     max_days: Optional[int] = None,
 ) -> bool:
-    """Archiviert einen Tag (überspringt Duplikate)."""
+    """Archiviert einen Tag. Ein vorhandener Schätzstand wird durch die Messung ersetzt."""
     if not day_str or not samples:
-        return False
-    history = load_history(base_dir)
-    existing = {str(d.get("date")) for d in history.get("days") or []}
-    if day_str in existing:
         return False
     record = build_day_record(day_str, samples)
     if record["total_verbrauch_kwh"] <= 0:
         return False
-    history.setdefault("days", []).append(record)
+    record["seeded"] = False
+    history = load_history(base_dir)
+    days = list(history.get("days") or [])
+    existing = next((day for day in days if str(day.get("date")) == day_str), None)
+    if existing is not None and not _archive_should_replace(existing, record):
+        return False
+    if existing is not None:
+        days = [day for day in days if str(day.get("date")) != day_str]
+    days.append(record)
+    history["days"] = days
     history["days"].sort(key=lambda d: str(d.get("date", "")))
     if max_days is None:
         try:
@@ -397,10 +417,6 @@ def maybe_archive_daily_consumption(
             return False
 
     if not day_str or len(samples) < 2:
-        return False
-
-    history = load_history(base_dir)
-    if day_str in {str(d.get("date")) for d in history.get("days") or []}:
         return False
 
     stale = day_str < today
@@ -509,6 +525,19 @@ def seed_today_consumption_history(base_dir: str) -> Dict[str, Any]:
     record["seeded_at"] = datetime.now().isoformat(timespec="seconds")
 
     history = load_history(base_dir)
+    existing = next(
+        (day for day in (history.get("days") or []) if str(day.get("date")) == day_str),
+        None,
+    )
+    if existing is not None and not existing.get("seeded"):
+        return {
+            "ok": True,
+            "date": day_str,
+            "skipped": "archived",
+            "total_base_kwh": existing.get("total_base_kwh"),
+            "total_verbrauch_kwh": existing.get("total_verbrauch_kwh"),
+            "archived_days": len(history.get("days") or []),
+        }
     days = [d for d in (history.get("days") or []) if str(d.get("date")) != day_str]
     days.append(record)
     days.sort(key=lambda d: str(d.get("date", "")))

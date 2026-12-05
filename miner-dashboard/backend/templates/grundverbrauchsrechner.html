@@ -708,8 +708,10 @@
                 return row ? row.date : "";
               },
               label: function (item) {
-                if (item.parsed.y == null) return item.dataset.label;
-                return item.dataset.label + ": " + nf1.format(item.parsed.y) + " kWh";
+                if (item.parsed.y == null) return "keine Messung an diesem Tag";
+                const row = rows[item.dataIndex];
+                const partial = row && row.partial ? " (nur gemessene Stunden)" : "";
+                return item.dataset.label + ": " + nf1.format(item.parsed.y) + " kWh" + partial;
               }
             }
           }

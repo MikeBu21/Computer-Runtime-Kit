@@ -1069,6 +1069,11 @@
       outline: none;
       border-bottom-color: rgba(255, 193, 7, 0.85);
     }
+    .role-peak-field input[readonly] {
+      border-bottom-color: transparent;
+      cursor: default;
+      pointer-events: none;
+    }
     .role-peak-unit {
       color: var(--muted);
       font-weight: 700;
@@ -1285,7 +1290,7 @@
         <div class="role-sum-label">Monatsspitze</div>
         <div class="role-peak-inputs">
           <label class="role-peak-field">
-            <input id="monatsspitze_kw" type="text" inputmode="decimal" value="{{ monatsspitze.peak_kw if monatsspitze.peak_kw is not none else '' }}" aria-label="Monatsspitze in Kilowatt">
+            <input id="monatsspitze_kw" type="text" readonly tabindex="-1" value="{{ monatsspitze.peak_kw if monatsspitze.peak_kw is not none else '' }}" aria-label="Monatsspitze in Kilowatt, automatisch berechnet" title="Automatisch aus der höchsten Viertelstunde">
             <span class="role-peak-unit">kW</span>
           </label>
           <label class="role-peak-field">
@@ -1299,7 +1304,7 @@
       <div class="role-sum-card role-monatsspitze" id="monatsspitze_hypo_box">
         <div class="role-sum-label">Hypothetische Monatsspitze</div>
         <label class="role-peak-field">
-          <input id="monatsspitze_hypo_kw" type="text" inputmode="decimal" value="{{ monatsspitze.hypothetical_kw if monatsspitze.hypothetical_kw is not none else '' }}" aria-label="Hypothetische Monatsspitze in Kilowatt">
+          <input id="monatsspitze_hypo_kw" type="text" readonly tabindex="-1" value="{{ monatsspitze.hypothetical_kw if monatsspitze.hypothetical_kw is not none else '' }}" aria-label="Hypothetische Monatsspitze in Kilowatt, automatisch berechnet" title="Automatisch aus Verbrauch minus Erzeugung">
           <span class="role-peak-unit">kW</span>
         </label>
         <div class="role-peak-cost" id="monatsspitze_hypo_cost">{{ monatsspitze.hypothetical_cost_text or '—' }}</div>
@@ -3041,8 +3046,6 @@
       window.clearTimeout(peakSaveTimer);
       peakSaveTimer = window.setTimeout(() => {
         const body = {
-          peak_kw: parsePeakNumber(document.getElementById("monatsspitze_kw")?.value),
-          hypothetical_kw: parsePeakNumber(document.getElementById("monatsspitze_hypo_kw")?.value),
           tariff_eur_per_kw: parsePeakNumber(document.getElementById("monatsspitze_tariff")?.value),
         };
         fetch("/api/monatsspitze", {
@@ -3053,8 +3056,6 @@
           .then((response) => response.json())
           .then((data) => {
             if (!data || !data.ok || gen !== peakEditGen) return;
-            peakDirty.monatsspitze_kw = false;
-            peakDirty.monatsspitze_hypo_kw = false;
             peakDirty.monatsspitze_tariff = false;
             applyMonatsspitze(data);
           })
@@ -4152,7 +4153,7 @@
       initRecoveryButtons();
       bindEnergyLineNav();
       bindEnergyLineLegend();
-      ["monatsspitze_kw", "monatsspitze_hypo_kw", "monatsspitze_tariff"].forEach((id) => {
+      ["monatsspitze_tariff"].forEach((id) => {
         const el = document.getElementById(id);
         if (!el) return;
         el.addEventListener("input", () => {

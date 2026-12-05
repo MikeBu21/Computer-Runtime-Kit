@@ -320,6 +320,8 @@ def load_peak_entry(base_dir: str) -> Dict[str, Optional[float]]:
     if not isinstance(raw, dict):
         return dict(empty)
     for key in empty:
+        if key in ("peak_kw", "hypothetical_kw"):
+            continue
         empty[key] = _optional_entry(raw.get(key))
     return empty
 
@@ -339,19 +341,19 @@ def _optional_entry(raw: Any) -> Optional[float]:
 
 
 def save_peak_entry(base_dir: str, updates: Dict[str, Any]) -> Dict[str, Optional[float]]:
-    """Schreibt nur die mitgeschickten Felder. Leerer Wert löscht die Eingabe."""
+    """Speichert nur den Tarif. Die Monatsspitze kommt aus der Rechnung und wird hier nicht geschrieben."""
     entry = load_peak_entry(base_dir)
-    for key in ("peak_kw", "hypothetical_kw", "tariff_eur_per_kw"):
-        if key not in updates:
-            continue
-        raw = updates.get(key)
+    entry["peak_kw"] = None
+    entry["hypothetical_kw"] = None
+    if "tariff_eur_per_kw" in updates:
+        raw = updates.get("tariff_eur_per_kw")
         if raw is None or raw == "":
-            entry[key] = None
-            continue
-        parsed = _optional_entry(raw)
-        if parsed is None:
-            raise ValueError(f"Ungültiger Wert für {key}")
-        entry[key] = parsed
+            entry["tariff_eur_per_kw"] = None
+        else:
+            parsed = _optional_entry(raw)
+            if parsed is None:
+                raise ValueError("Ungültiger Wert für tariff_eur_per_kw")
+            entry["tariff_eur_per_kw"] = parsed
     path = _entry_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")

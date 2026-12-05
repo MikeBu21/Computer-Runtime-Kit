@@ -689,10 +689,13 @@ class SocWindowTests(unittest.TestCase):
         with mock.patch("energie_steuerung.load_settings", return_value={"algorithmische_planung": True}), mock.patch(
             "grundverbrauch_rechner.recommended_import_kw", return_value=1.2
         ), mock.patch.object(bms_seite, "save_settings", side_effect=remember) as save:
-            stayed = bms_seite.apply_planning_hold(blocked, {"soc_percent": 21})
-        self.assertTrue(stayed["soc_stop"])
-        self.assertFalse(stayed["real_mode"])
-        save.assert_not_called()
+            restarted = bms_seite.apply_planning_hold(blocked, {"soc_percent": 21})
+        self.assertFalse(restarted["soc_stop"])
+        self.assertTrue(restarted["real_mode"])
+        self.assertEqual(restarted["target_grid_kw"], 1.2)
+        save.assert_called_once_with(
+            {"real_mode": True, "target_grid_kw": 1.2, "planning_hold": True, "soc_stop": False}
+        )
 
         running = dict(base)
         running["real_mode"] = True
@@ -2220,9 +2223,11 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         bms_seite._release_sent = False
         with mock.patch.object(bms_seite, "resolve_ha_link", return_value=link), mock.patch.object(
             bms_seite, "_read_peak_flags", return_value=peak_flags
-        ), mock.patch.object(bms_seite, "_send_verified", side_effect=send), mock.patch.object(
-            bms_seite, "_sync_ha_release", return_value=[]
-        ), mock.patch.object(bms_seite, "_persist_release_flag"):
+        ), mock.patch.object(bms_seite, "_device_forces_grid_charge", return_value=False), mock.patch.object(
+            bms_seite, "_send_verified", side_effect=send
+        ), mock.patch.object(bms_seite, "_sync_ha_release", return_value=[]), mock.patch.object(
+            bms_seite, "_persist_release_flag"
+        ):
             bms_seite.apply_write(settings, {"target_grid_kw": 0}, live)
         return _by_addr(captured["writes"])
 
@@ -2245,6 +2250,349 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         )
         self.assertEqual(values[0x0082], 0)
         self.assertEqual(values[0x00B2] & (1 << bms_seite.GRID_PEAK_ENABLE_BIT), 0)
+
+
+class GridPurchaseSurvivesTests(unittest.TestCase):
+    """Zukauf vom 5.12.: über dem Fenster schreiben, im Fenster halten, am Sockel stoppen."""
+
+    def setUp(self):
+        _reset_hold(None)
+        bms_seite._confirmed.clear()
+        bms_seite._confirmed_at = 0.0
+        bms_seite._last_peak_flags = None
+        bms_seite._needs_release = False
+        bms_seite._release_sent = False
+        bms_seite._release_attempts = 0
+        bms_seite._release_pause_until = 0.0
+        bms_seite._soc_floor_released = False
+
+    def tearDown(self):
+        bms_seite._confirmed.clear()
+        bms_seite._last_peak_flags = None
+        bms_seite._needs_release = False
+        bms_seite._release_sent = False
+        _reset_hold(None)
+
+    def _settings(self, soc_stop=False, real_mode=False, target_kw=0.0):
+        return {
+            "inverter": "deye_hybrid",
+            "real_mode": real_mode,
+            "linear_zukauf": True,
+            "linear_hold": False,
+            "planning_hold": False,
+            "community_hold": False,
+            "exchange_hold": False,
+            "manual_off": False,
+            "soc_stop": soc_stop,
+            "release_pending": not real_mode,
+            "program_soc": [13] * 6,
+            "program_time": [0, 600, 1200, 1800, 2200, 2300],
+            "program_power": [20000] * 6,
+            "program_charging": [0] * 6,
+            "target_grid_kw": target_kw,
+            "install_peak_shaving": 0,
+            "install_grid_charge": 0,
+            "install_grid_charge_a": 70,
+            "install_max_import_w": 20000,
+            "idle_grid_w": 20,
+            "modbus_host": "10.0.0.10",
+            "modbus_port": 8899,
+            "modbus_unit": 1,
+            "logger_ip": "10.0.0.10",
+            "logger_serial": 5,
+            "known_entry_ids": [],
+        }
+
+    def _remember(self, settings):
+        def remember(updates):
+            merged = dict(settings)
+            merged.update(updates)
+            settings.clear()
+            settings.update(merged)
+            return merged
+
+        return remember
+
+    def _written(self, settings, live, peak_flags=0x2AEA):
+        written = []
+
+        def fake_write(*args, **_kwargs):
+            written.append((int(args[5]), int(args[6])))
+
+        def fake_read(*args, **_kwargs):
+            address = int(args[5])
+            for addr, value in reversed(written):
+                if addr == address:
+                    return value
+            return 0
+
+        link = {"lookup": "sg04lp3", "model": "SUN-12K-SG04LP3", "serial": 5}
+        with mock.patch.object(bms_seite, "resolve_ha_link", return_value=link), mock.patch.object(
+            bms_seite, "_read_peak_flags", return_value=peak_flags
+        ), mock.patch.object(bms_seite, "_persist_release_flag"), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ), mock.patch.object(bms_seite, "_device_forces_grid_charge", return_value=False), mock.patch.object(
+            bms_seite, "_sync_ha_release", return_value=[]
+        ), mock.patch(
+            "bms_seite.socket.create_connection", return_value=mock.Mock()
+        ), mock.patch.object(
+            bms_seite, "_write_on_sock", side_effect=fake_write
+        ), mock.patch.object(bms_seite, "_read_on_sock", side_effect=fake_read), mock.patch.object(
+            bms_seite.time, "sleep"
+        ):
+            result = bms_seite.apply_write(
+                settings, {"target_grid_kw": settings.get("target_grid_kw") or 0}, live
+            )
+        return written, result
+
+    def test_soc_30_recommendation_writes_grid_charge(self):
+        """Über dem Fenster schreibt die Empfehlung Netzladen, nicht die Freigabe mit 0x0082 = 0."""
+        settings = self._settings(soc_stop=True, real_mode=False, target_kw=18.0)
+        live = {"soc_percent": 30.0, "grid_kw": 0.0, "battery_kw": -4.0, "load_kw": 4.0}
+        with mock.patch(
+            "energie_steuerung.load_settings", return_value={"algorithmische_planung": True}
+        ), mock.patch(
+            "grundverbrauch_rechner.recommended_import_kw", return_value=3.0
+        ), mock.patch.object(bms_seite, "save_settings", side_effect=self._remember(settings)):
+            planned = bms_seite.apply_planning_hold(settings, live)
+            stayed = bms_seite.apply_linear_zukauf(planned, live)
+        self.assertTrue(stayed["real_mode"])
+        self.assertTrue(stayed["planning_hold"])
+        self.assertFalse(stayed["soc_stop"])
+        self.assertEqual(stayed["target_grid_kw"], 3.0)
+        self.assertFalse(stayed["linear_hold"])
+        written, result = self._written(stayed, live)
+        values = dict(written)
+        self.assertEqual(values[0x0082], 1)
+        self.assertGreater(values[0x0080], 0)
+        self.assertTrue(result["command_sent"])
+
+    def test_soc_20_holds_ramp_when_grundverbrauch_is_zero_and_soc_stop(self):
+        """Im Fenster 13–23 % bleibt die Rampe, auch bei Grundverbrauch 0 und gesetztem soc_stop."""
+        settings = self._settings(soc_stop=True, real_mode=False, target_kw=0.0)
+        live = {"soc_percent": 20.0, "grid_kw": 0.0, "battery_kw": -6.0, "load_kw": 6.0}
+        ramp = bms_seite.netzbezug_soc_rampe_kw(20, 13, 20000)
+        self.assertEqual(ramp, 6.0)
+        with mock.patch("grundverbrauch_rechner.recommended_import_kw", return_value=0):
+            self.assertIsNone(bms_seite._grundverbrauch_floor_kw())
+        with mock.patch.object(bms_seite, "_grundverbrauch_floor_kw", return_value=0.0), mock.patch.object(
+            bms_seite, "save_settings", side_effect=self._remember(settings)
+        ):
+            held = bms_seite.apply_linear_zukauf(settings, live)
+        self.assertTrue(held["real_mode"])
+        self.assertTrue(held["linear_hold"])
+        self.assertFalse(held["soc_stop"])
+        self.assertEqual(held["target_grid_kw"], ramp)
+        self.assertNotEqual(held["target_grid_kw"], 0)
+        written, result = self._written(held, live)
+        values = dict(written)
+        self.assertEqual(values[0x0082], 1)
+        self.assertGreater(values[0x0080], 0)
+        self.assertTrue(result["command_sent"])
+
+    def test_soc_13_stops(self):
+        """Am Programm-Sockel 13 % stoppt der Zukauf. Die Abschaltung selbst bleibt."""
+        settings = self._settings(soc_stop=False, real_mode=True, target_kw=6.0)
+        settings["linear_hold"] = True
+        live = {"soc_percent": 13.0, "grid_kw": 0.0, "battery_kw": -2.0, "load_kw": 2.0}
+        with mock.patch.object(bms_seite, "save_settings", side_effect=self._remember(settings)):
+            stopped = bms_seite.apply_soc_gate(settings, live)
+            released = bms_seite.apply_linear_zukauf(stopped, live)
+        self.assertFalse(stopped["real_mode"])
+        self.assertTrue(stopped["soc_stop"])
+        self.assertFalse(released["linear_hold"])
+        self.assertFalse(released["real_mode"])
+        self.assertNotEqual(released["target_grid_kw"], 20.0)
+        self.assertIsNone(bms_seite.netzbezug_soc_rampe_kw(13, 13, 20000))
+        bms_seite._needs_release = True
+        bms_seite._release_sent = False
+        released["release_pending"] = True
+        written, _result = self._written(released, live)
+        values = dict(written)
+        self.assertEqual(values[0x0082], 0)
+
+    def test_ha_read_error_does_not_clear_grid_charge_while_linear_holds(self):
+        """Unbekanntes HA-Rücklesen setzt 0x0082 nicht auf 0, solange der Linearzukauf gilt."""
+        settings = self._settings(soc_stop=True, real_mode=False, target_kw=6.0)
+        settings["linear_hold"] = True
+        live = {"soc_percent": 20.0, "grid_kw": 0.0, "battery_kw": -6.0, "load_kw": 6.0}
+        bms_seite._needs_release = True
+        bms_seite._release_sent = False
+        ha_error = "switch.10_0_0_10_battery_grid_charging: Soll off, gelesen unbekannt"
+        written = []
+
+        def fake_write(*args, **_kwargs):
+            written.append((int(args[5]), int(args[6])))
+
+        def fake_read(*args, **_kwargs):
+            address = int(args[5])
+            for addr, value in reversed(written):
+                if addr == address:
+                    return value
+            return 0
+
+        link = {"lookup": "sg04lp3", "model": "SUN-12K-SG04LP3", "serial": 5}
+        with mock.patch.object(bms_seite, "resolve_ha_link", return_value=link), mock.patch.object(
+            bms_seite, "_read_peak_flags", return_value=0x2AEA
+        ), mock.patch.object(bms_seite, "_persist_release_flag"), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ), mock.patch.object(bms_seite, "_device_forces_grid_charge", return_value=False), mock.patch.object(
+            bms_seite, "_sync_ha_release", return_value=[ha_error]
+        ), mock.patch("bms_seite.socket.create_connection", return_value=mock.Mock()), mock.patch.object(
+            bms_seite, "_write_on_sock", side_effect=fake_write
+        ), mock.patch.object(bms_seite, "_read_on_sock", side_effect=fake_read), mock.patch.object(
+            bms_seite.time, "sleep"
+        ):
+            first = bms_seite.apply_write(settings, {"target_grid_kw": 0}, live)
+            self.assertEqual(dict(written)[0x0082], 1)
+            self.assertTrue(first["command_sent"])
+            written.clear()
+            second = bms_seite.apply_write(settings, {"target_grid_kw": 0}, live)
+        self.assertNotIn(0x0082, {addr for addr, _value in written})
+        self.assertNotIn("0x0082", second.get("write_text") or "")
+        self.assertIn("nichts geschrieben", second.get("write_text") or "")
+
+
+class CloudForceChargeTests(unittest.TestCase):
+    """Deye-App-Zwangsladen bleibt, auch wenn Planung händisch aus geht."""
+
+    def setUp(self):
+        bms_seite._needs_release = False
+        bms_seite._release_sent = False
+        bms_seite._release_attempts = 0
+        bms_seite._release_pause_until = 0.0
+        bms_seite._soc_floor_released = False
+        _reset_hold(None)
+
+    def tearDown(self):
+        bms_seite._needs_release = False
+        bms_seite._release_sent = False
+        _reset_hold(None)
+
+    def _settings(self):
+        return {
+            "inverter": "deye_hybrid",
+            "real_mode": False,
+            "release_pending": True,
+            "soc_stop": True,
+            "linear_zukauf": False,
+            "linear_hold": False,
+            "planning_hold": False,
+            "community_hold": False,
+            "exchange_hold": False,
+            "manual_off": False,
+            "program_soc": [13] * 6,
+            "program_power": [20000] * 6,
+            "program_charging": [0, 0, 0, 0, 0, 0],
+            "install_grid_charge": 0,
+            "install_grid_charge_a": 70,
+            "target_grid_kw": 0.0,
+            "modbus_host": "10.0.0.10",
+            "modbus_port": 8899,
+            "modbus_unit": 1,
+            "logger_ip": "10.0.0.10",
+            "logger_serial": 5,
+            "known_entry_ids": [],
+        }
+
+    def _run(self, settings, live, *, cloud=False, ha_error=None, arm=True):
+        captured = []
+
+        def send(_settings, _serial, writes, _raw):
+            captured.append(list(writes))
+            return {"command_sent": True, "write_text": "Geschrieben und zurückgelesen: ok."}
+
+        link = {"lookup": "sg04lp3", "model": "SUN-12K-SG04LP3", "serial": 5}
+        if arm:
+            bms_seite._needs_release = True
+            bms_seite._release_sent = False
+        with mock.patch.object(bms_seite, "resolve_ha_link", return_value=link), mock.patch.object(
+            bms_seite, "_read_peak_flags", return_value=0x2AEA
+        ), mock.patch.object(bms_seite, "_device_forces_grid_charge", return_value=cloud), mock.patch.object(
+            bms_seite, "_send_verified", side_effect=send
+        ), mock.patch.object(
+            bms_seite, "_sync_ha_release", return_value=[ha_error] if ha_error else []
+        ), mock.patch.object(bms_seite, "_persist_release_flag"):
+            result = bms_seite.apply_write(settings, {"target_grid_kw": 0}, live)
+        return captured, result
+
+    def test_ha_read_error_ends_release_and_does_not_rewrite_grid_charge(self):
+        settings = self._settings()
+        live = {"soc_percent": 40.0, "grid_kw": 0.0, "battery_kw": 0.0, "load_kw": 1.0}
+        ha_error = "switch.10_0_0_10_battery_grid_charging: Soll off, gelesen unbekannt"
+        captured, first = self._run(settings, live, cloud=False, ha_error=ha_error)
+        self.assertTrue(first["command_sent"])
+        self.assertFalse(settings["release_pending"])
+        self.assertTrue(bms_seite._release_sent)
+        self.assertEqual(_by_addr(captured[0])[0x0082], 0)
+        again, second = self._run(settings, live, cloud=False, ha_error=ha_error, arm=False)
+        self.assertEqual(again, [])
+        self.assertIn("nichts geschrieben", second.get("write_text") or "")
+
+    def test_manual_planning_off_keeps_cloud_force_charge(self):
+        settings = self._settings()
+        settings["real_mode"] = True
+        settings["planning_hold"] = True
+        settings["release_pending"] = False
+
+        def remember(updates):
+            merged = dict(settings)
+            merged.update(updates)
+            settings.clear()
+            settings.update(merged)
+            return merged
+
+        with mock.patch(
+            "energie_steuerung.load_settings", return_value={"algorithmische_planung": False}
+        ), mock.patch.object(bms_seite, "save_settings", side_effect=remember):
+            stopped = bms_seite.apply_planning_hold(settings)
+        self.assertFalse(stopped["real_mode"])
+        self.assertFalse(stopped["planning_hold"])
+        stopped["release_pending"] = True
+        live = {"soc_percent": 40.0, "grid_kw": 1.0, "battery_kw": 2.0, "load_kw": 1.0}
+        captured, result = self._run(stopped, live, cloud=True)
+        self.assertTrue(result["command_sent"])
+        values = _by_addr(captured[0])
+        self.assertNotIn(0x0082, values)
+        for address in range(0x00AC, 0x00B2):
+            self.assertNotIn(address, values)
+
+    def test_own_purchase_hold_still_sets_grid_charge(self):
+        settings = self._settings()
+        settings["linear_zukauf"] = True
+        settings["linear_hold"] = True
+        settings["target_grid_kw"] = 6.0
+        settings["install_max_import_w"] = 20000
+        live = {"soc_percent": 20.0, "grid_kw": 0.0, "battery_kw": -6.0, "load_kw": 6.0}
+        captured, result = self._run(settings, live, cloud=True)
+        self.assertTrue(result["command_sent"])
+        self.assertEqual(_by_addr(captured[0])[0x0082], 1)
+
+    def test_manual_off_writes_electrician_grid_charge_off(self):
+        """BMS händisch aus: Netzladen und Programm-Laden gehen auf den Elektrikerstand, auch wenn sie gerade an sind."""
+        settings = self._settings()
+        settings["manual_off"] = True
+        settings["linear_zukauf"] = True
+        settings["install_max_import_w"] = 20000
+        live = {"soc_percent": 20.0, "grid_kw": 6.0, "battery_kw": 2.0, "load_kw": 1.0}
+        captured, result = self._run(settings, live, cloud=True)
+        self.assertTrue(result["command_sent"])
+        self.assertFalse(settings["release_pending"])
+        values = _by_addr(captured[0])
+        self.assertEqual(values[0x0082], 0)
+        self.assertEqual(values[0x00AC], 0)
+        self.assertEqual(values[0x00B1], 0)
+
+    def test_sockel_writes_electrician_grid_charge_off(self):
+        """Bei 13 % wird Netzladen aus geschrieben, auch wenn der Wechselrichter es gerade an hat."""
+        settings = self._settings()
+        live = {"soc_percent": 13.0, "grid_kw": 0.0, "battery_kw": 1.0, "load_kw": 1.0}
+        captured, result = self._run(settings, live, cloud=True)
+        self.assertTrue(result["command_sent"])
+        values = _by_addr(captured[0])
+        self.assertEqual(values[0x0082], 0)
+        self.assertEqual(values[0x00AC], 0)
+        self.assertEqual(values[0x00B1], 0)
 
 
 if __name__ == "__main__":

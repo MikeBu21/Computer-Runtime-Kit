@@ -11,7 +11,8 @@ Bewusst nicht verwendet, weil es von der Realität abweicht:
 - gemessener Netzbezug als Untergrenze
 - Monatsmittel-PV als Lückenfüller (energy_stats_30d ist kein Tagesarchiv)
 - lineare Hochrechnung der heutigen PV auf 24 Stunden
-- angebrochene Tage mit zu wenigen Messstunden
+- angebrochene Tage mit zu wenigen Messstunden im Zukauf.
+  Die Jahreskurve zeigt sie mit der gemessenen kWh, damit ein Ausfall kein Loch wird.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ import math
 import threading
 import time
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _lock = threading.Lock()
@@ -515,6 +517,52 @@ def _measured_hours(hourly: Sequence[float]) -> int:
     return sum(1 for value in hourly if value > 0.02)
 
 
+def _without_seed_tail(hourly: Sequence[float]) -> List[float]:
+    """Schneidet die angehängte Schätz-Gerade ab.
+
+    Der Schätzstand kopiert das Mittel der bisherigen Stunden in alle späteren
+    Stunden. Drei oder mehr gleiche Schlussstunden, die diesem Mittel gleichen,
+    sind diese Schätzung und keine Messung.
+    """
+    out = [float(value or 0) for value in hourly]
+    if len(out) < 4:
+        return out
+    last = out[-1]
+    if last <= 0.01:
+        return out
+    count = 1
+    while count < len(out) and abs(out[-1 - count] - last) <= 0.0002:
+        count += 1
+    if count < 3:
+        return out
+    prior = [value for value in out[:-count] if value > 0.01]
+    if not prior:
+        return out
+    average = sum(prior) / len(prior)
+    if abs(average - last) > max(0.02, abs(average) * 0.02):
+        return out
+    for index in range(len(out) - count, len(out)):
+        out[index] = 0.0
+    return out
+
+
+def _archived_day_record(base_dir: str, day: str) -> Optional[Dict[str, Any]]:
+    """Tagesdatei, falls die Rohmessung noch liegt."""
+    path = Path(base_dir) / "energy_monitor" / "energy_timeseries_days" / f"{day}.json"
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    samples = raw.get("samples") if isinstance(raw, dict) else None
+    if not isinstance(samples, list) or len(samples) < 2:
+        return None
+    from control_algorithm.consumption_history import build_day_record
+
+    return build_day_record(day, samples)
+
+
 def _clamp_step(prev: Optional[float], raw: float, rel: float, abs_kw: float) -> float:
     if prev is None or prev < 0.05:
         return round(max(0.0, raw), 3)
@@ -720,7 +768,9 @@ def build_report_from_parts(
     rated: List[Dict[str, Any]] = []
     series: List[Dict[str, Any]] = []
     base_days: List[Dict[str, Any]] = []
+    chart_days: List[Dict[str, Any]] = []
     skipped_incomplete = 0
+    partial_shown = 0
     hydro_positive = 0
 
     for day in days:
@@ -733,7 +783,15 @@ def build_report_from_parts(
         measured = _measured_hours(base_hourly)
         is_today = day_date == today
         complete = (not is_today) and measured >= MIN_HOURS and base_kwh > 0
-        if (not is_today) and base_kwh > 0 and not complete:
+        chart_hourly = base_hourly
+        chart_kwh = base_kwh
+        if day.get("seeded") and not complete and not is_today:
+            chart_hourly = _without_seed_tail(base_hourly)
+            chart_kwh = round(sum(chart_hourly), 4)
+        partial = (not is_today) and (not complete) and chart_kwh > 0
+        if partial:
+            partial_shown += 1
+        elif (not is_today) and base_kwh > 0 and not complete:
             skipped_incomplete += 1
         hydro_hourly = _hourly_or_zero(day.get("hydro_hourly"))
         hydro_kwh = round(sum(hydro_hourly), 4)
@@ -745,17 +803,27 @@ def build_report_from_parts(
         pv_kwh = round(sum(pv_hourly), 4) if pv_hourly is not None else None
 
         if complete:
-            base_days.append(
+            entry = {
+                "date": day_date,
+                "base_kwh": base_kwh,
+                "base_hourly": base_hourly,
+                "pv_kwh": pv_kwh,
+            }
+            base_days.append(entry)
+            chart_days.append(entry)
+        elif partial:
+            chart_days.append(
                 {
                     "date": day_date,
-                    "base_kwh": base_kwh,
-                    "base_hourly": base_hourly,
+                    "base_kwh": chart_kwh,
+                    "base_hourly": chart_hourly,
                     "pv_kwh": pv_kwh,
+                    "partial": True,
                 }
             )
         row: Dict[str, Any] = {
             "date": day_date.isoformat(),
-            "base_kwh": base_kwh if not is_today else None,
+            "base_kwh": (chart_kwh if partial else base_kwh) if not is_today else None,
             "pv_kwh": pv_kwh,
             "hydro_kwh": hydro_kwh if (complete or is_today) else None,
             "gap_kwh": None,
@@ -783,6 +851,7 @@ def build_report_from_parts(
 
     rated.sort(key=lambda r: r["date"])
     base_days.sort(key=lambda r: r["date"])
+    chart_days.sort(key=lambda r: r["date"])
     series.sort(key=lambda r: r["date"])
     rate_days = rated[-LOOKBACK_RATE:]
     raw_kw = None
@@ -904,6 +973,10 @@ def build_report_from_parts(
         notices.append(
             "Wasserkraft steht in den gespeicherten Tagen auf 0 kWh und wird nicht geschätzt."
         )
+    if partial_shown:
+        notices.append(
+            f"{partial_shown} Tage sind nur teilweise gemessen. Die Jahreskurve zeigt diese kWh, der Zukauf lässt sie aus."
+        )
     if skipped_incomplete:
         notices.append(
             f"{skipped_incomplete} unvollständige Tage (unter {MIN_HOURS} Stunden Grundverbrauch) zählen nicht mit."
@@ -983,7 +1056,7 @@ def build_report_from_parts(
             "week": _avg_base(base_days[-7:]),
             "month": _avg_base(base_days[-30:]),
         },
-        "base_history": _history_rows(base_days),
+        "base_history": _history_rows(chart_days),
         "series": [
             {
                 "date": row["date"][5:],
@@ -1023,6 +1096,8 @@ def _history_rows(base_days: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         }
         if row.get("pv_kwh") is not None:
             item["pv_kwh"] = round(_f(row.get("pv_kwh")), 2)
+        if row.get("partial"):
+            item["partial"] = True
         rows.append(item)
     return rows
 
@@ -1042,6 +1117,8 @@ def merge_base_archive(
             slot["base_kwh"] = round(_f(row.get("base_kwh")), 2)
         if row.get("pv_kwh") is not None:
             slot["pv_kwh"] = round(_f(row.get("pv_kwh")), 2)
+        if "partial" in row:
+            slot["partial"] = bool(row.get("partial"))
         by_date[day] = slot
     out: List[Dict[str, Any]] = []
     for day in sorted(by_date)[-BASE_ARCHIVE_DAYS:]:
@@ -1051,6 +1128,8 @@ def merge_base_archive(
         item = {"date": day, "base_kwh": slot["base_kwh"]}
         if slot.get("pv_kwh") is not None:
             item["pv_kwh"] = slot["pv_kwh"]
+        if slot.get("partial"):
+            item["partial"] = True
         out.append(item)
     return out
 
@@ -1065,13 +1144,14 @@ def _calendar_slots(
     while day <= end:
         iso = day.isoformat()
         src = by_date.get(iso)
-        slots.append(
-            {
-                "date": iso,
-                "base_kwh": None if src is None else src["base_kwh"],
-                "pv_kwh": None if src is None else src.get("pv_kwh"),
-            }
-        )
+        slot = {
+            "date": iso,
+            "base_kwh": None if src is None else src["base_kwh"],
+            "pv_kwh": None if src is None else src.get("pv_kwh"),
+        }
+        if src is not None and src.get("partial"):
+            slot["partial"] = True
+        slots.append(slot)
         day += timedelta(days=1)
     return slots
 
@@ -1111,10 +1191,12 @@ def describe_history(rows: Sequence[Dict[str, Any]], today: date) -> Dict[str, A
     start = end - timedelta(days=YEAR_DAYS - 1)
     slots = _calendar_slots(by_date, start, end)
     measured = [slot for slot in slots if slot["base_kwh"] is not None]
-    hungriest = max(measured, key=lambda slot: slot["base_kwh"]) if measured else None
-    quietest = min(measured, key=lambda slot: slot["base_kwh"]) if measured else None
+    full_days = [slot for slot in measured if not slot.get("partial")]
+    ranked = full_days or measured
+    hungriest = max(ranked, key=lambda slot: slot["base_kwh"]) if ranked else None
+    quietest = min(ranked, key=lambda slot: slot["base_kwh"]) if ranked else None
     weeks: Dict[str, List[float]] = {}
-    for slot in measured:
+    for slot in ranked:
         stamp = date.fromisoformat(slot["date"])
         iso = stamp.isocalendar()
         key = f"{iso[0]}-W{iso[1]:02d}"
@@ -1128,7 +1210,7 @@ def describe_history(rows: Sequence[Dict[str, Any]], today: date) -> Dict[str, A
         }
         for key, values in sorted(weeks.items())
     ][-12:]
-    sun_rows = [slot for slot in measured if slot.get("pv_kwh")]
+    sun_rows = [slot for slot in ranked if slot.get("pv_kwh")]
     sun = None
     if sun_rows:
         base_mean = sum(slot["base_kwh"] for slot in sun_rows) / len(sun_rows)
@@ -1269,12 +1351,23 @@ def load_days(base_dir: str, today: Optional[date] = None) -> Tuple[List[Dict[st
                 yields[day].get("actual_hours"),
                 _f(yields[day].get("actual")),
             )
+        base_hourly = _hourly_or_zero(row.get("hourly_base_kwh"))
+        hydro_hourly = _hourly_or_zero(row.get("hourly_hydro_kwh"))
+        seeded = bool(row.get("seeded"))
+        archived = _archived_day_record(base_dir, day)
+        if archived is not None:
+            archived_base = _hourly_or_zero(archived.get("hourly_base_kwh"))
+            if seeded or _measured_hours(archived_base) > _measured_hours(base_hourly):
+                base_hourly = archived_base
+                hydro_hourly = _hourly_or_zero(archived.get("hourly_hydro_kwh"))
+                seeded = False
         days.append(
             {
                 "date": day,
-                "base_hourly": _hourly_or_zero(row.get("hourly_base_kwh")),
-                "hydro_hourly": _hourly_or_zero(row.get("hourly_hydro_kwh")),
+                "base_hourly": base_hourly,
+                "hydro_hourly": hydro_hourly,
                 "pv_hourly": pv_hourly,
+                "seeded": seeded,
             }
         )
     days.append(_today_actual(base_dir, today))

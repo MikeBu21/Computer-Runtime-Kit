@@ -882,9 +882,12 @@ def collect_sensitive_values(root: Path) -> Set[str]:
     ]
     for rel in candidates:
         path = root / rel
-        if not path.is_file():
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
             continue
-        text = path.read_text(encoding="utf-8", errors="replace")
         for match in _TOKEN_RE.findall(text):
             found.add(match)
         for match in _MAC_RE.findall(text):
@@ -1059,7 +1062,27 @@ def export_system_files(dest: Path) -> List[str]:
     return exported
 
 
-def export_snapshot(dest: Path, version: int, repo: Optional[Path] = None) -> None:
+def _copy_or_keep_previous(source: Path, target: Path, rel: str, unreadable: List[str]) -> None:
+    """Eine unlesbare Datei bricht den Upload nicht ab. Die letzte öffentliche Fassung bleibt."""
+    try:
+        shutil.copy2(source, target)
+        return
+    except OSError:
+        unreadable.append(rel)
+    previous = PUBLISH_DIR / rel
+    try:
+        if previous.is_file() and not previous.is_symlink():
+            shutil.copy2(previous, target)
+            return
+    except OSError:
+        pass
+    try:
+        target.unlink()
+    except OSError:
+        pass
+
+
+def export_snapshot(dest: Path, version: int, repo: Optional[Path] = None) -> List[str]:
     repo = repo or REPO_ROOT
     if dest.exists():
         shutil.rmtree(dest)
@@ -1068,15 +1091,20 @@ def export_snapshot(dest: Path, version: int, repo: Optional[Path] = None) -> No
         os.chmod(dest, 0o700)
     except OSError:
         pass
+    unreadable: List[str] = []
     for rel in project_files(repo):
         if skip_export(rel) or not is_public_export(rel):
             continue
         source = repo / rel
-        if not source.is_file():
+        try:
+            if not source.is_file():
+                continue
+        except OSError:
+            unreadable.append(rel)
             continue
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+        _copy_or_keep_previous(source, target, rel, unreadable)
     if repo == REPO_ROOT:
         export_system_files(dest)
     overlay = standard_overlay()
@@ -1097,6 +1125,7 @@ def export_snapshot(dest: Path, version: int, repo: Optional[Path] = None) -> No
         encoding="utf-8",
     )
     redact_tree(dest, collect_sensitive_values(repo))
+    return unreadable
 
 
 def _git_env() -> Dict[str, str]:
@@ -1575,7 +1604,12 @@ def _upload_worker(version: int, force: bool = False) -> None:
         if crypt_state()[0] == "plain":
             notes.append(crypt_message)
         _write_job(uploading=True, phase="export", message="Standardversion wird zusammengestellt (nur im RAM).")
-        export_snapshot(snapshot, version)
+        unreadable = export_snapshot(snapshot, version)
+        if unreadable:
+            notes.append(
+                f"{len(unreadable)} Datei(en) nicht lesbar (Laufwerksfehler), z. B. {unreadable[0]}. "
+                "Die vorherige öffentliche Fassung bleibt, soweit vorhanden."
+            )
         _write_job(phase="scan", message="Prüfung auf persönliche Daten.")
         report = validate_release(snapshot, upload=True, secrets=collect_sensitive_values(REPO_ROOT))
         skipped = _drop_personal_files(snapshot, report["personal_files"])

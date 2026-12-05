@@ -6,7 +6,9 @@ Layer-Überblick:
   1) Pace-Override (±~15 %): Musterschätzung korrigiert die Tagesprognose
      (nur Sicherheit bei Schnee/String-Ausfall)
   2) Survival / Nacht-Sperre: Mehrtages-Schlechtwetter / SOC-Checkpoints
-  3) Dieser Watchdog (−~20 %): harte Sicherheitsabschaltung + Stunden-Recheck
+  3) Dieser Watchdog (−~20 %): harte Sicherheitsabschaltung + Stunden-Recheck.
+     Zwischen 9 und 12 Uhr bei ≥ 50 % zu wenig PV oder Ausfall zusätzlich:
+     restliche Wetterprognose auf 0 kW, Tagesertrag auf das bisherige Ist.
 
 Pace-Referenz ist immer die **aktuelle Wetter-OMS**, nicht die Morgen-Freeze.
 Bei Max-SoC / Überlauf weicht dieser Layer dem Batterie-Schutz.
@@ -24,6 +26,11 @@ from control_algorithm.slot_profiles import HOUR_SLOT_END, HOUR_SLOT_START, hour
 PV_SAFETY_COOLDOWN_MINUTES = 30.0
 # Deadband unter der Plan-Decke, damit der Vorrang nicht an der Kante pendelt
 PLAN_BAND_HYSTERESIS_PCT = 1.0
+# Morgens 9–12 Uhr: 50 % unter der Wetterprognose oder Ausfall → Restprognose 0 kW
+MORNING_ZERO_START_HOUR = 9
+MORNING_ZERO_END_HOUR = 12
+MORNING_ZERO_DEVIATION_PCT = 50.0
+MORNING_ZERO_MIN_FORECAST_KWH = 0.4
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -146,10 +153,19 @@ def compute_pv_pace_signals(
     """
     now = now or datetime.now()
     until = max(HOUR_SLOT_START, min(HOUR_SLOT_END, now.hour))
-    # Aktuelle OMS zuerst; Morgen-Freeze nur Fallback wenn OMS-Stunden fehlen
+    # Aktuelle OMS zuerst; Morgen-Freeze nur Fallback wenn OMS-Stunden fehlen.
+    # Liegt die Restprognose wegen der Morgen-Nullsetzung auf 0, zählt die
+    # gesicherte Originalprognose – sonst wäre die Pace danach nicht mehr messbar.
     oms_hours = _hours_dict(state.get("pv_forecast_today_hours"))
+    saved_ref = _hours_dict(state.get("pv_safety_reference_hours"))
     morning_hours = _hours_dict(state.get("morning_forecast_hours"))
-    if sum(oms_hours.values()) > 0.05:
+    if (
+        state.get("pv_safety_forecast_zeroed")
+        and sum(saved_ref.values()) > sum(oms_hours.values()) + 0.05
+    ):
+        ref_hours = saved_ref
+        ref_source = "safety_reference"
+    elif sum(oms_hours.values()) > 0.05:
         ref_hours = oms_hours
         ref_source = "oms_current"
     else:
@@ -272,6 +288,165 @@ def _should_clear(
     ):
         return True, f"live recovery ratio {live_ratio:.0%}, day {day_dev:.0f}%"
     return False, "still_underperforming"
+
+
+def _drop_stale_forecast_zero(state: Dict[str, Any], now: datetime) -> None:
+    stamp = str(state.get("pv_safety_forecast_zero_date") or "")
+    if stamp and stamp != now.date().isoformat():
+        state["pv_safety_forecast_zeroed"] = False
+        state["pv_safety_forecast_zero_date"] = None
+        state["pv_safety_forecast_zero_reason"] = None
+        state.pop("pv_safety_reference_hours", None)
+        state.pop("pv_safety_reference_yield_kwh", None)
+        state.pop("pv_safety_forecast_zero_from_hour", None)
+
+
+def morning_window_pace(
+    state: Dict[str, Any],
+    live: Dict[str, Any],
+    now: datetime,
+) -> Dict[str, Any]:
+    """Ist gegen Wetterprognose im Fenster 9–12 Uhr, inkl. angebrochener Stunde."""
+    ref = _hours_dict(state.get("pv_forecast_today_hours"))
+    if sum(ref.values()) <= 0.05:
+        ref = _hours_dict(state.get("pv_safety_reference_hours"))
+    start = MORNING_ZERO_START_HOUR
+    end = min(now.hour, MORNING_ZERO_END_HOUR)
+    forecast = _sum_range(ref, start, end)
+    actual = _sum_range(_hours_dict(state.get("hour_actual_today")), start, end)
+    expected = 0.0
+    live_kw = float(live.get("pv_kw") if live.get("pv_kw") is not None else state.get("live_pv_kw") or 0)
+    if MORNING_ZERO_START_HOUR <= now.hour < MORNING_ZERO_END_HOUR:
+        hid = f"h{now.hour:02d}"
+        expected = float(ref.get(hid) or 0)
+        frac = (now.minute + now.second / 60.0) / 60.0
+        forecast += expected * frac
+        actual += max(0.0, live_kw) * frac
+    deviation = _pace_deviation_pct(actual, forecast)
+    return {
+        "forecast_kwh": round(forecast, 3),
+        "actual_kwh": round(actual, 3),
+        "deviation_pct": round(deviation, 1) if deviation is not None else None,
+        "expected_hour_kw": round(expected, 3),
+        "live_kw": round(live_kw, 3),
+        "ref_hours": ref,
+    }
+
+
+def morning_forecast_zero_reason(pace: Dict[str, Any], now: datetime) -> Optional[str]:
+    """50 % zu wenig PV oder Ausfall, nur zur Prüfung zwischen 9 und 12 Uhr."""
+    if not (MORNING_ZERO_START_HOUR <= now.hour < MORNING_ZERO_END_HOUR):
+        return None
+    if float(pace.get("forecast_kwh") or 0) < MORNING_ZERO_MIN_FORECAST_KWH:
+        return None
+    deviation = pace.get("deviation_pct")
+    if deviation is None or float(deviation) > -MORNING_ZERO_DEVIATION_PCT:
+        return None
+    expected = float(pace.get("expected_hour_kw") or 0)
+    live_kw = float(pace.get("live_kw") or 0)
+    if expected >= 0.4 and live_kw <= 0.05:
+        return "ausfall"
+    return "zu_wenig_pv"
+
+
+def apply_morning_forecast_zero(
+    state: Dict[str, Any],
+    now: datetime,
+    *,
+    reason: str,
+    ref_hours: Dict[str, float],
+) -> float:
+    """Restliche Wetterprognose auf 0 kW, Tagesertrag auf das bisherige Ist."""
+    if not state.get("pv_safety_reference_hours") and sum(ref_hours.values()) > 0.05:
+        state["pv_safety_reference_hours"] = {k: round(float(v), 3) for k, v in ref_hours.items()}
+    if state.get("pv_safety_reference_yield_kwh") is None:
+        try:
+            raw_yield = float(state.get("pv_yield_today_kwh") or 0)
+        except (TypeError, ValueError):
+            raw_yield = 0.0
+        state["pv_safety_reference_yield_kwh"] = round(
+            max(raw_yield, sum(float(v) for v in ref_hours.values())), 2
+        )
+
+    hours = _hours_dict(state.get("pv_forecast_today_hours"))
+    if sum(hours.values()) <= 0.05:
+        hours = _hours_dict(ref_hours)
+    if state.get("pv_safety_forecast_zero_from_hour") is None:
+        state["pv_safety_forecast_zero_from_hour"] = now.hour
+    try:
+        from_hour = int(state.get("pv_safety_forecast_zero_from_hour"))
+    except (TypeError, ValueError):
+        from_hour = now.hour
+    for hid in list(hours):
+        if _hour_num(hid) >= from_hour:
+            hours[hid] = 0.0
+    state["pv_forecast_today_hours"] = {k: round(float(v), 3) for k, v in hours.items()}
+
+    actual = float(state.get("live_pv_kwh_actual") or 0)
+    produced = _sum_range(_hours_dict(state.get("hour_actual_today")), 0, now.hour + 1)
+    lowered = round(max(0.0, actual, produced), 2)
+    state["pv_yield_today_kwh"] = lowered
+    state["pv_effective_today_kwh"] = lowered
+    state["pv_effective_today_hours"] = dict(state["pv_forecast_today_hours"])
+    state["pv_safety_forecast_zeroed"] = True
+    state["pv_safety_forecast_zero_date"] = now.date().isoformat()
+    state["pv_safety_forecast_zero_reason"] = reason
+
+    override = dict(state.get("pv_forecast_override") or {})
+    override.update(
+        {
+            "date": now.date().isoformat(),
+            "active": True,
+            "reason": f"pv_safety_zero_{reason}",
+            "source": "pv_safety_zero",
+            "effective_kwh": lowered,
+            "updated_at": now.isoformat(timespec="seconds"),
+        }
+    )
+    state["pv_forecast_override"] = override
+
+    pattern = state.get("pv_pattern_estimate")
+    if isinstance(pattern, dict):
+        pattern = dict(pattern)
+        try:
+            previous = float(pattern.get("estimated_kwh"))
+        except (TypeError, ValueError):
+            previous = None
+        if previous is None or previous > lowered:
+            pattern["estimated_kwh"] = lowered
+        pattern["safety_forecast_zero"] = True
+        pattern["effective_kwh"] = lowered
+        state["pv_pattern_estimate"] = pattern
+    return lowered
+
+
+def enforce_morning_forecast_zero(
+    state: Dict[str, Any],
+    live: Dict[str, Any],
+    now: datetime,
+) -> Optional[str]:
+    """Neu auslösen zwischen 9 und 12, danach den Tag über gegen Wetter-Refresh halten."""
+    _drop_stale_forecast_zero(state, now)
+    pace = morning_window_pace(state, live, now)
+    state["pv_safety_morning_window"] = {
+        k: pace[k]
+        for k in ("forecast_kwh", "actual_kwh", "deviation_pct", "expected_hour_kw", "live_kw")
+    }
+    reason = morning_forecast_zero_reason(pace, now)
+    today = now.date().isoformat()
+    latched = (
+        bool(state.get("pv_safety_forecast_zeroed"))
+        and state.get("pv_safety_forecast_zero_date") == today
+    )
+    if reason is None and not latched:
+        return None
+    apply_morning_forecast_zero(
+        state,
+        now,
+        reason=reason or str(state.get("pv_safety_forecast_zero_reason") or "latched"),
+        ref_hours=pace["ref_hours"],
+    )
+    return reason or "latched"
 
 
 def _pause_all_actions(
@@ -418,6 +593,25 @@ def check_pv_safety_watchdog(
             _clear_pv_safety(state, now, "disabled")
             messages.append("PV-Sicherheitsabschaltung deaktiviert – Sperre aufgehoben.")
         return state, actions, messages
+
+    was_zeroed = bool(state.get("pv_safety_forecast_zeroed"))
+    zero_reason = enforce_morning_forecast_zero(state, live, now)
+    if zero_reason and zero_reason != "latched" and not was_zeroed:
+        window = state.get("pv_safety_morning_window") or {}
+        lowered = state.get("pv_yield_today_kwh")
+        if zero_reason == "ausfall":
+            messages.append(
+                "PV-Sicherheitsabschaltung: zwischen 9 und 12 Uhr ist die PV ausgefallen "
+                f"(Ist {window.get('live_kw')} kW, Stunde prognostiziert "
+                f"{window.get('expected_hour_kw')} kW, Abweichung {window.get('deviation_pct')} %). "
+                f"Wetterprognose ab jetzt 0 kW, Tagesertrag auf {lowered} kWh nach unten gesetzt."
+            )
+        else:
+            messages.append(
+                "PV-Sicherheitsabschaltung: zwischen 9 und 12 Uhr "
+                f"{window.get('deviation_pct')} % zu wenig PV. "
+                f"Wetterprognose ab jetzt 0 kW, Tagesertrag auf {lowered} kWh nach unten gesetzt."
+            )
 
     # Max-SoC / Plan-Band: Batterie-Schutz und Füllplan brauchen Last.
     # Die Sperre ruht dann nur – löschen würde sie sofort neu triggerbar machen.

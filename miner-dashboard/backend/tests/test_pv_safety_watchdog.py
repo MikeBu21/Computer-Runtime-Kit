@@ -249,3 +249,94 @@ def test_no_retrigger_during_cooldown_after_clear():
     assert not state.get("pv_safety_active")
     assert state["pv_safety_last_skip_reason"] == "cooldown"
     assert actions == []
+
+
+def test_morning_shortfall_zeros_forecast_and_lowers_yield():
+    """9–12 Uhr, mindestens 50 % zu wenig PV: Restprognose 0, Ertrag nur noch Ist."""
+    fc = _hours(2.0)
+    act = {h: 0.0 for h in fc}
+    act["h09"] = fc["h09"] * 0.40
+    now = datetime(2026, 7, 26, 10, 30)
+    state = {
+        "pv_forecast_today_hours": dict(fc),
+        "pv_yield_today_kwh": 40.0,
+        "hour_actual_today": act,
+        "live_pv_kwh_actual": 1.6,
+        "pv_pattern_estimate": {"estimated_kwh": 40.0},
+    }
+    live = {"pv_kw": 1.0, "soc_percent": 60.0, "miner_status": {}}
+    state, _, msgs = check_pv_safety_watchdog(_base_config(), state, live, now=now)
+    assert state["pv_safety_forecast_zeroed"] is True
+    assert state["pv_safety_forecast_zero_reason"] == "zu_wenig_pv"
+    assert state["pv_forecast_today_hours"]["h10"] == 0.0
+    assert state["pv_forecast_today_hours"]["h13"] == 0.0
+    assert state["pv_forecast_today_hours"]["h09"] > 0
+    assert state["pv_yield_today_kwh"] == 1.6
+    assert state["pv_forecast_override"]["effective_kwh"] == 1.6
+    assert state["pv_pattern_estimate"]["estimated_kwh"] == 1.6
+    assert state["pv_safety_reference_yield_kwh"] >= 40.0
+    assert any("zu wenig PV" in m for m in msgs)
+
+
+def test_morning_outage_zeros_forecast():
+    """Ausfall: live 0 kW bei klarer Stundenprognose und 50 % Fehlmenge."""
+    fc = _hours(2.0)
+    now = datetime(2026, 7, 26, 10, 20)
+    state = {
+        "pv_forecast_today_hours": dict(fc),
+        "pv_yield_today_kwh": 36.0,
+        "hour_actual_today": {h: 0.0 for h in fc},
+        "live_pv_kwh_actual": 0.0,
+    }
+    live = {"pv_kw": 0.0, "soc_percent": 55.0, "miner_status": {}}
+    state, _, msgs = check_pv_safety_watchdog(_base_config(), state, live, now=now)
+    assert state["pv_safety_forecast_zero_reason"] == "ausfall"
+    assert state["pv_forecast_today_hours"]["h10"] == 0.0
+    assert state["pv_yield_today_kwh"] == 0.0
+    assert any("ausgefallen" in m for m in msgs)
+
+
+def test_mild_morning_gap_keeps_forecast():
+    fc = _hours(2.0)
+    act = {h: 0.0 for h in fc}
+    act["h09"] = fc["h09"] * 0.8
+    now = datetime(2026, 7, 26, 10, 30)
+    hid = "h10"
+    state = {
+        "pv_forecast_today_hours": dict(fc),
+        "pv_yield_today_kwh": 40.0,
+        "hour_actual_today": act,
+        "live_pv_kwh_actual": 8.0,
+    }
+    live = {"pv_kw": float(fc[hid]) * 0.85, "soc_percent": 60.0, "miner_status": {}}
+    state, _, _ = check_pv_safety_watchdog(_base_config(), state, live, now=now)
+    assert not state.get("pv_safety_forecast_zeroed")
+    assert state["pv_forecast_today_hours"]["h13"] == fc["h13"]
+
+
+def test_zero_stays_after_noon_when_weather_returns():
+    """Einmal ausgelöst, bleibt die Restprognose 0 – auch nach einem Wetter-Refresh."""
+    fc = _hours(2.0)
+    now = datetime(2026, 7, 26, 10, 30)
+    state = {
+        "pv_forecast_today_hours": dict(fc),
+        "pv_yield_today_kwh": 40.0,
+        "hour_actual_today": {"h09": 2.0},
+        "live_pv_kwh_actual": 2.0,
+    }
+    live = {"pv_kw": 0.2, "soc_percent": 50.0, "miner_status": {}}
+    state, _, _ = check_pv_safety_watchdog(_base_config(), state, live, now=now)
+    assert state["pv_safety_forecast_zeroed"] is True
+    from_hour = state["pv_safety_forecast_zero_from_hour"]
+
+    later = datetime(2026, 7, 26, 14, 0)
+    state["pv_forecast_today_hours"] = dict(fc)
+    state["pv_yield_today_kwh"] = 40.0
+    state, _, msgs = check_pv_safety_watchdog(
+        _base_config(), state, {"pv_kw": 6.0, "soc_percent": 70.0, "miner_status": {}}, now=later
+    )
+    assert state["pv_safety_forecast_zeroed"] is True
+    assert state["pv_forecast_today_hours"][f"h{from_hour:02d}"] == 0.0
+    assert state["pv_forecast_today_hours"]["h15"] == 0.0
+    assert state["pv_yield_today_kwh"] == 2.0
+    assert not any("zu wenig PV" in m or "ausgefallen" in m for m in msgs)
