@@ -998,6 +998,56 @@ def scan(cfg: Dict[str, Any], now: Optional[float] = None) -> Dict[str, Any]:
     return store
 
 
+def community_control_name(raw: Any = None) -> str:
+    """Name aus der Gemeinschaftskonfiguration: eingetragener Name, sonst der gespeicherte Knotenname."""
+    if raw is None:
+        path = (
+            Path(__file__).resolve().parents[3]
+            / "miner-dashboard"
+            / "backend"
+            / "energiegemeinschaft_settings.json"
+        )
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return ""
+    if not isinstance(raw, dict):
+        return ""
+    for key in ("display_name", "node_name"):
+        value = str(raw.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def cpu_serial() -> str:
+    """Seriennummer der Platine, dieselbe Quelle wie die Geräte-ID der Updates."""
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("serial"):
+                value = line.split(":", 1)[1].strip().lower()
+                if value and value.strip("0"):
+                    return value
+    except OSError:
+        pass
+    try:
+        value = Path("/sys/firmware/devicetree/base/serial-number").read_text(errors="ignore")
+        value = value.replace("\x00", "").strip().lower()
+        if value and value.strip("0"):
+            return value
+    except OSError:
+        pass
+    return ""
+
+
+def report_origin(meta: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+    """Steuerungsname und Seriennummer für den versendeten Bericht."""
+    meta = meta or {}
+    name = str(meta.get("steuerungsname") or "").strip() or community_control_name()
+    serial = str(meta.get("seriennummer") or "").strip() or cpu_serial()
+    return name or "—", serial or "—"
+
+
 def software_version(repo: Path) -> Dict[str, str]:
     out: Dict[str, str] = {"hostname": socket.gethostname()}
     sha = _cmd(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], 5).strip()
@@ -1030,6 +1080,7 @@ def report_findings(store: Dict[str, Any], cfg: Dict[str, Any]) -> List[Dict[str
 def build_meta(store: Dict[str, Any], cfg: Dict[str, Any], findings: List[Dict[str, Any]], now: float) -> Dict[str, Any]:
     start = float(store["period_start"])
     version = software_version(Path(str(cfg.get("repo") or ".")))
+    name, serial = report_origin()
     sev_counts = {k: 0 for k in ("critical", "error", "warning")}
     for f in findings:
         if f.get("severity") in sev_counts:
@@ -1037,6 +1088,8 @@ def build_meta(store: Dict[str, Any], cfg: Dict[str, Any], findings: List[Dict[s
     return {
         "report_version": REPORT_VERSION,
         "host": version.get("hostname") or socket.gethostname(),
+        "steuerungsname": "" if name == "—" else name,
+        "seriennummer": "" if serial == "—" else serial,
         "period_label": datetime.fromtimestamp(now).strftime("%Y-%m-%d"),
         "period_days": max(1, round((now - start) / 86400)),
         "window_start": iso(start),
@@ -1102,9 +1155,12 @@ def render_text(meta: Dict[str, Any], findings: List[Dict[str, Any]]) -> str:
     git = soft.get("git_sha") or "—"
     if soft.get("git_date"):
         git += f" ({soft['git_date']})"
+    name, serial = report_origin(meta)
     lines: List[str] = [
         "piminer Fehlerbericht",
         "=" * 72,
+        f"Steuerungsname: {name}",
+        f"Seriennummer:   {serial}",
         f"Gerät:      {meta.get('host') or soft.get('hostname') or '—'}",
         f"Software:   Git {git}",
         f"Zeitraum:   {_fmt_ts(meta.get('window_start'))} bis {_fmt_ts(meta.get('window_end'))} "

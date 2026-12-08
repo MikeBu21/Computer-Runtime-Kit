@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import math
 import threading
-import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -40,7 +39,6 @@ DAILY_STEP_ABS = 0.15
 DAILY_REFRESH = timedelta(hours=10)
 MODES = ("continuous", "off")
 WEATHER_FORECAST_DAYS = 7
-WEATHER_CACHE_SEC = 3600
 # Leichte Anhebung des empfohlenen Zukaufs bei schlechter werdender Woche (Anteil × Score).
 WEATHER_BUMP_FRAC = 0.12
 SOC_HOLD_HORIZONS = (24, 48)
@@ -143,19 +141,19 @@ def _state_path(base_dir: str):
 
 
 PV_ESTIMATE_MODE_PV = "pv"
-PV_ESTIMATE_MODE_PATTERN = "pattern"
+# Kumuliert bis zur laufenden Stunde, nicht stundenweise.
+# 50 % Abstand zur Historie → Musterschätzung. Unter 35 % wieder die Schaltprognose.
+# 40 % der Historie oder weniger → heute wird nichts mehr erzeugt, bis Tagesende.
+ANOMALY_PATTERN_DEVIATION = 0.50
+ANOMALY_PATTERN_RELEASE = 0.35
+ANOMALY_ZERO_RATIO = 0.40
+ANOMALY_MIN_HOUR = 9
+ANOMALY_MIN_HIST_KWH = 5.0
 
 
 def normalize_pv_estimate_mode(raw: Any) -> str:
-    """pv = Open-Meteo-Schätzung, pattern = Musterschätzung."""
-    text = str(raw or PV_ESTIMATE_MODE_PV).strip().lower()
-    if text in (
-        PV_ESTIMATE_MODE_PATTERN,
-        "muster",
-        "musterschätzung",
-        "musterschaetzung",
-    ):
-        return PV_ESTIMATE_MODE_PATTERN
+    """Eine Quelle: die PV-Prognose des Steuerungsalgorithmus. Alte Werte werden verworfen."""
+    del raw
     return PV_ESTIMATE_MODE_PV
 
 
@@ -169,8 +167,6 @@ def default_targets() -> Dict[str, Any]:
         "safety_enabled": True,
         "safety_interval_minutes": SAFETY_INTERVAL_DEFAULT_MINUTES,
         "safety_divisor": SAFETY_DIVISOR_DEFAULT,
-        # Standard: PV-/Open-Meteo-Schätzung. Alternative: Musterschätzung.
-        "pv_estimate_mode": PV_ESTIMATE_MODE_PV,
         # Nur Rest der letzten Tage. 100 % Gesamtrisiko = Faktor 1.
         "rest_soc_setpoint_percent": REST_SOC_SETPOINT_DEFAULT,
         "rest_bv_risk_tomorrow_percent": 0.0,
@@ -260,6 +256,7 @@ def _load_state(path) -> Dict[str, Any]:
     targets.update({k: raw_targets[k] for k in targets if k in raw_targets})
     targets["soc_hold_enabled"] = bool(targets.get("soc_hold_enabled"))
     targets["weather_adjust_enabled"] = bool(targets.get("weather_adjust_enabled", True))
+    targets.pop("pv_estimate_mode", None)
     targets["safety_enabled"] = bool(targets.get("safety_enabled", True))
     try:
         targets["soc_hold_percent"] = max(1.0, min(95.0, float(targets.get("soc_hold_percent", 5.0))))
@@ -274,9 +271,7 @@ def _load_state(path) -> Dict[str, Any]:
         targets.get("safety_interval_minutes")
     )
     targets["safety_divisor"] = normalize_safety_divisor(targets.get("safety_divisor"))
-    targets["pv_estimate_mode"] = normalize_pv_estimate_mode(
-        targets.get("pv_estimate_mode")
-    )
+    targets.pop("pv_estimate_mode", None)
     targets["rest_soc_setpoint_percent"] = normalize_rest_soc_setpoint(
         targets.get("rest_soc_setpoint_percent")
     )
@@ -825,6 +820,7 @@ def build_report_from_parts(
             "date": day_date.isoformat(),
             "base_kwh": (chart_kwh if partial else base_kwh) if not is_today else None,
             "pv_kwh": pv_kwh,
+            "pv_predicted_kwh": day.get("pv_predicted_kwh"),
             "hydro_kwh": hydro_kwh if (complete or is_today) else None,
             "gap_kwh": None,
             "used": False,
@@ -941,12 +937,12 @@ def build_report_from_parts(
     ]
     if weather_meta.get("ok") and weather_bump > 0.005:
         notices.append(
-            f"Wettervorhersage ({WEATHER_FORECAST_DAYS} Tage, rollierend): schlechteres Ende der Woche → "
+            f"Wetterprognose des Steuerungsalgorithmus ({WEATHER_FORECAST_DAYS} Tage): schlechteres Ende der Woche → "
             f"Zukauf leicht um {weather_bump:.2f} kW angehoben."
         )
     elif weather_meta.get("ok"):
         notices.append(
-            f"Wettervorhersage ({WEATHER_FORECAST_DAYS} Tage, rollierend) geladen. Keine Anhebung nötig."
+            f"Wetterprognose des Steuerungsalgorithmus ({WEATHER_FORECAST_DAYS} Tage). Keine Anhebung nötig."
         )
     elif weather_meta.get("error"):
         notices.append(f"Wettervorhersage nicht verfügbar: {weather_meta.get('error')}")
@@ -1361,80 +1357,19 @@ def load_days(base_dir: str, today: Optional[date] = None) -> Tuple[List[Dict[st
                 base_hourly = archived_base
                 hydro_hourly = _hourly_or_zero(archived.get("hourly_hydro_kwh"))
                 seeded = False
+        remembered = yields.get(day) if isinstance(yields.get(day), dict) else {}
         days.append(
             {
                 "date": day,
                 "base_hourly": base_hourly,
                 "hydro_hourly": hydro_hourly,
                 "pv_hourly": pv_hourly,
+                "pv_predicted_kwh": remembered.get("predicted"),
                 "seeded": seeded,
             }
         )
     days.append(_today_actual(base_dir, today))
     return days, _efficiency(state)
-
-
-def _algo_lat_lon() -> Tuple[Optional[float], Optional[float]]:
-    try:
-        from control_algorithm.config import load_config
-
-        cfg = load_config()
-        lat = cfg.get("lat")
-        lon = cfg.get("lon")
-        if lat is None or lon is None:
-            return None, None
-        return float(lat), float(lon)
-    except Exception:
-        return None, None
-
-
-def _daily_sun_outlook(hourly: Dict[str, Any], today: date) -> List[Dict[str, Any]]:
-    from control_algorithm.weather_scale import hour_relative_sun
-
-    times = list(hourly.get("time") or [])
-    codes = list(hourly.get("weather_code") or [])
-    clouds = list(hourly.get("cloud_cover") or [])
-    shortwave = list(hourly.get("shortwave_radiation") or [])
-    sunshine = list(hourly.get("sunshine_duration") or [])
-    buckets: Dict[str, List[float]] = {}
-    for i, stamp in enumerate(times):
-        try:
-            day = str(stamp)[:10]
-            hour = int(str(stamp)[11:13])
-        except Exception:
-            continue
-        try:
-            day_date = date.fromisoformat(day)
-        except ValueError:
-            continue
-        offset = (day_date - today).days
-        if offset < 0 or offset >= WEATHER_FORECAST_DAYS:
-            continue
-        # Tageslichtfenster: sonst verzerren Nachstunden den Mittelwert.
-        if hour < 8 or hour > 17:
-            continue
-        wc = codes[i] if i < len(codes) else None
-        cc = clouds[i] if i < len(clouds) else None
-        sw = shortwave[i] if i < len(shortwave) else None
-        sd = sunshine[i] if i < len(sunshine) else None
-        try:
-            wc_i = int(wc) if wc is not None else None
-        except (TypeError, ValueError):
-            wc_i = None
-        factor = hour_relative_sun(
-            weather_code=wc_i,
-            cloud_cover=cc,
-            shortwave_radiation=sw,
-            sunshine_duration=sd,
-        )
-        buckets.setdefault(day, []).append(factor)
-    rows: List[Dict[str, Any]] = []
-    for offset in range(WEATHER_FORECAST_DAYS):
-        day = (today + timedelta(days=offset)).isoformat()
-        vals = buckets.get(day) or []
-        mean = round(sum(vals) / len(vals), 3) if vals else None
-        rows.append({"date": day, "offset": offset, "sun_factor": mean, "samples": len(vals)})
-    return rows
 
 
 def weather_worsening_score(days: Sequence[Dict[str, Any]]) -> float:
@@ -1458,72 +1393,76 @@ def weather_bump_from_score(base_kw: Optional[float], score: float, enabled: boo
     return round(max(0.0, bump), 3)
 
 
+def algorithm_weather_outlook(
+    today: date,
+    algo: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """7-Tage-PV aus der Prognose des Steuerungsalgorithmus. Kein eigener Wetterabruf."""
+    if algo is None:
+        try:
+            from control_algorithm.config import load_state
+
+            algo = load_state()
+        except Exception:
+            algo = {}
+    if not isinstance(algo, dict):
+        algo = {}
+    by_date = algo.get("pv_forecast_by_date")
+    if not isinstance(by_date, dict):
+        by_date = {}
+    days: List[Dict[str, Any]] = []
+    for offset in range(WEATHER_FORECAST_DAYS):
+        day = (today + timedelta(days=offset)).isoformat()
+        row = by_date.get(day)
+        kwh = None
+        if isinstance(row, dict) and row.get("daily_kwh") is not None:
+            try:
+                kwh = float(row["daily_kwh"])
+            except (TypeError, ValueError):
+                kwh = None
+        days.append(
+            {
+                "date": day,
+                "offset": offset,
+                "pv_kwh": None if kwh is None else round(kwh, 3),
+                "sun_factor": None if kwh is None else round(kwh, 3),
+                "samples": 0 if kwh is None else 1,
+            }
+        )
+    score = weather_worsening_score(days)
+    ok = any(day.get("pv_kwh") is not None for day in days)
+    fetched = algo.get("last_weather_fetch")
+    meta = {
+        "ok": ok,
+        "source": "steuerungsalgorithmus",
+        "forecast_days": WEATHER_FORECAST_DAYS,
+        "cached": False,
+        "days": days,
+        "worsening_score": score,
+        "fetched_at": fetched,
+        "error": None if ok else "Keine PV-Prognose im Steuerungsalgorithmus.",
+    }
+    cache = {
+        "ok": ok,
+        "source": "steuerungsalgorithmus",
+        "anchor_date": today.isoformat(),
+        "days": days,
+        "worsening_score": score,
+        "fetched_at_iso": fetched,
+    }
+    return meta, cache
+
+
 def fetch_week_weather(
     state: Dict[str, Any],
     today: date,
     *,
     force: bool = False,
+    algo: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Holt/cached Open-Meteo für 7 rollierende Tage. Gibt (meta, neuer_cache) zurück."""
-    cache = dict(state.get("weather_cache") or {})
-    now = time.time()
-    cached_at = _f(cache.get("fetched_at"), 0.0)
-    if (
-        not force
-        and cache.get("ok")
-        and cache.get("anchor_date") == today.isoformat()
-        and now - cached_at < WEATHER_CACHE_SEC
-        and isinstance(cache.get("days"), list)
-    ):
-        return {
-            "ok": True,
-            "source": "open-meteo",
-            "forecast_days": WEATHER_FORECAST_DAYS,
-            "cached": True,
-            "days": cache.get("days"),
-            "worsening_score": _f(cache.get("worsening_score")),
-            "fetched_at": cache.get("fetched_at_iso"),
-        }, cache
-
-    lat, lon = _algo_lat_lon()
-    if lat is None or lon is None:
-        meta = {"ok": False, "error": "Keine Koordinaten im Steuerungsalgorithmus.", "forecast_days": WEATHER_FORECAST_DAYS}
-        return meta, cache
-    try:
-        from control_algorithm.weather import fetch_forecast
-
-        payload = fetch_forecast(lat, lon, forecast_days=WEATHER_FORECAST_DAYS)
-        days = _daily_sun_outlook(payload.get("hourly") or {}, today)
-        score = weather_worsening_score(days)
-        cache = {
-            "ok": True,
-            "anchor_date": today.isoformat(),
-            "fetched_at": now,
-            "fetched_at_iso": datetime.now().isoformat(timespec="seconds"),
-            "days": days,
-            "worsening_score": score,
-            "lat": lat,
-            "lon": lon,
-        }
-        meta = {
-            "ok": True,
-            "source": "open-meteo",
-            "forecast_days": WEATHER_FORECAST_DAYS,
-            "cached": False,
-            "days": days,
-            "worsening_score": score,
-            "fetched_at": cache["fetched_at_iso"],
-            "lat": lat,
-            "lon": lon,
-        }
-        return meta, cache
-    except Exception as exc:
-        meta = {
-            "ok": False,
-            "error": str(exc) or "Wetterabruf fehlgeschlagen",
-            "forecast_days": WEATHER_FORECAST_DAYS,
-        }
-        return meta, cache
+    """Liest die PV-Prognose des Steuerungsalgorithmus. Kein eigener Open-Meteo-Abruf."""
+    del state, force
+    return algorithm_weather_outlook(today, algo)
 
 
 def _storage_kwh() -> Optional[float]:
@@ -2819,77 +2758,261 @@ def _scale_pv_hour_map(hours: Any, ratio: float) -> Optional[Dict[str, float]]:
     return out
 
 
+def _switch_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if isinstance(config, dict):
+        return config
+    try:
+        from control_algorithm.config import load_config
+
+        loaded = load_config()
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _switch_pv_factor(config: Dict[str, Any], algo: Dict[str, Any]) -> float:
+    """Dieselbe Band-Dämpfung und derselbe Risikofaktor wie simulate_battery_horizon."""
+    from control_algorithm.energy_balance import _planning_band_caps, normalize_risk_factor
+
+    try:
+        scale = float((_planning_band_caps(config, algo) or {}).get("pv_scale") or 1.0)
+    except Exception:
+        scale = 1.0
+    risk = normalize_risk_factor(config.get("risk_factor_percent")) / 100.0
+    return max(0.0, scale) * max(0.0, risk)
+
+
+def _switch_hours(algo: Dict[str, Any], day: date, anchor: date) -> Dict[str, float]:
+    """Stundenfolge aus _pv_hours_for_date: Override-Stunden, sonst Wetterstunden."""
+    from control_algorithm.energy_balance import _pv_hours_for_date
+
+    raw = _pv_hours_for_date(algo, day, anchor=anchor)
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _scale_hour_map(hours: Dict[str, float], factor: float) -> Optional[Dict[str, float]]:
+    if not hours:
+        return None
+    out: Dict[str, float] = {}
+    for key, raw in hours.items():
+        try:
+            out[str(key)] = round(max(0.0, float(raw or 0.0)) * factor, 4)
+        except (TypeError, ValueError):
+            out[str(key)] = 0.0
+    return out
+
+
+def _hour_sum(hours: Optional[Dict[str, float]]) -> float:
+    total = 0.0
+    for raw in (hours or {}).values():
+        try:
+            total += max(0.0, float(raw or 0.0))
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def _historical_so_far_kwh(
+    algo: Dict[str, Any], forecast_total: float, until_hour: int
+) -> Optional[float]:
+    """Median der Ist-Stunden ähnlicher Tage aus yield_history, kumuliert bis jetzt."""
+    from statistics import median
+
+    from control_algorithm.pv_pattern_estimate import (
+        _find_similar_days,
+        _hours_dict,
+        _sum_hours,
+    )
+
+    history = [
+        row
+        for row in (algo.get("yield_history") or [])
+        if isinstance(row, dict) and not row.get("excluded")
+    ]
+    similar = _find_similar_days(float(forecast_total or 0), history)
+    pool = similar or [
+        row for row in history if isinstance(row.get("actual_hours"), dict)
+    ]
+    sums: List[float] = []
+    for row in pool:
+        if not row.get("actual_hours"):
+            continue
+        so_far = _sum_hours(_hours_dict(row.get("actual_hours")), until_hour)
+        if so_far > 0:
+            sums.append(so_far)
+    if not sums:
+        return None
+    return float(median(sums))
+
+
+def _actual_so_far_kwh(algo: Dict[str, Any], until_hour: int) -> float:
+    from control_algorithm.pv_pattern_estimate import _hours_dict, _sum_hours
+
+    actual = _sum_hours(_hours_dict(algo.get("hour_actual_today")), until_hour)
+    try:
+        live = float(algo.get("live_pv_kwh_actual"))
+    except (TypeError, ValueError):
+        live = None
+    if live is not None and live > actual:
+        actual = live
+    return actual
+
+
+def evaluate_today_pv_anomaly(
+    algo: Dict[str, Any],
+    unscaled_today: Dict[str, float],
+    now: datetime,
+    latch: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Abweichung des Ist vom historischen Verlauf. Schreibt den Algorithmus nicht an."""
+    today = now.date().isoformat()
+    prev = latch if isinstance(latch, dict) and latch.get("date") == today else {}
+    if prev.get("stage") == "zero":
+        kept = dict(prev)
+        kept["stage"] = "zero"
+        kept["latched"] = True
+        kept["cumulative"] = True
+        return kept
+    forecast_total = _hour_sum(unscaled_today)
+    hist = None
+    actual = 0.0
+    ratio = None
+    if now.hour >= ANOMALY_MIN_HOUR:
+        hist = _historical_so_far_kwh(algo, forecast_total, now.hour)
+        actual = _actual_so_far_kwh(algo, now.hour)
+        if hist is not None and hist >= ANOMALY_MIN_HIST_KWH:
+            ratio = actual / hist
+    stage = "none"
+    if ratio is not None and ratio <= ANOMALY_ZERO_RATIO:
+        stage = "zero"
+    elif ratio is not None and abs(ratio - 1.0) > ANOMALY_PATTERN_DEVIATION:
+        stage = "pattern"
+    elif (
+        prev.get("stage") == "pattern"
+        and ratio is not None
+        and abs(ratio - 1.0) > ANOMALY_PATTERN_RELEASE
+    ):
+        stage = "pattern"
+    elif prev.get("stage") == "pattern" and ratio is None:
+        stage = "pattern"
+    pattern_kwh = None
+    estimate = algo.get("pv_pattern_estimate")
+    if isinstance(estimate, dict) and estimate.get("estimated_kwh") is not None:
+        try:
+            pattern_kwh = float(estimate["estimated_kwh"])
+        except (TypeError, ValueError):
+            pattern_kwh = None
+    if stage == "pattern" and pattern_kwh is None:
+        stage = "none"
+    return {
+        "date": today,
+        "stage": stage,
+        "cumulative": True,
+        "ratio": None if ratio is None else round(ratio, 4),
+        "historical_so_far_kwh": None if hist is None else round(hist, 3),
+        "actual_so_far_kwh": round(actual, 3),
+        "pattern_kwh": None if pattern_kwh is None else round(pattern_kwh, 3),
+        "latched": stage == "zero",
+    }
+
+
 def resolve_forward_pv_inputs(
     algo: Dict[str, Any],
     mode: Any,
     *,
     now: Optional[datetime] = None,
+    config: Optional[Dict[str, Any]] = None,
+    anomaly_latch: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """PV- oder Musterschätzung für Zukauf, Sicherheit, Nachtboden und Resttage.
+    """Schalt-PV aus simulate_battery_horizon, plus die Anomalie nur für diesen Rechner.
 
-    pv: reine Open-Meteo-Werte, ohne Muster-Override.
-    pattern: Musterschätzung für heute; morgen/übermorgen mit dem Tagesverhältnis
-    Muster/OMS skaliert, damit alle Vorwärtspfade dieselbe Quelle nutzen.
+    Stunden kommen aus _pv_hours_for_date und werden mit Band-Dämpfung und
+    Risikofaktor multipliziert. mode wird ignoriert. Der Algorithmus bleibt unberührt.
     """
-    chosen = normalize_pv_estimate_mode(mode)
+    del mode
     now = now or datetime.now()
-    oms_today = _optional_kwh(algo.get("pv_yield_today_kwh"))
-    oms_tom = _optional_kwh(algo.get("pv_yield_tomorrow_kwh"))
-    oms_after = _optional_kwh(algo.get("pv_yield_day_after_kwh"))
-    oms_hours = algo.get("pv_forecast_today_hours")
-    trust = _clamp_kw(_f(algo.get("forecast_trust"), 0.85), 0.3, 1.0)
-    if chosen == PV_ESTIMATE_MODE_PV:
-        day_total = oms_today
-        today_hours = oms_hours if isinstance(oms_hours, dict) else None
-        ratio = 1.0
-        source = "pv"
+    algo = algo if isinstance(algo, dict) else {}
+    cfg = _switch_config(config)
+    factor = _switch_pv_factor(cfg, algo)
+    anchor = now.date()
+    raw_today = _switch_hours(algo, anchor, anchor)
+    raw_tomorrow = _switch_hours(algo, anchor + timedelta(days=1), anchor)
+    raw_after = _switch_hours(algo, anchor + timedelta(days=2), anchor)
+    unscaled_today_kwh = _hour_sum(raw_today)
+    unscaled_tomorrow_kwh = _hour_sum(raw_tomorrow)
+    unscaled_after_kwh = _hour_sum(raw_after)
+    anomaly = evaluate_today_pv_anomaly(algo, raw_today, now, anomaly_latch)
+    stage = anomaly.get("stage")
+    if stage == "zero":
+        raw_today = {key: 0.0 for key in (raw_today or {"h12": 0.0})}
+        source = "anomalie_null"
+    elif stage == "pattern":
+        base = _hour_sum(raw_today)
+        pattern_kwh = anomaly.get("pattern_kwh")
+        if base > 0.05 and pattern_kwh is not None:
+            stretch = float(pattern_kwh) / base
+            raw_today = {
+                key: float(value or 0.0) * stretch for key, value in raw_today.items()
+            }
+        source = "muster"
     else:
-        pattern = algo.get("pv_pattern_estimate") if isinstance(algo.get("pv_pattern_estimate"), dict) else {}
-        estimated = _optional_kwh(pattern.get("estimated_kwh"))
-        if estimated is None:
-            estimated = _optional_kwh(pattern.get("similar_estimate_kwh"))
-        if estimated is None:
-            estimated = _optional_kwh(pattern.get("pace_estimate_kwh"))
-        oms_ref = oms_today or _optional_kwh(pattern.get("oms_forecast_kwh"))
-        if estimated is not None and oms_ref is not None and oms_ref > 0.5:
-            ratio = max(0.05, min(1.5, float(estimated) / float(oms_ref)))
-        elif estimated is not None:
-            ratio = 1.0
-        else:
-            ratio = 1.0
-        day_total = estimated if estimated is not None else oms_today
-        today_hours = _scale_pv_hour_map(oms_hours, ratio) if estimated is not None else (
-            oms_hours if isinstance(oms_hours, dict) else None
-        )
-        source = "pattern" if estimated is not None else "pv_fallback"
-    tomorrow_pv = None if oms_tom is None else round(float(oms_tom) * ratio, 4)
-    day_after_pv = None if oms_after is None else round(float(oms_after) * ratio, 4)
+        source = "steuerungsalgorithmus"
+    today_hours = _scale_hour_map(raw_today, factor)
+    tomorrow_hours = _scale_hour_map(raw_tomorrow, factor)
+    after_hours = _scale_hour_map(raw_after, factor)
+    day_total = 0.0 if stage == "zero" else (
+        None if today_hours is None else round(_hour_sum(today_hours), 4)
+    )
+    tomorrow_pv = None if tomorrow_hours is None else round(_hour_sum(tomorrow_hours), 4)
+    day_after_pv = None if after_hours is None else round(_hour_sum(after_hours), 4)
+    trust = _clamp_kw(_f(algo.get("forecast_trust"), 0.85), 0.3, 1.0)
     actual_pv = algo.get("live_pv_kwh_actual")
     today_rest = forecast_rest_today_kwh(today_hours, now, day_total, actual_pv)
     today_shortfall = today_pv_shortfall_kwh(today_hours, now, actual_pv, day_total)
-    horizon = hours_until_morning_sun(
-        now,
-        today_hours,
-        algo.get("pv_forecast_tomorrow_hours"),
-    )
+    horizon = hours_until_morning_sun(now, today_hours, tomorrow_hours)
     daylight = in_pv_daylight(now, today_hours)
     return {
-        "mode": chosen,
+        "mode": PV_ESTIMATE_MODE_PV,
         "source": source,
-        "ratio": round(float(ratio), 4),
+        "ratio": round(float(factor), 4),
         "trust": trust,
-        "today_kwh": None if day_total is None else round(float(day_total), 4),
+        "today_kwh": day_total,
         "today_rest_kwh": today_rest,
         "today_shortfall_kwh": today_shortfall,
         "tomorrow_kwh": tomorrow_pv,
         "day_after_kwh": day_after_pv,
         "today_hours": today_hours,
+        "tomorrow_hours": tomorrow_hours,
         "hours_until_sun": horizon,
         "daylight": daylight,
-        "oms_today_kwh": oms_today,
-        "oms_tomorrow_kwh": oms_tom,
-        "oms_day_after_kwh": oms_after,
+        "anomaly": anomaly,
+        "oms_today_kwh": None if unscaled_today_kwh <= 0 else round(unscaled_today_kwh, 4),
+        "oms_tomorrow_kwh": None if unscaled_tomorrow_kwh <= 0 else round(unscaled_tomorrow_kwh, 4),
+        "oms_day_after_kwh": None if unscaled_after_kwh <= 0 else round(unscaled_after_kwh, 4),
     }
+
+
+def dashboard_yield_anomaly(
+    algo: Dict[str, Any],
+    config: Optional[Dict[str, Any]] = None,
+    latch: Optional[Dict[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Anzeige für das Kästchen Ertrag heute. Ändert keine Schaltentscheidung."""
+    resolved = resolve_forward_pv_inputs(
+        algo, None, now=now, config=config, anomaly_latch=latch
+    )
+    anomaly = resolved.get("anomaly") if isinstance(resolved.get("anomaly"), dict) else {}
+    if anomaly.get("stage") == "zero":
+        return {
+            "anomaly_zero": True,
+            "assumed_today_kwh": 0,
+            "anomaly_lines": [
+                "Eine Anomalie hat gegriffen",
+                "Es wird heute erwartet, dass nichts produziert wird.",
+            ],
+        }
+    return {"anomaly_zero": False, "assumed_today_kwh": None, "anomaly_lines": []}
 
 
 def _forward_for_report(
@@ -2903,6 +3026,7 @@ def _forward_for_report(
     hours_until_plan: Optional[float] = None,
     pv_estimate_mode: Any = PV_ESTIMATE_MODE_PV,
     rest_controls: Optional[Dict[str, Any]] = None,
+    anomaly_latch: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Baut den angezeigten Dauer-Zukauf aus Steuerungsdaten und Glättung."""
     bases: List[float] = []
@@ -2924,7 +3048,13 @@ def _forward_for_report(
         daily = sum(bases) / len(bases) if bases else None
         scale = normalize_base_load_scale(algo.get("base_load_scale"))
         now = datetime.now()
-        pv_in = resolve_forward_pv_inputs(algo, pv_estimate_mode, now=now)
+        pv_in = resolve_forward_pv_inputs(
+            algo,
+            pv_estimate_mode,
+            now=now,
+            config=cfg,
+            anomaly_latch=anomaly_latch,
+        )
         trust = float(pv_in["trust"])
         tomorrow_pv = pv_in.get("tomorrow_kwh")
         day_after_pv = pv_in.get("day_after_kwh")
@@ -3017,6 +3147,7 @@ def _forward_for_report(
         "parts": parts,
         "lock": lock,
         "days_used": len(bases),
+        "anomaly": pv_in.get("anomaly") if isinstance(pv_in, dict) else None,
     }
 
 
@@ -3036,13 +3167,9 @@ def _purchase_for_report(
         if storage_kwh is None:
             raw_storage = cfg.get("storage_kwh")
             storage_kwh = None if raw_storage is None else float(raw_storage)
-        raw_pv = algo.get("pv_yield_tomorrow_kwh")
-        tomorrow_pv = None if raw_pv is None else float(raw_pv)
-        horizon = hours_until_morning_sun(
-            datetime.now(),
-            algo.get("pv_forecast_today_hours"),
-            algo.get("pv_forecast_tomorrow_hours"),
-        )
+        pv_in = resolve_forward_pv_inputs(algo, None, config=cfg)
+        tomorrow_pv = pv_in.get("tomorrow_kwh")
+        horizon = float(pv_in.get("hours_until_sun") or 1.0)
         daily = _recent_daily_base_kwh(algo, days, today)
     except Exception:
         return {"kw": None}
@@ -3545,7 +3672,13 @@ def get_report(base_dir: str) -> Dict[str, Any]:
             hours_until_plan=hours_plan,
             pv_estimate_mode=targets.get("pv_estimate_mode"),
             rest_controls=targets,
+            anomaly_latch=state.get("pv_anomaly")
+            if isinstance(state.get("pv_anomaly"), dict)
+            else None,
         )
+        if isinstance(forward.get("anomaly"), dict):
+            state["pv_anomaly"] = forward["anomaly"]
+            report["pv_anomaly"] = forward["anomaly"]
         if (
             forward.get("kw") is None
             and not forward.get("parts")
@@ -3752,10 +3885,7 @@ def save_targets(base_dir: str, updates: Dict[str, Any]) -> Dict[str, Any]:
                     f"{SAFETY_DIVISOR_MAX:g} liegen"
                 )
             targets["safety_divisor"] = divisor
-        if "pv_estimate_mode" in updates:
-            targets["pv_estimate_mode"] = normalize_pv_estimate_mode(
-                updates.get("pv_estimate_mode")
-            )
+        targets.pop("pv_estimate_mode", None)
         if "purchase_min_soc_percent" in updates:
             chosen = normalize_purchase_min_soc(updates.get("purchase_min_soc_percent"))
             if chosen is None:

@@ -1914,8 +1914,6 @@ def api_grundverbrauch_ziele():
         updates["safety_interval_unit"] = payload.get("safety_interval_unit")
     if "safety_divisor" in payload:
         updates["safety_divisor"] = payload.get("safety_divisor")
-    if "pv_estimate_mode" in payload:
-        updates["pv_estimate_mode"] = payload.get("pv_estimate_mode")
     for key in (
         "rest_soc_setpoint_percent",
         "rest_bv_risk_tomorrow_percent",
@@ -2399,7 +2397,30 @@ def flow_data():
         from control_algorithm.config import load_config, load_state
         from control_algorithm.pv_pattern_estimate import role_overview_yields
 
-        flow["role_pv"] = role_overview_yields(load_state(), load_config())
+        algo_state = load_state()
+        algo_cfg = load_config()
+        flow["role_pv"] = role_overview_yields(algo_state, algo_cfg)
+        try:
+            from grundverbrauch_rechner import (
+                _load_state,
+                _state_path,
+                dashboard_yield_anomaly,
+            )
+
+            gvr_state = _load_state(_state_path(os.path.dirname(__file__)))
+            overlay = dashboard_yield_anomaly(
+                algo_state,
+                algo_cfg,
+                gvr_state.get("pv_anomaly")
+                if isinstance(gvr_state.get("pv_anomaly"), dict)
+                else None,
+            )
+            if overlay.get("anomaly_zero"):
+                flow["role_pv"]["assumed_today_kwh"] = 0
+                flow["role_pv"]["anomaly_zero"] = True
+                flow["role_pv"]["anomaly_lines"] = overlay.get("anomaly_lines") or []
+        except Exception:
+            pass
     except Exception:
         flow["role_pv"] = {
             "assumed_today_kwh": None,

@@ -1493,158 +1493,242 @@ class SafetyCorrectionTests(unittest.TestCase):
 
 
 class PvEstimateModeTests(unittest.TestCase):
-    """Umschalter PV-Schätzung vs. Musterschätzung für alle Vorwärtspfade."""
+    """Eine PV-Quelle: die Prognose des Steuerungsalgorithmus."""
 
-    def test_default_is_pv_and_aliases_normalize(self):
+    def test_stored_mode_is_ignored(self):
         from grundverbrauch_rechner import (
-            PV_ESTIMATE_MODE_PATTERN,
             PV_ESTIMATE_MODE_PV,
             default_targets,
             normalize_pv_estimate_mode,
         )
 
-        self.assertEqual(default_targets()["pv_estimate_mode"], PV_ESTIMATE_MODE_PV)
+        self.assertNotIn("pv_estimate_mode", default_targets())
         self.assertEqual(normalize_pv_estimate_mode(None), PV_ESTIMATE_MODE_PV)
         self.assertEqual(normalize_pv_estimate_mode("pv"), PV_ESTIMATE_MODE_PV)
-        self.assertEqual(normalize_pv_estimate_mode("pattern"), PV_ESTIMATE_MODE_PATTERN)
-        self.assertEqual(normalize_pv_estimate_mode("Muster"), PV_ESTIMATE_MODE_PATTERN)
+        self.assertEqual(normalize_pv_estimate_mode("pattern"), PV_ESTIMATE_MODE_PV)
+        self.assertEqual(normalize_pv_estimate_mode("Muster"), PV_ESTIMATE_MODE_PV)
         self.assertEqual(
-            normalize_pv_estimate_mode("Musterschätzung"), PV_ESTIMATE_MODE_PATTERN
+            normalize_pv_estimate_mode("Musterschätzung"), PV_ESTIMATE_MODE_PV
         )
 
-    def test_resolve_pattern_scales_all_forward_days(self):
+    def _switch_config(self):
+        return {
+            "risk_factor_percent": 80.0,
+            "storage_kwh": 0,
+            "max_soc_percent": 95,
+            "min_soc_percent": 35,
+        }
+
+    def _hours(self, start, end, each):
+        return {f"h{hour:02d}": each for hour in range(start, end)}
+
+    def test_forward_pv_uses_switch_hours_not_raw_yield(self):
         from datetime import datetime
 
         from grundverbrauch_rechner import resolve_forward_pv_inputs
 
         now = datetime(2026, 11, 20, 10, 0, 0)
         algo = {
-            "pv_yield_today_kwh": 20.0,
-            "pv_yield_tomorrow_kwh": 40.0,
-            "pv_yield_day_after_kwh": 30.0,
-            "pv_forecast_today_hours": {str(h): 20.0 / 24.0 for h in range(24)},
+            "pv_yield_today_kwh": 50.0,
+            "pv_yield_tomorrow_kwh": 90.0,
+            "pv_yield_day_after_kwh": 70.0,
+            "pv_forecast_today_hours": self._hours(8, 18, 2.0),
+            "pv_forecast_tomorrow_hours": self._hours(8, 18, 4.0),
+            "pv_forecast_day_after_hours": self._hours(8, 18, 3.0),
             "forecast_trust": 0.85,
-            "live_pv_kwh_actual": 5.0,
-            "pv_pattern_estimate": {
-                "estimated_kwh": 10.0,
-                "oms_forecast_kwh": 20.0,
-            },
+            "pv_pattern_estimate": {"estimated_kwh": 10.0},
         }
-        pv = resolve_forward_pv_inputs(algo, "pv", now=now)
-        self.assertEqual(pv["mode"], "pv")
-        self.assertEqual(pv["source"], "pv")
-        self.assertEqual(pv["today_kwh"], 20.0)
-        self.assertEqual(pv["tomorrow_kwh"], 40.0)
-        self.assertEqual(pv["day_after_kwh"], 30.0)
+        pv = resolve_forward_pv_inputs(
+            algo, "pattern", now=now, config=self._switch_config()
+        )
+        # 10 Stunden × 2 kWh × Risikofaktor 0,8. Die rohe 50-kWh-Zahl bleibt außen vor.
+        self.assertEqual(pv["source"], "steuerungsalgorithmus")
+        self.assertAlmostEqual(pv["today_kwh"], 16.0, places=3)
+        self.assertAlmostEqual(pv["tomorrow_kwh"], 32.0, places=3)
+        self.assertAlmostEqual(pv["day_after_kwh"], 24.0, places=3)
+        self.assertAlmostEqual(pv["ratio"], 0.8, places=3)
 
-        muster = resolve_forward_pv_inputs(algo, "pattern", now=now)
-        self.assertEqual(muster["mode"], "pattern")
-        self.assertEqual(muster["source"], "pattern")
-        self.assertEqual(muster["today_kwh"], 10.0)
-        self.assertAlmostEqual(muster["ratio"], 0.5, places=4)
-        self.assertAlmostEqual(muster["tomorrow_kwh"], 20.0, places=3)
-        self.assertAlmostEqual(muster["day_after_kwh"], 15.0, places=3)
-        self.assertIsNotNone(muster["today_rest_kwh"])
-        self.assertLess(muster["today_rest_kwh"], pv["today_rest_kwh"])
-
-    def test_pattern_feeds_purchase_safety_night_and_rest(self):
-        """Musterschätzung senkt PV-Gutschrift → Zukauf, Sicherheit, Nachtboden, Rest."""
+    def test_active_override_hours_replace_weather_hours(self):
         from datetime import datetime
 
-        from grundverbrauch_rechner import forward_purchase_kw, resolve_forward_pv_inputs
+        from grundverbrauch_rechner import resolve_forward_pv_inputs
 
+        now = datetime(2026, 11, 20, 10, 0, 0)
         algo = {
-            "pv_yield_today_kwh": 40.0,
-            "pv_yield_tomorrow_kwh": 50.0,
-            "pv_yield_day_after_kwh": 40.0,
-            "pv_forecast_today_hours": {str(h): 40.0 / 24.0 for h in range(24)},
-            "forecast_trust": 0.85,
-            # Ist ≈ vergangene Prognose → kein Tages-Rückstand, der den Vergleich verzerrt.
-            "live_pv_kwh_actual": 20.0,
-            "pv_pattern_estimate": {"estimated_kwh": 8.0, "oms_forecast_kwh": 40.0},
+            "pv_yield_today_kwh": 50.0,
+            "pv_forecast_today_hours": self._hours(8, 18, 5.0),
+            "pv_forecast_override": {"active": True, "date": "2026-11-20"},
+            "pv_effective_today_hours": self._hours(8, 18, 1.0),
+            "pv_forecast_tomorrow_hours": self._hours(8, 18, 4.0),
         }
-        now = datetime(2026, 11, 20, 12, 0, 0)
-        pv_in = resolve_forward_pv_inputs(algo, "pv", now=now)
-        muster_in = resolve_forward_pv_inputs(algo, "pattern", now=now)
-        self.assertAlmostEqual(pv_in["today_shortfall_kwh"], 0.0, places=2)
-        # Am Tag: kein Nachtboden, damit der Zukauf die PV-Quelle zeigt.
-        day_common = dict(
-            soc_percent=50.0,
-            storage_kwh=41.0,
-            min_soc_percent=35.0,
-            daily_base_kwh=24.0,
-            base_load_scale=1.0,
-            forecast_trust=0.85,
-            hours_until_sun=6.0,
-            daylight=True,
-            night_kwh=12.0,
-            house_kwh=30.0,
-            weekday_kwh=24.0,
-            recent_48h_kwh=24.0,
+        pv = resolve_forward_pv_inputs(
+            algo, None, now=now, config=self._switch_config()
         )
-        pv_day = forward_purchase_kw(
-            tomorrow_pv_kwh=pv_in["tomorrow_kwh"],
-            day_after_pv_kwh=pv_in["day_after_kwh"],
-            today_pv_kwh=pv_in["today_rest_kwh"],
-            today_shortfall_kwh=pv_in["today_shortfall_kwh"],
-            **day_common,
-        )
-        muster_day = forward_purchase_kw(
-            tomorrow_pv_kwh=muster_in["tomorrow_kwh"],
-            day_after_pv_kwh=muster_in["day_after_kwh"],
-            today_pv_kwh=muster_in["today_rest_kwh"],
-            today_shortfall_kwh=muster_in["today_shortfall_kwh"],
-            **day_common,
-        )
-        self.assertGreater(muster_day["kw"], pv_day["kw"])
-        self.assertGreater(muster_day["p_day"], pv_day["p_day"])
-        self.assertEqual(muster_day["new_risk_kw"], muster_day["kw"])
-        self.assertEqual(pv_day["new_risk_kw"], pv_day["kw"])
-        self.assertLess(muster_day["pv_credit_kwh"], pv_day["pv_credit_kwh"])
-        self.assertLessEqual(muster_day["safety_base_kw"], pv_day["safety_base_kw"])
+        self.assertAlmostEqual(pv["today_kwh"], 8.0, places=3)
+        self.assertAlmostEqual(pv["tomorrow_kwh"], 32.0, places=3)
 
-        night_common = dict(day_common)
-        night_common.update(daylight=False, hours_until_sun=10.0, soc_percent=38.0)
-        pv_night = forward_purchase_kw(
-            tomorrow_pv_kwh=pv_in["tomorrow_kwh"],
-            day_after_pv_kwh=pv_in["day_after_kwh"],
-            today_pv_kwh=pv_in["today_rest_kwh"],
-            today_shortfall_kwh=0.0,
-            **night_common,
-        )
-        muster_night = forward_purchase_kw(
-            tomorrow_pv_kwh=muster_in["tomorrow_kwh"],
-            day_after_pv_kwh=muster_in["day_after_kwh"],
-            today_pv_kwh=muster_in["today_rest_kwh"],
-            today_shortfall_kwh=0.0,
-            **night_common,
-        )
-        self.assertGreater(pv_night["night_bridge_kw"], 0.0)
-        self.assertGreater(muster_night["night_bridge_kw"], 0.0)
-        self.assertEqual(pv_night["night_bridge_kw"], muster_night["night_bridge_kw"])
-        # Nachtboden selbst ist PV-unabhängig; p_day folgt weiter der Quelle.
-        # Der Rest liegt über dem Zukauf, weil der Sollwert 45 % über dem SoC 38 % liegt.
-        self.assertGreater(muster_night["p_day"], pv_night["p_day"])
-        from grundverbrauch_rechner import HOURS, REST_SOC_SETPOINT_DEFAULT
+    def _history_day(self):
+        hours = {f"h{hour:02d}": 0.0 for hour in range(24)}
+        hours["h08"] = 10.0
+        hours["h09"] = 10.0
+        return {
+            "date": "2026-11-19",
+            "predicted": 50.0,
+            "actual": 40.0,
+            "actual_hours": hours,
+        }
 
-        gap_kw = (REST_SOC_SETPOINT_DEFAULT - 38.0) / 100.0 * 41.0 / HOURS
-        self.assertAlmostEqual(
-            pv_night["new_risk_kw"], round(pv_night["kw"] + gap_kw, 3), places=3
-        )
-        self.assertAlmostEqual(
-            muster_night["new_risk_kw"], round(muster_night["kw"] + gap_kw, 3), places=3
-        )
-        self.assertGreater(pv_night["new_risk_kw"], pv_night["kw"])
+    def test_half_deviation_switches_to_stored_pattern(self):
+        from datetime import datetime
 
-    def test_save_targets_persists_and_toggles_both_ways(self):
+        from grundverbrauch_rechner import resolve_forward_pv_inputs
+
+        now = datetime(2026, 11, 20, 10, 0, 0)
+        actual = {f"h{hour:02d}": 0.0 for hour in range(24)}
+        actual["h08"] = 5.0
+        actual["h09"] = 4.5
+        algo = {
+            "pv_forecast_today_hours": self._hours(8, 18, 5.0),
+            "pv_forecast_tomorrow_hours": self._hours(8, 18, 4.0),
+            "hour_actual_today": actual,
+            "yield_history": [self._history_day()],
+            "pv_pattern_estimate": {"estimated_kwh": 25.0},
+        }
+        neutral = dict(self._switch_config())
+        neutral["risk_factor_percent"] = 100.0
+        pv = resolve_forward_pv_inputs(algo, None, now=now, config=neutral)
+        self.assertEqual(pv["anomaly"]["stage"], "pattern")
+        self.assertTrue(pv["anomaly"]["cumulative"])
+        self.assertEqual(pv["source"], "muster")
+        self.assertAlmostEqual(pv["today_kwh"], 25.0, places=3)
+        self.assertAlmostEqual(pv["tomorrow_kwh"], 40.0, places=3)
+
+    def test_deeper_shortfall_zeros_today_and_stays_latched(self):
+        from datetime import datetime
+
+        from grundverbrauch_rechner import dashboard_yield_anomaly, resolve_forward_pv_inputs
+
+        now = datetime(2026, 11, 20, 10, 0, 0)
+        actual = {f"h{hour:02d}": 0.0 for hour in range(24)}
+        actual["h08"] = 4.0
+        actual["h09"] = 4.0
+        algo = {
+            "pv_forecast_today_hours": self._hours(8, 18, 5.0),
+            "hour_actual_today": actual,
+            "yield_history": [self._history_day()],
+            "pv_pattern_estimate": {"estimated_kwh": 25.0},
+        }
+        neutral = dict(self._switch_config())
+        neutral["risk_factor_percent"] = 100.0
+        pv = resolve_forward_pv_inputs(algo, None, now=now, config=neutral)
+        self.assertEqual(pv["anomaly"]["stage"], "zero")
+        self.assertEqual(pv["today_kwh"], 0.0)
+        self.assertEqual(pv["source"], "anomalie_null")
+        recovered = dict(algo)
+        recovered["hour_actual_today"] = self._hours(8, 10, 10.0)
+        held = resolve_forward_pv_inputs(
+            recovered,
+            None,
+            now=now,
+            config=neutral,
+            anomaly_latch=pv["anomaly"],
+        )
+        self.assertEqual(held["anomaly"]["stage"], "zero")
+        self.assertEqual(held["today_kwh"], 0.0)
+        box = dashboard_yield_anomaly(
+            recovered, neutral, pv["anomaly"], now=now
+        )
+        self.assertTrue(box["anomaly_zero"])
+        self.assertEqual(box["assumed_today_kwh"], 0)
+        self.assertIn("Eine Anomalie hat gegriffen", box["anomaly_lines"])
+        self.assertIn(
+            "Es wird heute erwartet, dass nichts produziert wird.",
+            box["anomaly_lines"],
+        )
+
+    def test_pattern_returns_when_history_is_close_again(self):
+        from datetime import datetime
+
+        from grundverbrauch_rechner import resolve_forward_pv_inputs
+
+        now = datetime(2026, 11, 20, 10, 0, 0)
+        algo = {
+            "pv_forecast_today_hours": self._hours(8, 18, 5.0),
+            "hour_actual_today": {"h08": 10.0, "h09": 9.0},
+            "yield_history": [self._history_day()],
+            "pv_pattern_estimate": {"estimated_kwh": 25.0},
+        }
+        neutral = dict(self._switch_config())
+        neutral["risk_factor_percent"] = 100.0
+        latch = {"date": "2026-11-20", "stage": "pattern"}
+        pv = resolve_forward_pv_inputs(
+            algo, None, now=now, config=neutral, anomaly_latch=latch
+        )
+        self.assertEqual(pv["anomaly"]["stage"], "none")
+        self.assertAlmostEqual(pv["today_kwh"], 50.0, places=3)
+
+    def test_yield_history_keeps_past_actual_and_estimate(self):
+        from grundverbrauch_rechner import _yield_maps
+
+        remembered = _yield_maps(
+            {
+                "yield_history": [
+                    {
+                        "date": "2026-12-01",
+                        "actual": 18.0,
+                        "predicted": 22.0,
+                        "actual_hours": {"h10": 2.0},
+                    },
+                    {"date": "2026-12-02", "predicted": 9.0, "excluded": True, "actual": 1.0},
+                ]
+            }
+        )
+        self.assertEqual(remembered["2026-12-01"]["actual"], 18.0)
+        self.assertEqual(remembered["2026-12-01"]["predicted"], 22.0)
+        self.assertNotIn("2026-12-02", remembered)
+
+    def test_weather_comes_from_algorithm_forecast(self):
+        from datetime import date
+        from unittest.mock import patch
+
+        from grundverbrauch_rechner import algorithm_weather_outlook, fetch_week_weather
+
+        today = date(2026, 12, 8)
+        by_date = {}
+        for offset, kwh in enumerate([20, 18, 16, 12, 8, 6, 5]):
+            day = (today + timedelta(days=offset)).isoformat()
+            by_date[day] = {"daily_kwh": kwh, "offset": offset}
+        algo = {
+            "pv_forecast_by_date": by_date,
+            "last_weather_fetch": "2026-12-08T08:00:00",
+        }
+
+        def _boom(*_args, **_kwargs):
+            raise AssertionError("eigener Wetterabruf")
+
+        with patch("control_algorithm.weather.fetch_forecast", side_effect=_boom):
+            meta, cache = algorithm_weather_outlook(today, algo)
+            again, _cache = fetch_week_weather({}, today, algo=algo)
+        self.assertTrue(meta["ok"])
+        self.assertEqual(meta["source"], "steuerungsalgorithmus")
+        self.assertEqual(meta["days"][0]["pv_kwh"], 20.0)
+        self.assertEqual(meta["days"][6]["pv_kwh"], 5.0)
+        self.assertGreater(meta["worsening_score"], 0.2)
+        self.assertEqual(meta["fetched_at"], "2026-12-08T08:00:00")
+        self.assertEqual(again["source"], "steuerungsalgorithmus")
+        self.assertEqual(cache["source"], "steuerungsalgorithmus")
+        empty, _empty_cache = algorithm_weather_outlook(today, {})
+        self.assertFalse(empty["ok"])
+        self.assertIn("Steuerungsalgorithmus", empty["error"])
+
+    def test_save_targets_drops_estimate_mode(self):
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
 
         from grundverbrauch_rechner import (
-            PV_ESTIMATE_MODE_PATTERN,
-            PV_ESTIMATE_MODE_PV,
             _load_state,
+            _save_state,
             _state_path,
             default_targets,
             save_targets,
@@ -1668,33 +1752,15 @@ class PvEstimateModeTests(unittest.TestCase):
                 "grundverbrauch_rechner.get_report", side_effect=_fake_report
             ):
                 first = save_targets(tmp, {"pv_estimate_mode": "pattern"})
-                self.assertEqual(
-                    first["targets"]["pv_estimate_mode"], PV_ESTIMATE_MODE_PATTERN
-                )
+                self.assertNotIn("pv_estimate_mode", first["targets"])
                 loaded = _load_state(_state_path(tmp))
-                self.assertEqual(
-                    loaded["targets"]["pv_estimate_mode"], PV_ESTIMATE_MODE_PATTERN
-                )
+                self.assertNotIn("pv_estimate_mode", loaded["targets"])
 
-                back = save_targets(tmp, {"pv_estimate_mode": "pv"})
-                self.assertEqual(
-                    back["targets"]["pv_estimate_mode"], PV_ESTIMATE_MODE_PV
-                )
-                again = _load_state(_state_path(tmp))
-                self.assertEqual(
-                    again["targets"]["pv_estimate_mode"], PV_ESTIMATE_MODE_PV
-                )
-
-            # Ohne explizites Feld bleibt der Default PV.
             bare = _load_state(_state_path(tmp))
-            bare["targets"].pop("pv_estimate_mode", None)
-            from grundverbrauch_rechner import _save_state
-
+            bare["targets"]["pv_estimate_mode"] = "pattern"
             _save_state(_state_path(tmp), bare)
             restored = _load_state(_state_path(tmp))
-            self.assertEqual(
-                restored["targets"]["pv_estimate_mode"], PV_ESTIMATE_MODE_PV
-            )
+            self.assertNotIn("pv_estimate_mode", restored["targets"])
 
     def test_below_floor_daylight_zero_purchase_despite_soc(self):
         """Unter 35 % am Tag: hohe PV-Gutschrift → p_day 0; Boden nur in Sicherheit."""

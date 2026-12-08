@@ -3069,12 +3069,23 @@
       const assumed = document.getElementById("role_yield_assumed");
       const pattern = document.getElementById("role_yield_pattern");
       const assumedNote = document.getElementById("role_yield_assumed_note");
-      if (assumed) assumed.textContent = fmtYieldKwh(yields.assumed_today_kwh);
+      if (assumed) {
+        assumed.textContent = yields.anomaly_zero
+          ? fmtYieldKwh(0)
+          : fmtYieldKwh(yields.assumed_today_kwh);
+      }
       if (pattern) pattern.textContent = fmtYieldKwh(yields.pattern_kwh);
       if (assumedNote) {
-        assumedNote.textContent = yields.override_active
-          ? "Muster-Override aktiv, danach Risiko und Band-Dämpfung"
-          : "Was die Steuerung für heute ansetzt, nach Risiko, Dämpfung und Lernfaktoren";
+        if (yields.anomaly_zero) {
+          const lines = yields.anomaly_lines || [];
+          assumedNote.textContent = lines.length
+            ? lines.join(" ")
+            : "Eine Anomalie hat gegriffen. Es wird heute erwartet, dass nichts produziert wird.";
+        } else {
+          assumedNote.textContent = yields.override_active
+            ? "Muster-Override aktiv, danach Risiko und Band-Dämpfung"
+            : "Was die Steuerung für heute ansetzt, nach Risiko, Dämpfung und Lernfaktoren";
+        }
       }
       const setKw = (id, key) => {
         const el = document.getElementById(id);

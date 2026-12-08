@@ -128,6 +128,44 @@ class FaultScanTests(unittest.TestCase):
             self.assertIn("Empfehlung:", text)
             self.assertEqual(fault_scan.load_store(cfg)["findings"], {})
 
+    def test_community_name_uses_entered_name_then_node_name(self):
+        self.assertEqual(
+            fault_scan.community_control_name({"display_name": " Haus Martin ", "node_name": "piminer"}),
+            "Haus Martin",
+        )
+        self.assertEqual(fault_scan.community_control_name({"display_name": "", "node_name": "piminer"}), "piminer")
+        self.assertEqual(fault_scan.community_control_name({}), "")
+
+    def test_report_and_caption_show_name_and_serial(self):
+        import send_telegram
+
+        meta = {
+            "report_version": 2,
+            "period_days": 14,
+            "steuerungsname": "Haus Martin",
+            "seriennummer": "abc123def456",
+            "software": {},
+            "severity_counts": {},
+            "health": {},
+        }
+        text = fault_scan.render_text(meta, [])
+        caption = send_telegram.format_caption(meta)
+        self.assertIn("Steuerungsname: Haus Martin", text)
+        self.assertIn("Seriennummer:   abc123def456", text)
+        self.assertIn("Steuerungsname: Haus Martin", caption)
+        self.assertIn("Seriennummer: abc123def456", caption)
+
+    def test_live_report_uses_community_name_and_board_serial(self):
+        import send_telegram
+
+        name = fault_scan.community_control_name()
+        serial = fault_scan.cpu_serial()
+        self.assertEqual(name, "piminer")
+        self.assertTrue(serial)
+        caption = send_telegram.format_caption({"report_version": 2, "period_days": 14, "software": {}})
+        self.assertIn(f"Steuerungsname: {name}", caption)
+        self.assertIn(f"Seriennummer: {serial}", caption)
+
     def test_nothing_to_report_queues_no_package(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp))

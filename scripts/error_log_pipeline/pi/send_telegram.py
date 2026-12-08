@@ -292,9 +292,12 @@ def archive_wishes(outbox: Path, sent_dir: Path) -> None:
 def format_caption(meta: Dict[str, Any]) -> str:
     soft = meta.get("software") or {}
     top = meta.get("top_errors") or []
+    name, serial = fault_scan.report_origin(meta)
+    origin = [f"Steuerungsname: {name}", f"Seriennummer: {serial}"]
     if int(meta.get("report_version") or 1) >= 2:
         lines = [
             f"piminer Fehlerbericht ({meta.get('period_days', 14)} Tage)",
+            *origin,
             f"Gerät: {meta.get('host') or soft.get('hostname') or '—'} · Git {soft.get('git_sha') or '—'}",
             f"Zeitraum bis: {meta.get('period_label')}",
             f"Ergebnis: {fault_scan.summary_line(meta.get('severity_counts') or {})}",
@@ -306,6 +309,7 @@ def format_caption(meta: Dict[str, Any]) -> str:
         return "\n".join(lines)
     lines = [
         f"piminer Fehlerbericht ({meta.get('period_days', 14)} Tage)",
+        *origin,
         f"Host: {meta.get('host') or soft.get('hostname') or '—'}",
         f"Zeitraum bis: {meta.get('period_label')}",
         f"Einträge: {meta.get('event_count', 0)}",
@@ -341,9 +345,12 @@ def build_plaintext_report(gz: Path, meta: Dict[str, Any]) -> str:
                 findings.append(row)
         return fault_scan.render_text(meta, findings)
     soft = meta.get("software") or {}
+    name, serial = fault_scan.report_origin(meta)
     lines: List[str] = [
         "piminer Fehlerbericht",
         "=" * 40,
+        f"Steuerungsname: {name}",
+        f"Seriennummer: {serial}",
         f"Host: {meta.get('host') or soft.get('hostname') or '—'}",
         f"Zeitraum: {meta.get('window_start') or '—'} → {meta.get('window_end') or '—'}",
         f"Label: {meta.get('period_label') or '—'}",
@@ -457,12 +464,17 @@ def run_test(cfg: Dict[str, Any]) -> int:
         print("keine Empfänger konfiguriert (Token/chat_ids fehlen)", file=sys.stderr)
         return 1
     host = socket.gethostname()
+    name, serial = fault_scan.report_origin()
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     failed = 0
     for r in recipients:
         label = "Fehlerbericht-Chat" if r.kind == "fehlerberichte" else "eigene Chat-ID"
         try:
-            send_text(r, f"✅ Testnachricht Fehlerberichte\nGerät: {host}\nZeit: {stamp}\nEmpfänger: {label}")
+            send_text(
+                r,
+                f"✅ Testnachricht Fehlerberichte\nSteuerungsname: {name}\nSeriennummer: {serial}\n"
+                f"Gerät: {host}\nZeit: {stamp}\nEmpfänger: {label}",
+            )
             print(f"test ok → {r.chat_id} ({r.kind})")
         except TelegramError as exc:
             failed += 1
