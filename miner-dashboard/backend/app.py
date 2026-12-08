@@ -1813,13 +1813,13 @@ def grundverbrauchsrechner():
 
 @app.route('/api/grundverbrauch', methods=['GET'])
 def api_grundverbrauch():
-    """Bericht für die Seite. new_risk_kw ist nur Anzeige und geht nicht ins BMS."""
+    """Bericht für die Seite. new_risk_kw geht ins BMS, recommended_kw bleibt die Anzeige."""
     if not session.get('logged_in'):
         return jsonify({"ok": False, "error": "nicht angemeldet"}), 401
     from grundverbrauch_rechner import get_report
 
     report = get_report(os.path.dirname(__file__))
-    report["new_risk_display_only"] = True
+    report["new_risk_display_only"] = False
     return jsonify(report)
 
 

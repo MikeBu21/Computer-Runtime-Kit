@@ -4883,10 +4883,10 @@ def apply_planning_hold(
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     global _manual_write_hold
-    """Planung, keine Netzspitzen: angezeigter Zukauf ab 0,2 kW ins BMS-Register.
+    """Planung, keine Netzspitzen: Rest der letzten Tage ab 0,2 kW ins BMS-Register.
 
     Nur bei eingeschaltetem Schalter. Aus schreibt keinen Zukauf. Hielt die Planung
-    vorher einen Wert, wird er freigegeben. Der Rest der letzten Tage (0,02 kW) zählt nicht.
+    vorher einen Wert, wird er freigegeben. Der angezeigte Empfohlene Zukauf zählt nicht.
     Liegt der Ladestand über dem Sockel, startet der Zukauf auch dann, wenn soc_stop
     vom letzten Sockel noch gesetzt ist. Auf oder unter dem Sockel bleibt der Stopp.
     """
@@ -5148,7 +5148,7 @@ def _linear_window_kw(
 
 
 def _grundverbrauch_floor_kw() -> Optional[float]:
-    """Empfohlener Zukauf vom Grundverbrauchsrechner als Untergrenze in kW.
+    """Rest der letzten Tage vom Grundverbrauchsrechner als Untergrenze in kW.
 
     Fehlt der Wert oder ist er 0, gibt es keine Untergrenze. 0 kW darf die
     Rampe nicht auf 0 ziehen und hebt sie auch nicht an.

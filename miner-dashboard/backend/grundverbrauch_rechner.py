@@ -3649,7 +3649,7 @@ def get_report(base_dir: str) -> Dict[str, Any]:
         # Änderung. Ein bestätigter Abstand ist in wenigen Minuten beim neuen Soll.
         # Deckt der heutige Rest die Last, zieht der PV-Pfad den Soll sofort auf den
         # neuen Zielwert.
-        # weekly/daily bleibt der Rest der letzten Tage und geht nicht ins Register.
+        # weekly/daily ist die alte Rest-Sperre. Ins BMS geht new_risk_kw, der Rest der letzten Tage.
         prev_forward = (
             state.get("forward_purchase")
             if isinstance(state.get("forward_purchase"), dict)
@@ -3732,7 +3732,7 @@ def get_report(base_dir: str) -> Dict[str, Any]:
                 "Deckt der heutige Rest die Last, fällt der "
                 "Soll auf 0 plus den Band-Aufschlag, ohne auf dem alten hohen Wert stehen zu bleiben. "
                 "Normal bis 1,2 kW, bei hoher 48-Stunden-Last bis 1,5 kW. "
-                "Nur bei eingeschaltetem Schalter Planung, keine Netzspitzen geht dieser Wert ins BMS. "
+                "Ins BMS geht nicht dieser Zukauf, sondern der Rest der letzten Tage. "
                 "Zusätzlich: Sicherheitszuschlag mit frei einstellbarem Takt (Minuten oder Stunden, "
                 "intern in Minuten) und Teiler (Standard 24). Ist minus Historie ergibt das Defizit; Defizit/Teiler "
                 "wird kumuliert. Das Feld Empfohlener Zukauf mit Sicherheitsalgorithmus ist "
@@ -3770,7 +3770,7 @@ def get_report(base_dir: str) -> Dict[str, Any]:
         report["safety"] = safety_report
         report["safety_recommended_kw"] = safety_report.get("safety_recommended_kw")
         report["safety_surcharge_kw"] = safety_report.get("surcharge_kw")
-        # Nur Anzeige. recommended_kw und der BMS-Pfad bleiben unverändert.
+        # recommended_kw bleibt die Anzeige Empfohlener Zukauf. Das BMS liest ihn nicht.
         parts_now = report.get("recommended_parts") if isinstance(report.get("recommended_parts"), dict) else {}
         mehrbedarf_kw = None
         override_kw = None
@@ -3796,8 +3796,9 @@ def get_report(base_dir: str) -> Dict[str, Any]:
         )
         report["safety_base_kw"] = base_kw
         report["safety_deviation_kw"] = deviation_kw
-        # Nur Anzeige. Die Rest-Regler und die Socmin-Wand ändern recommended_kw nicht.
+        # Die Rest-Regler ändern recommended_kw nicht. new_risk_kw ist der BMS-Wert.
         report["new_risk_kw"] = parts_now.get("new_risk_kw") if isinstance(parts_now, dict) else None
+        state["new_risk_kw"] = report["new_risk_kw"]
         report["mehrbedarf_morgen_kw"] = mehrbedarf_kw
         report["mehrbedarf_override_kw"] = override_kw
         report["mehrbedarf_day_kw"] = day_share
@@ -3929,14 +3930,14 @@ def save_targets(base_dir: str, updates: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def recommended_import_kw(base_dir: str) -> Optional[float]:
-    """Gespeicherter angezeigter Zukauf in kW, ohne neue Rechnung.
+    """Gespeicherter Rest der letzten Tage in kW, ohne neue Rechnung.
 
-    Das ist der Wert der Karte Empfohlener Zukauf. Der Rest der letzten Tage
-    (weekly/daily, früher 0,02 kW) wird hier nicht gelesen.
+    Das BMS-Register liest new_risk_kw. Die Karte Empfohlener Zukauf
+    (recommended_kw) bleibt nur die Anzeige.
     """
     path = _state_path(base_dir)
     with _lock:
-        raw = _load_state(path).get("recommended_kw")
+        raw = _load_state(path).get("new_risk_kw")
     try:
         if raw is None:
             return None

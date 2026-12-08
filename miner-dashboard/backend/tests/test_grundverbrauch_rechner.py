@@ -370,7 +370,7 @@ class LockTests(unittest.TestCase):
         self.assertGreater(out["night_kwh"], out["headroom_kwh"])
         self.assertIsNotNone(out["kw"])
 
-    def test_import_kw_is_the_displayed_zukauf_not_the_old_rest(self):
+    def test_import_kw_is_the_rest_not_the_displayed_zukauf(self):
         import json
         import tempfile
         from pathlib import Path
@@ -385,13 +385,19 @@ class LockTests(unittest.TestCase):
                     {
                         "recommendation": {"daily_kw": 0.018, "weekly_kw": 0.018},
                         "recommended_kw": 0.83,
+                        "new_risk_kw": 1.25,
                     }
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(recommended_import_kw(tmp), 0.83)
+            self.assertEqual(recommended_import_kw(tmp), 1.25)
             (folder / "grundverbrauch_rechner.json").write_text(
-                json.dumps({"recommendation": {"daily_kw": 0.018, "weekly_kw": 0.018}}),
+                json.dumps(
+                    {
+                        "recommendation": {"daily_kw": 0.018, "weekly_kw": 0.018},
+                        "recommended_kw": 0.83,
+                    }
+                ),
                 encoding="utf-8",
             )
             self.assertIsNone(recommended_import_kw(tmp))
