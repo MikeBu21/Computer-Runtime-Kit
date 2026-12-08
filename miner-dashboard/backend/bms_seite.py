@@ -2435,11 +2435,12 @@ def _ensure_sampler() -> None:
 
 
 def read_live() -> Dict[str, Any]:
-    """Ladezustand, Batterieleistung und Netzbezug. Die Rechnung nimmt den 3-Sekunden-Wert aus dem RAM."""
+    """Ladezustand, Batterie und Netz. Eine Probe älter als ein Schreibtakt wird neu geholt."""
     _ensure_sampler()
     with _sample_lock:
-        if _control_sample:
-            return dict(_control_sample)
+        sample = dict(_control_sample) if _control_sample else None
+    if sample and not _sample_is_stale(sample):
+        return sample
     sample = _read_live_now()
     _store_control_sample(sample)
     return dict(sample)
@@ -2916,12 +2917,12 @@ PEAK_TRIM_GAIN = 0.5
 PEAK_TRIM_EVERY_SEC = 30
 MODE_SWITCH_W = 150
 GRID_DEADBAND_W = 250
-# Zusammengebrochener Zukauf: der Zähler liegt weit unter einem hohen Soll.
-# 300 W und Werte bis 1 kW zählen noch dazu. Ab etwa 1,5 kW ist das ein echter Bezug,
-# der nicht bei jedem Takt neu geschrieben wird. Leichte Rückspeisung gilt noch als ~0.
-HOLD_GRID_COLLAPSE_W = 1000
-HOLD_GRID_COLLAPSE_FLOOR_W = -200
+# Zusammengebrochener Zukauf: der Zähler bleibt weit unter dem Soll.
+# Das gilt für Netz nahe null und für eine Lücke wie 1,7 kW bei 3,2 kW Soll.
+# Die alte Obergrenze von 1 kW hat diesen Fall ausgelassen.
 HOLD_COLLAPSE_GAP_W = 1000
+# Elektriker-Netzladestart. Nur bei der echten Freigabe, und nur auf oder unter dem Sockel.
+ELECTRICIAN_GRID_CHARGE_START = 30
 # Fallback-Alias. Der Regelkreis nutzt _max_sell_w(settings).
 SELL_POWER_MAX_W = TOU_HOLD_POWER_W
 # Programm-Modus 0x00AC–0x00B1: Bit 0–1 Laden (Netz/Generator), Bit 5 Verkaufen.
@@ -2934,6 +2935,8 @@ _discharge_amps = 0
 # "feed": Einspeisung aus Batterie und PV.
 _hold_mode: Optional[str] = None
 _hold_target_w: Optional[int] = None
+# Gescheiterter Zukauf: nicht in den Entlademodus zurückfallen.
+_force_purchase_charge = False
 _peak_trim_w = 0
 _peak_trim_at = 0.0
 
@@ -3054,6 +3057,9 @@ def _choose_import_mode(
     settings: Optional[Dict[str, Any]] = None,
 ) -> str:
     global _hold_mode, _discharge_amps
+    if _force_purchase_charge:
+        _hold_mode = "charge"
+        return "charge"
     discharge_cap = _max_discharge_a(settings)
     need = _battery_need_w(target_w, live)
     soc = None if not live else live.get("soc_percent")
@@ -3197,11 +3203,27 @@ def _purchase_hold_above_sockel(
     return kw is not None
 
 
-def _grid_collapsed_under_target(target_w: int, live: Optional[Dict[str, Any]]) -> bool:
-    """Hoher Zukauf-Soll, gemessenes Netz bleibt weit darunter.
+def _sample_is_stale(live: Optional[Dict[str, Any]]) -> bool:
+    """Probe älter als ein Schreibtakt. Ohne Zeitstempel gilt der übergebene Stand."""
+    if not live or "sampled_at" not in live:
+        return False
+    try:
+        age = time.time() - float(live.get("sampled_at") or 0)
+    except (TypeError, ValueError):
+        return True
+    return age > SAMPLE_GAP_SEC
 
-    300 W bis 1 kW bei mehreren kW Soll ist ein verworfener Halt. Ein Bezug in der
-    Nähe des Solls, oder ab etwa 1,5 kW, wird nicht bei jedem Takt neu geschrieben.
+
+def _purchase_charge_start(soc: float) -> int:
+    """Netzladestart mindestens ein Prozent über dem aktuellen Ladestand, höchstens 100."""
+    return max(0, min(100, int(soc) + 1))
+
+
+def _grid_collapsed_under_target(target_w: int, live: Optional[Dict[str, Any]]) -> bool:
+    """Zukauf-Soll, der Zähler bleibt weit darunter.
+
+    Netz nahe null bei 2,45 kW und 1,7 kW bei 3,2 kW Soll sind derselbe Fehlschlag.
+    Ein Soll unter etwa 0,2 kW ist kein Zukauf.
     """
     grid = _grid_w(live)
     if grid is None:
@@ -3210,11 +3232,7 @@ def _grid_collapsed_under_target(target_w: int, live: Optional[Dict[str, Any]]) 
         target = int(target_w)
     except (TypeError, ValueError):
         return False
-    if target <= HOLD_COLLAPSE_GAP_W:
-        return False
-    if grid < HOLD_GRID_COLLAPSE_FLOOR_W or grid > HOLD_GRID_COLLAPSE_W:
-        return False
-    if grid > target // 2:
+    if target < 200:
         return False
     return target - grid >= HOLD_COLLAPSE_GAP_W
 
@@ -3224,12 +3242,16 @@ def _drop_hold_confirmed(item: Dict[str, Any]) -> None:
     for key in (
         "grid_charge_register",
         "grid_charge_current_register",
+        "grid_charge_start_register",
         "grid_peak_power_register",
         "grid_peak_enable_register",
     ):
         raw = item.get(key)
         if raw is not None:
             _confirmed.pop(int(raw), None)
+    for index in range(PROGRAM_SLOTS):
+        _confirmed.pop(REG_PROGRAM_SOC + index, None)
+        _confirmed.pop(REG_PROGRAM_CHARGE + index, None)
 
 
 def _last_written(writes: List[tuple], address: int) -> Optional[int]:
@@ -4511,7 +4533,9 @@ def apply_write(
     live: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     global _needs_release, _tou_hold_applied, _tou_soc_applied, _release_sent, _release_attempts
-    global _release_pause_until, _soc_floor_released, _hold_mode
+    global _release_pause_until, _soc_floor_released, _hold_mode, _force_purchase_charge
+    if _sample_is_stale(live):
+        return _write_result(False, "Messwerte älter als ein Schreibtakt. Nichts berechnet oder geschrieben.")
     sock = sock_soc_status(settings)
     if settings.get("real_mode") and not sock.get("ok"):
         settings = save_settings({"real_mode": False, "soc_stop": True})
@@ -4566,6 +4590,17 @@ def apply_write(
             if ramp_kw is not None:
                 keep_w = max(keep_w, int(round(float(ramp_kw) * 1000)))
             _append_purchase_hold(writes, item, keep_w, peak_flags, settings, replace=True)
+            # Programmziel und Netzladestart bleiben der Zukauf, nicht der Sockel.
+            writes.extend(_tou_program_writes(item, 100, 1, with_power=True, settings=settings))
+            start = item.get("grid_charge_start_register")
+            if start is not None and soc_now is not None:
+                writes.append(
+                    (int(start), "Battery Grid Charging Start", _purchase_charge_start(float(soc_now)))
+                )
+        elif _soc_limit_blocks(settings, live):
+            start = item.get("grid_charge_start_register")
+            if start is not None:
+                writes.append((int(start), "Battery Grid Charging Start", ELECTRICIAN_GRID_CHARGE_START))
         flags_unread = item.get("grid_peak_enable_register") is not None and peak_flags is None
         with _lock:
             if _release_sent or not _release_due(settings):
@@ -4636,36 +4671,62 @@ def apply_write(
     if not host:
         return _write_result(False, f"{register_text}. Modbus-Host fehlt, es wurde nichts geschrieben.", raw)
     serial = int(link.get("serial") or 0) if link else 0
-    if target_w != _hold_target_w:
-        _reset_hold(target_w, settings)
     writes = [(int(item["register"]), item.get("register_name") or "Soll", int(raw))]
     peak_flags = _read_peak_flags(item, settings, serial)
+    # Maske merken, bevor der Cache gelöscht wird. Eine fehlende Lesung bleibt None.
+    held_flags = peak_flags if peak_flags is not None else _peak_base_word(item, None)
+    previous_target = _hold_target_w
+    target_changed = previous_target is not None and target_w != previous_target
+    if target_w != previous_target:
+        _reset_hold(target_w, settings)
     soc_now = _live_soc(live)
     battery_full = soc_now is not None and float(soc_now) >= SOC_FULL
-    collapsed = (
-        target_w >= 0
+    floor = _electrician_soc_limit(settings)
+    purchase = (
+        bool(settings.get("real_mode"))
+        and not settings.get("manual_off")
+        and target_w >= 200
         and not battery_full
-        and _purchase_hold_above_sockel(settings, live)
-        and _grid_collapsed_under_target(target_w, live)
+        and floor is not None
+        and soc_now is not None
+        and float(soc_now) > float(floor)
     )
-    if collapsed:
-        # Verworfener Halt: der Zähler steht bei ~0, der Soll bleibt ein Zukauf.
-        _hold_mode = "charge"
-    if target_w < 0:
-        rows, tou_soc, tou_charging = _feed_writes(item, -target_w, live, settings, peak_flags)
-    else:
-        rows, tou_soc, tou_charging = _import_writes(
-            item,
-            target_w,
-            live,
-            peak_flags,
-            immediate=bool(settings.get("exchange_hold")),
-            settings=settings,
-        )
-    writes.extend(rows)
-    if collapsed:
-        _append_purchase_hold(writes, item, target_w, peak_flags, settings, replace=False)
+    collapsed = purchase and _grid_collapsed_under_target(target_w, live)
+    if target_changed or collapsed:
         _drop_hold_confirmed(item)
+    _force_purchase_charge = collapsed
+    peak_missing = False
+    if collapsed:
+        _hold_mode = "charge"
+    try:
+        if target_w < 0:
+            rows, tou_soc, tou_charging = _feed_writes(item, -target_w, live, settings, held_flags)
+        else:
+            rows, tou_soc, tou_charging = _import_writes(
+                item,
+                target_w,
+                live,
+                held_flags,
+                immediate=bool(settings.get("exchange_hold")),
+                settings=settings,
+            )
+        writes.extend(rows)
+        if purchase and soc_now is not None:
+            # Zeitschaltuhr und Netzladestart über dem Ladestand. Der Sockel bleibt aus.
+            tou_soc, tou_charging = 100, 1
+            start = item.get("grid_charge_start_register")
+            if start is not None:
+                writes.append(
+                    (int(start), "Battery Grid Charging Start", _purchase_charge_start(float(soc_now)))
+                )
+        if collapsed:
+            peak_missing = item.get("grid_peak_enable_register") is not None and held_flags is None
+            _append_purchase_hold(writes, item, target_w, held_flags, settings, replace=True)
+            _drop_hold_confirmed(item)
+        else:
+            peak_missing = False
+    finally:
+        _force_purchase_charge = False
     tou_state = (tou_soc, tou_charging)
     writes.extend(_tou_program_writes(item, tou_soc, tou_charging, with_power=True, settings=settings))
     signature = (
@@ -4681,6 +4742,17 @@ def apply_write(
         _release_sent = False
         _mark_release_pending(settings)
         result = _send_verified(settings, serial, writes, raw)
+        if collapsed:
+            # Frische Rücklesung steht im Merker. Der Zähler ist noch unter dem Soll:
+            # das ist kein bestätigter Halt.
+            _drop_hold_confirmed(item)
+            if peak_missing or "nichts neu geschrieben" in (result.get("write_text") or ""):
+                result = _write_result(
+                    False,
+                    "Halt nicht bestätigt: Zähler unter dem Soll"
+                    + (" oder 0x00B2 nicht gelesen." if peak_missing else "."),
+                    raw,
+                )
         _last_write["at"] = now
         _last_write["signature"] = signature
         _last_write["result"] = result
@@ -5500,6 +5572,9 @@ def _ensure_writer() -> None:
             try:
                 settings = load_settings()
                 live = read_live()
+                if _sample_is_stale(live):
+                    time.sleep(SAMPLE_GAP_SEC)
+                    continue
                 settings = maybe_autocapture_install(settings)
                 settings = apply_soc_gate(settings, live)
                 settings = apply_community_hold(settings)

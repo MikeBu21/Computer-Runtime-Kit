@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import struct
+import time
 import unittest
 from unittest import mock
 
@@ -2122,7 +2123,7 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         written, result = self._run_write(self._settings(), live, base)
         values = dict(written)
         self.assertEqual(values[0x0082], 1)
-        self.assertEqual(values[0x0080], expected[0x0080])
+        self.assertEqual(values[0x0080], bms_seite._grid_charge_amps(6400, bms_seite._max_charge_a(self._settings())))
         self.assertEqual(values[0x00BF], expected[0x00BF])
         self.assertEqual(values[0x00B2], base | mask)
         self.assertEqual(values[0x00B2] & ~mask, base & ~mask)
@@ -2137,7 +2138,7 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         written, _result = self._run_write(self._settings(), live, base)
         values = dict(written)
         self.assertEqual(values[0x0082], 1)
-        self.assertEqual(values[0x0080], expected[0x0080])
+        self.assertEqual(values[0x0080], bms_seite._grid_charge_amps(6400, bms_seite._max_charge_a(self._settings())))
         self.assertEqual(values[0x00BF], expected[0x00BF])
         self.assertEqual(values[0x00B2], base | mask)
         self.assertEqual(values[0x00B2] & ~mask, base & ~mask)
@@ -2152,10 +2153,11 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         self.assertEqual(values[0x0082], 1)
         self.assertEqual(values[0x00B2], base | mask)
 
-    def test_real_import_above_one_kilowatt_does_not_rewrite_the_hold(self):
+    def test_meter_near_the_setpoint_does_not_rewrite_the_hold(self):
         base = 0x2AEA
         mask = 1 << bms_seite.GRID_PEAK_ENABLE_BIT
-        live = {"soc_percent": 23.0, "grid_kw": 2.0, "battery_kw": 0.0, "load_kw": 2.0}
+        # 6,0 kW bei 6,4 kW Soll ist kein verworfener Halt.
+        live = {"soc_percent": 23.0, "grid_kw": 6.0, "battery_kw": 0.0, "load_kw": 6.0}
         self._seed_matching_hold(live, base)
         written, _result = self._run_write(self._settings(), live, base | mask)
         addrs = {addr for addr, _value in written}
@@ -2195,7 +2197,7 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         written, _result = self._run_write(settings, live, base)
         values = dict(written)
         self.assertEqual(values[0x0082], 1)
-        self.assertEqual(values[0x0080], expected[0x0080])
+        self.assertEqual(values[0x0080], bms_seite._grid_charge_amps(6400, bms_seite._max_charge_a(self._settings())))
         self.assertEqual(values[0x00BF], expected[0x00BF])
         self.assertEqual(values[0x00B2], base | mask)
         self.assertEqual(values[0x00B2] & ~mask, base & ~mask)
@@ -2210,6 +2212,123 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         addrs = {addr for addr, _value in written}
         self.assertNotIn(0x0082, addrs)
         self.assertNotIn(0x00B2, addrs)
+
+    def test_soc_39_rewrites_p3_start_and_program_then_reads_back(self):
+        """SoC 39, Sockel 15, Soll 2,45 kW, Netz 0,01. Alter Merker gilt nicht."""
+        settings = self._settings()
+        settings["target_grid_kw"] = 2.45
+        settings["planning_hold"] = True
+        settings["linear_hold"] = False
+        live = {
+            "soc_percent": 39.0,
+            "grid_kw": 0.01,
+            "battery_kw": -1.55,
+            "load_kw": 1.8,
+        }
+        bms_seite._confirmed[0x0082] = 1
+        bms_seite._confirmed[0x00A6] = 100
+        bms_seite._hold_mode = "discharge"
+        written, result = self._run_write(settings, live, 10938)
+        values = dict(written)
+        self.assertGreater(values[0x007F], 39)
+        self.assertLessEqual(values[0x007F], 100)
+        self.assertEqual(values[0x00A6], 100)
+        self.assertEqual(values[0x00AB], 100)
+        self.assertEqual(values[0x00AC], 1)
+        self.assertEqual(values[0x00B1], 1)
+        self.assertEqual(values[0x0082], 1)
+        self.assertGreater(values[0x0080], 0)
+        self.assertEqual(values[0x00BF], 2450)
+        self.assertNotIn(0x00E5, values)
+        self.assertNotIn(0x0112, values)
+        self.assertNotIn("nichts neu geschrieben", result["write_text"])
+        self.assertNotIn("Alle Haltewerte bestätigt", result["write_text"])
+        # Der Cache aus der Rücklesung wird verworfen, solange der Zähler unter dem Soll bleibt.
+        self.assertNotIn(0x0082, bms_seite._confirmed)
+        self.assertNotIn(0x007F, bms_seite._confirmed)
+
+    def test_gap_above_the_linear_window_is_the_same_failed_hold(self):
+        settings = self._settings()
+        settings["target_grid_kw"] = 3.2
+        settings["planning_hold"] = True
+        settings["linear_hold"] = False
+        # SoC 21 liegt im linearen Fenster, SoC 30 darüber. Beide Lücken werden neu geschrieben.
+        for soc in (21.0, 30.0):
+            _reset_hold(None)
+            bms_seite._confirmed.clear()
+            bms_seite._confirmed[0x0082] = 1
+            live = {"soc_percent": soc, "grid_kw": 1.7, "battery_kw": -1.6, "load_kw": 1.8}
+            written, result = self._run_write(settings, live, 0x2AEA)
+            values = dict(written)
+            self.assertEqual(values[0x0082], 1, soc)
+            self.assertEqual(values[0x00BF], 3200, soc)
+            self.assertGreater(values[0x007F], int(soc), soc)
+            self.assertEqual(values[0x00A6], 100, soc)
+            self.assertEqual(values[0x00AC], 1, soc)
+            self.assertNotIn("Alle Haltewerte bestätigt", result["write_text"])
+
+    def test_at_sockel_does_not_raise_start_or_program_target(self):
+        settings = self._settings(real_mode=True)
+        settings["target_grid_kw"] = 2.45
+        settings["planning_hold"] = True
+        live = {"soc_percent": 14.0, "grid_kw": 0.01, "battery_kw": -1.55, "load_kw": 1.8}
+        saved = {}
+
+        def remember(updates):
+            saved.update(updates)
+            merged = dict(settings)
+            merged.update(updates)
+            merged["real_mode"] = False
+            merged["soc_stop"] = True
+            merged["release_pending"] = True
+            return merged
+
+        written = []
+
+        def fake_write(*args, **_kwargs):
+            written.append((int(args[5]), int(args[6])))
+
+        def fake_read(*args, **_kwargs):
+            address = int(args[5])
+            for addr, value in reversed(written):
+                if addr == address:
+                    return value
+            return 0
+
+        link = {"lookup": "sg04lp3", "model": "SUN-12K-SG04LP3", "serial": 5}
+        bms_seite._needs_release = False
+        with mock.patch.object(bms_seite, "save_settings", side_effect=remember), mock.patch.object(
+            bms_seite, "resolve_ha_link", return_value=link
+        ), mock.patch.object(bms_seite, "_read_peak_flags", return_value=0x2AEA), mock.patch.object(
+            bms_seite, "_persist_release_flag"
+        ), mock.patch.object(bms_seite, "_serial_for_logger", return_value=5), mock.patch(
+            "bms_seite.socket.create_connection", return_value=mock.Mock()
+        ), mock.patch.object(bms_seite, "_write_on_sock", side_effect=fake_write), mock.patch.object(
+            bms_seite, "_read_on_sock", side_effect=fake_read
+        ), mock.patch.object(bms_seite.time, "sleep"), mock.patch.object(
+            bms_seite, "_sync_ha_release", return_value=[]
+        ), mock.patch.object(bms_seite, "_device_forces_grid_charge", return_value=False):
+            bms_seite.apply_write(settings, {"target_grid_kw": 2.45}, live)
+        values = dict(written)
+        self.assertNotEqual(values.get(0x00A6), 100)
+        self.assertNotEqual(values.get(0x007F), 15)
+        self.assertFalse(saved.get("real_mode", True))
+
+    def test_stale_sample_is_not_used_for_setpoint_or_start(self):
+        settings = self._settings()
+        settings["target_grid_kw"] = 2.45
+        settings["planning_hold"] = True
+        live = {
+            "soc_percent": 39.0,
+            "grid_kw": 0.0,
+            "battery_kw": -1.55,
+            "load_kw": 1.8,
+            "sampled_at": time.time() - bms_seite.SAMPLE_GAP_SEC - 5,
+        }
+        written, result = self._run_write(settings, live, 0x2AEA)
+        self.assertEqual(written, [])
+        self.assertFalse(result["command_sent"])
+        self.assertIn("Schreibtakt", result["write_text"])
 
     def _release_writes(self, settings, live, peak_flags):
         captured = {}
