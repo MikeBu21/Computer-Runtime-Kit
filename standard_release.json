@@ -1,6 +1,6 @@
 {
   "channel": "standard",
-  "created": "2026-12-05T15:07:27+0100",
+  "created": "2026-12-08T12:23:23+0100",
   "files": {
     "AGENTS.md": "80cbbeae8bec122292d37f093e879ceae5d45f6625e7582e0b4e93288a4988ce",
     "Desktop/Alles starten.desktop": "85873226fbffe9a8d4f9d3ecee426a588e89740ad2da39dd5a47651e4c7a37ca",
@@ -321,6 +321,6 @@
     "setup_pi.sh": "95021da4ea0f45a2b2bd1a7412153885396bc45bf6219f9122458437f50613b9"
   },
   "format": 2,
-  "notes": "Download nutzt den Soft-Scan: nur Token im Programmcode, und der Scan wird nach jedem Update wiederhergestellt. Der Upload-Scan bleibt streng. Standardwerte ohne persönliche Daten.",
-  "version": 77
+  "notes": "Cloud-Init aus, TRIM gesperrt. Öffentliche Version 0.78.",
+  "version": 78
 }
