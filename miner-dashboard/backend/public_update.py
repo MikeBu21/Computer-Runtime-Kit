@@ -77,7 +77,8 @@ ROLLBACK_KEEP = 3
 # Schlüssel liegen im verschlüsselten Ordner und werden nie hochgeladen oder überschrieben.
 KEYS_REL = "config/update-keys"
 KEYS_DIR = REPO_ROOT / KEYS_REL
-GITHUB_AUTH_FILE = REPO_ROOT / "config" / "github_backup_auth.json"
+# Ohne „backup“ im Namen: solche Dateien hält das Update sonst zurück.
+GITHUB_AUTH_FILE = REPO_ROOT / "config" / "github_publish_auth.json"
 NETWORK_KEY_FILE = KEYS_DIR / "network_update.key"
 SIGNING_KEY_FILE = KEYS_DIR / "admin_signing.key"
 SIGNING_PUB_FILE = KEYS_DIR / "admin_signing.pub"
@@ -164,7 +165,7 @@ SKIP_FILE_NAMES = {
     "daten.json",
     "anlagen_backup_auto.json",
     "anlagen_backup_schedule.json",
-    "github_backup_auth.json",
+    "github_publish_auth.json",
     # Nur auf diesem Pi: Einmal-Klon-Endpunkt nicht an andere Pis verteilen.
     "einmal_clone.py",
 }
