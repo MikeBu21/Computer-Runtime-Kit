@@ -1545,6 +1545,8 @@ def steuerungsalgorithmus():
         miners=ctx['miners'],
         ha_devices=ctx.get('ha_devices', []),
         soc_targets=ctx['soc_targets'],
+        plant_identity=ctx.get('plant_identity') or {},
+        control_switch_on=ctx.get('control_switch_on'),
         message=request.args.get('message'),
         error=request.args.get('error'),
     )
@@ -1602,9 +1604,8 @@ def save_steuerungsalgorithmus():
         bool(prev_cfg.get('enabled')) != bool(cfg.get('enabled'))
         or bool(prev_cfg.get('dry_run', True)) != bool(cfg.get('dry_run', True))
     )
-    switched_to_test = bool(cfg.get('enabled')) and bool(cfg.get('dry_run')) and (
-        not bool(prev_cfg.get('enabled'))
-        or not bool(prev_cfg.get('dry_run', True))
+    switched_to_off = bool(cfg.get('enabled')) and bool(cfg.get('dry_run')) and (
+        not bool(prev_cfg.get('dry_run', True)) or not bool(prev_cfg.get('enabled'))
     )
     state = load_state()
     state, anchor_activated = maybe_reset_on_config_change(state, cfg)
@@ -1623,10 +1624,10 @@ def save_steuerungsalgorithmus():
             from control_algorithm.daemon_control import ensure_control_daemon
 
             # Testmodus / Aktiv / Aus→An: Hard-Restart → sofortiger Tick mit neuem dry_run
-            need_restart = mode_changed or switched_to_test
+            need_restart = mode_changed or switched_to_off
             if ensure_control_daemon(restart=need_restart):
-                if switched_to_test:
-                    daemon_msg = ' Testmodus aktiv – Daemon neu gestartet (schaltet nicht).'
+                if switched_to_off:
+                    daemon_msg = ' Steuerung aus – lernt weiter, schaltet nicht.'
                 elif need_restart:
                     daemon_msg = ' Steuerungs-Daemon neu gestartet.'
                 else:
@@ -1658,7 +1659,7 @@ def save_steuerungsalgorithmus():
             f'Prognose wird beim nächsten Daemon-Tick aktualisiert.'
         )
     elif cfg.get('enabled'):
-        if switched_to_test or mode_changed:
+        if switched_to_off or mode_changed:
             msg += ' Neuer Modus gilt sofort (Daemon-Neustart).'
         else:
             msg += ' Prognose wird beim nächsten Daemon-Tick aktualisiert (ca. 6 s).'
@@ -1680,6 +1681,73 @@ def api_control_algorithm_runtime_locks():
     cfg["algo_runtime_locks_enabled"] = enabled
     save_config(cfg)
     return jsonify({"ok": True, "algo_runtime_locks_enabled": enabled})
+
+
+@app.route('/api/control_algorithm/control_switch', methods=['POST'])
+def api_control_algorithm_control_switch():
+    """Schaltet nur die Ausgänge. Lernen, Standort, Speicher und PV bleiben."""
+    from control_algorithm.config import load_state, save_state
+    from control_algorithm_web import apply_control_switch, control_switch_is_on
+
+    data = request.get_json(silent=True) or {}
+    raw = data.get("active", request.form.get("active"))
+    active = str(raw).strip().lower() not in ("0", "false", "off", "aus", "nein", "")
+    prev = None
+    try:
+        from control_algorithm.config import load_config
+
+        prev = load_config()
+    except Exception:
+        prev = {}
+    cfg = apply_control_switch(active)
+    state = load_state()
+    state["dry_run"] = bool(cfg.get("dry_run", True))
+    save_state(state)
+    message = (
+        "Steuerung ein."
+        if control_switch_is_on(cfg)
+        else "Steuerung aus. Lernen läuft weiter, es wird nichts geschaltet."
+    )
+    try:
+        from control_algorithm.daemon_control import ensure_control_daemon
+
+        changed = (
+            bool((prev or {}).get("dry_run", True)) != bool(cfg.get("dry_run", True))
+            or not bool((prev or {}).get("enabled"))
+        )
+        ensure_control_daemon(restart=changed)
+    except Exception:
+        message += " Daemon-Start fehlgeschlagen."
+    return jsonify({
+        "ok": True,
+        "active": control_switch_is_on(cfg),
+        "enabled": True,
+        "dry_run": bool(cfg.get("dry_run", True)),
+        "message": message,
+    })
+
+
+@app.route('/api/control_algorithm/accept_suggestion', methods=['POST'])
+def api_control_algorithm_accept_suggestion():
+    """Kopiert ein Vorschlagsfeld in die Config und sperrt es."""
+    from control_algorithm_web import accept_plant_field
+
+    data = request.get_json(silent=True) or {}
+    field = data.get("field") or request.form.get("field") or ""
+    cfg, err = accept_plant_field(str(field))
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
+    return jsonify({
+        "ok": True,
+        "field": field,
+        "value": cfg.get(field),
+        "values": {field: cfg.get(field)},
+        "pv_layout": cfg.get("pv_layout"),
+        "pv_kwp": cfg.get("pv_kwp"),
+        "pv_azimuth_east": cfg.get("pv_azimuth_east"),
+        "pv_azimuth_west": cfg.get("pv_azimuth_west"),
+        "city_display": cfg.get("city_display"),
+    })
 
 
 @app.route('/api/control_algorithm/night_lock', methods=['POST'])

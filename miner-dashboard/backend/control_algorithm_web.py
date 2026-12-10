@@ -53,17 +53,129 @@ def _parse_float_de(raw: Any, default: float = 0.0) -> float:
         return default
 
 
+# Felder, die ein Speichern der Form als Handwerte sperrt.
+PLANT_LOCK_FIELDS = (
+    "city",
+    "storage_kwh",
+    "pv_kwp",
+    "pv_layout",
+    "pv_kwp_east",
+    "pv_kwp_west",
+    "pv_azimuth_south",
+    "pv_azimuth_east",
+    "pv_azimuth_west",
+    "pv_declination",
+    "min_soc_percent",
+    "max_soc_percent",
+    "max_soc_release_percent",
+)
+
+
 def parse_run_mode(form) -> Tuple[bool, bool]:
     """
-    run_mode: off | test | active
+    run_mode: off | active. Legacy test zählt als aus.
     Returns (enabled, dry_run).
+
+    Aus lässt den Daemon lernen (enabled) und schaltet nicht (dry_run).
+    Ein schaltet wie der bisherige Aktiv-Modus.
     """
-    mode = (form.get("run_mode") or "off").strip()
-    if mode == "test":
-        return True, True
-    if mode == "active":
+    mode = str(form.get("run_mode") or "off").strip().lower()
+    if mode in ("active", "on", "ein"):
         return True, False
-    return False, True
+    return True, True
+
+
+def control_switch_is_on(config: Dict[str, Any]) -> bool:
+    return bool(config.get("enabled")) and not bool(config.get("dry_run", True))
+
+
+def apply_control_switch(active: bool) -> Dict[str, Any]:
+    """Schreibt nur enabled/dry_run. Anlagenfelder und Sperren bleiben."""
+    cfg = load_config()
+    cfg["enabled"] = True
+    cfg["dry_run"] = not bool(active)
+    save_config(cfg)
+    return cfg
+
+
+_ACCEPT_NUMERIC = {
+    "storage_kwh",
+    "pv_kwp",
+    "pv_kwp_east",
+    "pv_kwp_west",
+    "pv_azimuth_south",
+    "pv_azimuth_east",
+    "pv_azimuth_west",
+    "pv_declination",
+    "min_soc_percent",
+    "max_soc_percent",
+    "max_soc_release_percent",
+}
+
+
+def accept_plant_field(field: str) -> Tuple[Dict[str, Any], str]:
+    """Übernimmt genau ein Vorschlagsfeld. dry_run und Morgen/Abend-SoC bleiben."""
+    key = str(field or "").strip()
+    if key == "charge_power_kw":
+        return load_config(), "Die Leistungsgrenze ist nur ein Hinweis und wird nicht gespeichert."
+    if key not in PLANT_LOCK_FIELDS:
+        return load_config(), "Unbekanntes Feld."
+    from control_algorithm.config import load_state
+
+    item = ((load_state().get("plant_identity") or {}).get("fields") or {}).get(key) or {}
+    if item.get("value") is None:
+        return load_config(), "Kein Vorschlag für dieses Feld."
+    cfg = load_config()
+    prev_enabled = cfg.get("enabled")
+    prev_dry = cfg.get("dry_run")
+    morning_soc = cfg.get("morning_soc_percent")
+    evening_soc = cfg.get("evening_soc_percent")
+    value = item.get("value")
+    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+    if key == "city":
+        cfg["city"] = str(value).strip()
+        if extra.get("lat") is not None and extra.get("lon") is not None:
+            cfg["lat"] = extra.get("lat")
+            cfg["lon"] = extra.get("lon")
+        if extra.get("display"):
+            cfg["city_display"] = extra.get("display")
+    elif key == "pv_layout":
+        layout = str(value).strip()
+        if layout not in ("east_west", "single"):
+            return cfg, "Layout ungültig."
+        cfg["pv_layout"] = layout
+    elif key in _ACCEPT_NUMERIC:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return cfg, "Vorschlag ist keine Zahl."
+        cfg[key] = number
+        if key == "storage_kwh":
+            cfg["has_storage"] = number > 0
+        if key == "pv_kwp":
+            cfg["has_pv"] = number > 0
+    else:
+        return cfg, "Feld kann nicht übernommen werden."
+    if float(cfg.get("max_soc_percent") or 0) <= float(cfg.get("min_soc_percent") or 0):
+        return load_config(), "Max-SoC muss größer als Mindest-SoC sein."
+    release = float(cfg.get("max_soc_release_percent") or 0)
+    if not (
+        float(cfg.get("min_soc_percent") or 0)
+        < release
+        < float(cfg.get("max_soc_percent") or 0)
+    ):
+        return load_config(), "Halt-SoC muss zwischen Mindest-SoC und Max-SoC liegen."
+    if key in ("pv_kwp_east", "pv_kwp_west"):
+        sync_total_kwp_in_config(cfg)
+    locks = dict(cfg.get("plant_locks") or {})
+    locks[key] = True
+    cfg["plant_locks"] = locks
+    cfg["enabled"] = prev_enabled
+    cfg["dry_run"] = prev_dry
+    cfg["morning_soc_percent"] = morning_soc
+    cfg["evening_soc_percent"] = evening_soc
+    save_config(cfg)
+    return cfg, ""
 
 
 def parse_devices_from_form(form, miners: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -136,7 +248,13 @@ def save_from_form(form) -> Tuple[Dict[str, Any], str]:
     prev_city = (cfg.get("city") or "").strip()
     prev_lat, prev_lon = cfg.get("lat"), cfg.get("lon")
     prev_display = cfg.get("city_display") or ""
-    cfg["enabled"], cfg["dry_run"] = parse_run_mode(form)
+    had_morning = "morning_soc_percent" in cfg
+    had_evening = "evening_soc_percent" in cfg
+    morning_soc = cfg.get("morning_soc_percent")
+    evening_soc = cfg.get("evening_soc_percent")
+    mode_raw = form.get("run_mode")
+    if mode_raw is not None and str(mode_raw).strip() != "":
+        cfg["enabled"], cfg["dry_run"] = parse_run_mode(form)
 
     city = (form.get("city") or "").strip()
     cfg["city"] = city
@@ -172,9 +290,19 @@ def save_from_form(form) -> Tuple[Dict[str, Any], str]:
     cfg["pv_kwp_east"] = _parse_float_de(form.get("pv_kwp_east"), 95)
     cfg["pv_kwp_west"] = _parse_float_de(form.get("pv_kwp_west"), 95)
     cfg["pv_declination"] = _parse_float_de(form.get("pv_declination"), 30)
-    cfg["pv_azimuth_east"] = _parse_float_de(form.get("pv_azimuth_east"), 90)
-    cfg["pv_azimuth_west"] = _parse_float_de(form.get("pv_azimuth_west"), 270)
-    cfg["pv_azimuth_south"] = _parse_float_de(form.get("pv_azimuth_south"), 180)
+
+    def _keep_azimuth(name: str, default: float) -> float:
+        raw = form.get(name)
+        if raw is None or str(raw).strip() == "":
+            prev = cfg.get(name)
+            if prev is not None:
+                return _parse_float_de(prev, default)
+            return default
+        return _parse_float_de(raw, default)
+
+    cfg["pv_azimuth_east"] = _keep_azimuth("pv_azimuth_east", 90)
+    cfg["pv_azimuth_west"] = _keep_azimuth("pv_azimuth_west", 270)
+    cfg["pv_azimuth_south"] = _keep_azimuth("pv_azimuth_south", 180)
     cfg["pv_dc_efficiency"] = max(0.5, min(1.0, _parse_float_de(form.get("pv_dc_efficiency"), 0.93)))
     cfg["open_meteo_base_url"] = (form.get("open_meteo_base_url") or "").strip()
     if cfg["pv_layout"] == "single":
@@ -351,6 +479,15 @@ def save_from_form(form) -> Tuple[Dict[str, Any], str]:
     )
     miners = load_miners()
     cfg["devices"] = parse_devices_from_form(form, miners)
+    # Formularfelder sind keine SoC-Uhr am Morgen/Abend. Nicht anfassen.
+    if had_morning:
+        cfg["morning_soc_percent"] = morning_soc
+    if had_evening:
+        cfg["evening_soc_percent"] = evening_soc
+    locks = dict(cfg.get("plant_locks") or {})
+    for key in PLANT_LOCK_FIELDS:
+        locks[key] = True
+    cfg["plant_locks"] = locks
 
     save_config(cfg)
     try:
@@ -392,11 +529,20 @@ def get_page_context() -> Dict[str, Any]:
                     d["measured_power_kw"] = cfg_dev.get("measured_power_kw")
     except Exception:
         pass
+    plant_identity: Dict[str, Any] = {}
+    try:
+        from control_algorithm.config import load_state
+
+        plant_identity = (load_state().get("plant_identity") or {})
+    except Exception:
+        plant_identity = {}
     return {
         "config": config,
         "miners": miners,
         "devices": devices,
         "soc_targets": config.get("soc_targets") or [],
+        "plant_identity": plant_identity,
+        "control_switch_on": control_switch_is_on(config),
     }
 
 
@@ -443,4 +589,6 @@ def api_status() -> Dict[str, Any]:
     if stale:
         payload["stale"] = True
     payload["stale_after_seconds"] = stale_after
+    payload["plant_identity"] = state.get("plant_identity") or {}
+    payload["control_switch_on"] = control_switch_is_on(config)
     return payload

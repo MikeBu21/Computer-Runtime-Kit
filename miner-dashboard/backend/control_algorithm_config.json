@@ -87,5 +87,6 @@
   "soc_priority_neuron_enabled": true,
   "soc_priority_neuron_shadow_days": 14,
   "soc_priority_neuron_margin_pct": 5.0,
-  "city_display": ""
+  "city_display": "",
+  "plant_locks": {}
 }

@@ -693,6 +693,58 @@ class TestNightLockAnomalyInteraction(unittest.TestCase):
         mock_anomaly.assert_called()
         self.assertTrue(result.get("ok"))
 
+    @patch("control_algorithm.plant_identity.update_plant_identity", side_effect=lambda c, s, live=None, **k: s)
+    @patch("control_algorithm.steering_learning.record_tick_observation")
+    @patch("control_algorithm.service.save_state")
+    @patch("control_algorithm.service.save_config")
+    @patch("control_algorithm.service.plan_load_actions", return_value=([], []))
+    @patch(
+        "control_algorithm.service.check_anomaly",
+        side_effect=lambda config, state, live, *a, **k: (state, [], []),
+    )
+    @patch("control_algorithm.service.check_min_soc_emergency", return_value=([], []))
+    @patch("control_algorithm.service.load_live_snapshot", return_value={"soc_percent": 72.0, "pv_kw": 0.0, "miner_status": {}})
+    @patch("control_algorithm.service.refresh_weather", side_effect=lambda config, state, force=False: state)
+    @patch("control_algorithm.service.load_state")
+    @patch("control_algorithm.service.load_config")
+    def test_run_tick_learns_when_switch_off(
+        self,
+        mock_cfg,
+        mock_state,
+        _refresh,
+        _live,
+        _emergency,
+        _anomaly,
+        _plan,
+        _save_cfg,
+        _save_state,
+        record,
+        _identity,
+    ):
+        from control_algorithm.service import run_tick
+
+        cfg = {"enabled": False, "dry_run": False, "has_pv": False}
+        mock_cfg.return_value = cfg
+        state = {"balance_projection": {}, "device_runtime": {}}
+        mock_state.return_value = state
+
+        def _balance(config, st, live, base_dir):
+            return st
+
+        with patch("control_algorithm.service.maybe_run_hourly_balance", side_effect=_balance):
+            with patch(
+                "control_algorithm.service.maybe_reset_on_config_change",
+                return_value=(state, False),
+            ):
+                result = run_tick()
+
+        record.assert_called()
+        self.assertTrue(result.get("ok"))
+        self.assertTrue(result.get("enabled"))
+        self.assertTrue(result.get("dry_run"))
+        self.assertEqual(state.get("live_soc"), 72.0)
+        self.assertEqual(state.get("planned_actions"), [])
+
 
 class TestApplyHysteresis(unittest.TestCase):
     def test_blocks_rapid_switch(self):

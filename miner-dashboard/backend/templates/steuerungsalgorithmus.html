@@ -136,6 +136,92 @@
       margin-bottom: 1rem;
     }
     .mode-radio-group label { cursor: pointer; }
+    .ctrl-switch-row { display: flex; gap: 0.9rem; align-items: flex-start; }
+    .ctrl-switch { position: relative; width: 3.2rem; height: 1.8rem; flex: 0 0 auto; margin-top: 0.15rem; }
+    .ctrl-switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+    .ctrl-switch-ui {
+      position: absolute; inset: 0; background: #5c6570; border-radius: 999px; cursor: pointer;
+    }
+    .ctrl-switch-ui:before {
+      content: ""; position: absolute; height: 1.35rem; width: 1.35rem;
+      left: 0.22rem; top: 0.22rem; background: #fff; border-radius: 50%; transition: transform 0.15s;
+    }
+    .ctrl-switch input:checked + .ctrl-switch-ui { background: #2e7d32; }
+    .ctrl-switch input:checked + .ctrl-switch-ui:before { transform: translateX(1.35rem); }
+    .ctrl-switch input:focus-visible + .ctrl-switch-ui { outline: 2px solid var(--accent); }
+    .plant-estimate-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 0.65rem;
+      margin: 0.35rem 0 0.85rem;
+    }
+    .plant-estimate {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 0.2rem;
+      margin-top: 0.5rem;
+      padding: 0.7rem 0.8rem 0.75rem;
+      border-radius: 12px;
+      background: rgba(255, 193, 7, 0.2);
+      border: 1px solid #ffd54f;
+      box-shadow: inset 3px 0 0 #ffb300;
+      color: #fff;
+    }
+    .plant-estimate-row .plant-estimate { margin-top: 0; height: 100%; }
+    .plant-estimate-kicker {
+      font-size: 0.72rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #ffe082;
+    }
+    .plant-estimate-value {
+      font-size: 1.2rem;
+      font-weight: 750;
+      line-height: 1.25;
+      color: #fff;
+    }
+    .plant-estimate-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem 0.45rem;
+    }
+    .plant-estimate-pct {
+      display: inline-block;
+      background: #ffb300;
+      color: #1a1200;
+      font-weight: 800;
+      font-size: 0.95rem;
+      line-height: 1.2;
+      border-radius: 999px;
+      padding: 0.12rem 0.55rem;
+    }
+    .plant-estimate-reason {
+      color: #fff3c4;
+      font-size: 0.95rem;
+      font-weight: 600;
+      line-height: 1.35;
+    }
+    .plant-estimate.is-empty {
+      background: rgba(255, 255, 255, 0.05);
+      border-color: rgba(255, 255, 255, 0.22);
+      box-shadow: none;
+    }
+    .plant-estimate.is-empty .plant-estimate-value {
+      font-size: 0.98rem;
+      font-weight: 650;
+      color: #f5f5f5;
+    }
+    .plant-estimate .accept-suggest { margin-top: 0.35rem; }
+    .plant-safety-note {
+      display: block;
+      margin-top: 0.45rem;
+      color: #ffe082;
+      font-size: 0.92rem;
+      font-weight: 600;
+    }
     .conflict-banner {
       background: rgba(255, 193, 7, 0.12);
       border: 1px solid rgba(255, 193, 7, 0.4);
@@ -2457,6 +2543,44 @@
 {% endblock %}
 
 {% block content %}
+{% macro plant_hint(key, kicker) %}
+{% set fields = (plant_identity.fields if plant_identity is defined and plant_identity else {}) or {} %}
+{% set item = fields.get(key) if fields else none %}
+{% set shown = item.label if item and item.label is not none else (item.value if item else none) %}
+{% if key == 'city' and config.city_display %}
+  {% set shown = config.city_display %}
+{% endif %}
+<div class="plant-estimate{% if not item or item.value is none %}{% if not (key == 'city' and config.city_display) %} is-empty{% endif %}{% endif %}" data-suggest="{{ key }}"{% if key == 'city' and config.city_display %} data-display="{{ config.city_display }}"{% endif %}>
+  <div class="plant-estimate-kicker">{{ kicker }}</div>
+  <div class="plant-estimate-value">
+    {% if item and item.value is not none %}
+      {{ shown }}
+    {% elif key == 'city' and config.city_display %}
+      {{ config.city_display }}
+    {% else %}
+      noch keine sichere Schätzung
+    {% endif %}
+  </div>
+  <div class="plant-estimate-meta">
+    {% if item and item.value is not none %}
+      <span class="plant-estimate-pct">{{ item.confidence_pct }}%</span>
+      <span class="plant-estimate-reason">System geht davon aus{% if item.reason %}: {{ item.reason }}{% endif %}</span>
+    {% elif key == 'city' and config.city_display %}
+      <span class="plant-estimate-reason">Aufgelöster Standort aus der Eingabe</span>
+    {% endif %}
+  </div>
+  {% if item and item.value is not none and item.accept %}
+  <button type="button" class="btn-secondary-custom btn-sm accept-suggest" data-field="{{ key }}">Übernehmen</button>
+  {% endif %}
+</div>
+{% endmacro %}
+{% macro guide_hint(kicker, value, reason) %}
+<div class="plant-estimate">
+  <div class="plant-estimate-kicker">{{ kicker }}</div>
+  <div class="plant-estimate-value">{{ value }}</div>
+  <div class="plant-estimate-meta"><span class="plant-estimate-reason">{{ reason }}</span></div>
+</div>
+{% endmacro %}
   <div class="page-header">
     <h2>🧠 Steuerungsalgorythmus</h2>
     <p>Wetterbasierte PV-Prognose und Speicher-Zielsteuerung für deine Miner</p>
@@ -2482,34 +2606,169 @@
         <summary>
           <span>
             <span class="ctrl-kicker">Betrieb</span>
-            <span class="ctrl-title">Steuerung aktivieren</span>
+            <span class="ctrl-title">Steuerung</span>
           </span>
-          <span class="ctrl-sub">Aus, Test oder aktiv</span>
+          <span class="ctrl-sub">Ein oder aus</span>
         </summary>
         <div class="ctrl-body">
-      <div class="mode-radio-group">
-        <div class="form-check">
-          <input class="form-check-input" type="radio" name="run_mode" id="run_mode_off" value="off"
-            {% if not config.enabled %}checked{% endif %}>
-          <label class="form-check-label" for="run_mode_off">Aus</label>
-        </div>
-        <div class="form-check">
-          <input class="form-check-input" type="radio" name="run_mode" id="run_mode_test" value="test"
-            {% if config.enabled and config.dry_run %}checked{% endif %}>
-          <label class="form-check-label" for="run_mode_test">Testmodus (plant nur, schaltet Miner nicht)</label>
-        </div>
-        <div class="form-check">
-          <input class="form-check-input" type="radio" name="run_mode" id="run_mode_active" value="active"
-            {% if config.enabled and not config.dry_run %}checked{% endif %}>
-          <label class="form-check-label" for="run_mode_active">Steuerung aktiv (schaltet Miner ein/aus)</label>
+      <div class="ctrl-switch-row">
+        <label class="ctrl-switch">
+          <input type="checkbox" id="control_active" {% if control_switch_on %}checked{% endif %}
+            aria-label="Steuerung ein oder aus">
+          <span class="ctrl-switch-ui"></span>
+        </label>
+        <div>
+          <div id="control_switch_label" style="font-weight: 600;">
+            {% if control_switch_on %}Steuerung ein{% else %}Steuerung aus (lernt weiter){% endif %}
+          </div>
+          <p id="control_switch_note" style="color: var(--muted); font-size: 0.85rem; margin: 0.25rem 0 0;">
+            Aus: alle Eingangsdaten laufen weiter und die Steuerung lernt, sie schaltet aber nichts.
+            Ein: sie schaltet wie bisher. Standort, Speichergröße und PV-Leistung bleiben davon unberührt.
+          </p>
         </div>
       </div>
-      <p style="color: var(--muted); font-size: 0.85rem; margin: -0.5rem 0 1rem;">
-        Empfehlung erste 1–2 Tage: <strong>Testmodus</strong> – Wetter &amp; Ertrag lernen, ohne Miner zu schalten.
-        <br><strong>Wichtig:</strong> Modus ändern und unten <strong>„Speichern“</strong> klicken – erst dann startet der Steuerungs-Daemon.
-      </p>
+      <input type="hidden" name="run_mode" id="run_mode" value="{% if control_switch_on %}active{% else %}off{% endif %}">
         </div>
       </details>
+      <script>
+      (function () {
+        function fillEstimate(el, item) {
+          var valueEl = el.querySelector('.plant-estimate-value');
+          var pctEl = el.querySelector('.plant-estimate-pct');
+          var reasonEl = el.querySelector('.plant-estimate-reason');
+          var meta = el.querySelector('.plant-estimate-meta');
+          var hasValue = item && item.value != null && item.value !== '';
+          var label = hasValue ? (item.label != null ? item.label : item.value) : '';
+          if (el.getAttribute('data-suggest') === 'city' && el.getAttribute('data-display')) {
+            label = hasValue ? el.getAttribute('data-display') : el.getAttribute('data-display');
+            hasValue = true;
+          }
+          el.classList.toggle('is-empty', !hasValue);
+          if (valueEl) {
+            valueEl.textContent = hasValue ? String(label) : 'noch keine sichere Schätzung';
+          }
+          if (meta && !pctEl) {
+            pctEl = document.createElement('span');
+            pctEl.className = 'plant-estimate-pct';
+            meta.insertBefore(pctEl, meta.firstChild);
+          }
+          if (meta && !reasonEl) {
+            reasonEl = document.createElement('span');
+            reasonEl.className = 'plant-estimate-reason';
+            meta.appendChild(reasonEl);
+          }
+          if (pctEl) {
+            if (item && item.value != null && item.value !== '') {
+              var pct = item.confidence_pct != null ? item.confidence_pct : Math.round((Number(item.confidence) || 0) * 100);
+              pctEl.textContent = pct + '%';
+              pctEl.hidden = false;
+            } else {
+              pctEl.hidden = true;
+            }
+          }
+          if (reasonEl) {
+            if (item && item.value != null && item.value !== '') {
+              reasonEl.textContent = 'System geht davon aus' + (item.reason ? ': ' + item.reason : '');
+            } else if (el.getAttribute('data-suggest') === 'city' && el.getAttribute('data-display')) {
+              reasonEl.textContent = 'Aufgelöster Standort aus der Eingabe';
+            } else {
+              reasonEl.textContent = '';
+            }
+          }
+          var btn = el.querySelector('.accept-suggest');
+          if (item && item.value != null && item.accept) {
+            if (!btn) {
+              btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'btn-secondary-custom btn-sm accept-suggest';
+              btn.setAttribute('data-field', el.getAttribute('data-suggest'));
+              btn.textContent = 'Übernehmen';
+              el.appendChild(btn);
+            }
+            btn.hidden = false;
+          } else if (btn) {
+            btn.hidden = true;
+          }
+        }
+        window.renderPlantSuggestions = function (identity) {
+          var fields = (identity && identity.fields) || {};
+          document.querySelectorAll('[data-suggest]').forEach(function (el) {
+            fillEstimate(el, fields[el.getAttribute('data-suggest')]);
+          });
+          var note = document.getElementById('plant_safety_note');
+          if (note && identity && identity.safety && identity.safety.note) {
+            note.textContent = identity.safety.note;
+          }
+        };
+        var box = document.getElementById('control_active');
+        var hidden = document.getElementById('run_mode');
+        var label = document.getElementById('control_switch_label');
+        var note = document.getElementById('control_switch_note');
+        if (box) {
+          box.addEventListener('change', function () {
+            var active = !!box.checked;
+            if (hidden) hidden.value = active ? 'active' : 'off';
+            if (label) label.textContent = active ? 'Steuerung ein' : 'Steuerung aus (lernt weiter)';
+            fetch('/api/control_algorithm/control_switch', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ active: active })
+            }).then(function (r) { return r.json(); }).then(function (data) {
+              if (note && data && data.message) note.textContent = data.message;
+              if (data && data.active === false && box.checked) box.checked = false;
+              if (data && data.active === true && !box.checked) box.checked = true;
+            }).catch(function () {
+              if (note) note.textContent = 'Schalter konnte nicht gespeichert werden.';
+            });
+          });
+        }
+        document.addEventListener('click', function (ev) {
+          var btn = ev.target.closest ? ev.target.closest('.accept-suggest') : null;
+          if (!btn) return;
+          ev.preventDefault();
+          var field = btn.getAttribute('data-field');
+          fetch('/api/control_algorithm/accept_suggestion', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ field: field })
+          }).then(function (r) { return r.json().then(function (data) { return { ok: r.ok, data: data }; }); })
+            .then(function (res) {
+              if (!res.ok || !res.data || !res.data.ok) {
+                if (note) note.textContent = (res.data && res.data.error) || 'Übernehmen fehlgeschlagen.';
+                return;
+              }
+              var data = res.data;
+              var input = document.getElementById(field);
+              if (input && data.value != null && input.type !== 'radio') input.value = data.value;
+              if (field === 'pv_layout' && data.value) {
+                var radio = document.querySelector('input[name="pv_layout"][value="' + data.value + '"]');
+                if (radio) {
+                  radio.checked = true;
+                  radio.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+              }
+              if (data.pv_azimuth_east != null) {
+                var east = document.getElementById('pv_azimuth_east');
+                if (east) east.value = data.pv_azimuth_east;
+              }
+              if (data.pv_azimuth_west != null) {
+                var west = document.getElementById('pv_azimuth_west');
+                if (west) west.value = data.pv_azimuth_west;
+              }
+              if (field === 'pv_kwp_east' || field === 'pv_kwp_west') {
+                var total = document.getElementById('pv_kwp');
+                if (total && data.pv_kwp != null) total.value = data.pv_kwp;
+              }
+              if (data.city_display && field === 'city') {
+                var city = document.getElementById('city');
+                if (city && data.value != null) city.value = data.value;
+              }
+            }).catch(function () {
+              if (note) note.textContent = 'Übernehmen fehlgeschlagen.';
+            });
+        });
+      })();
+      </script>
 
       <details class="ctrl-fold" open>
         <summary>
@@ -2525,9 +2784,7 @@
           <label class="form-label" for="city">Stadt / Standort</label>
           <input type="text" class="form-control" id="city" name="city"
             value="{{ config.city or '' }}" placeholder="z.B. Wien, München, Feldkirchen">
-          {% if config.city_display %}
-          <small class="text-muted">{{ config.city_display }}</small>
-          {% endif %}
+          {{ plant_hint('city', 'Standort') }}
         </div>
       </div>
 
@@ -2543,6 +2800,8 @@
           <label class="form-label" for="storage_kwh">Speichergröße (kWh)</label>
           <input type="number" step="0.1" min="0" class="form-control" id="storage_kwh" name="storage_kwh"
             value="{{ config.storage_kwh or '' }}" placeholder="z.B. 1000">
+          {{ plant_hint('storage_kwh', 'Speicher') }}
+          {{ plant_hint('charge_power_kw', 'Ladeleistung') }}
         </div>
       </div>
 
@@ -2560,6 +2819,7 @@
           <input type="number" step="0.1" min="0" class="form-control" id="pv_kwp" name="pv_kwp"
             value="{{ config.pv_kwp or '' }}" placeholder="z.B. 190">
           <small class="text-muted" id="pv_kwp_hint">Bei Ost/West = Summe Ost + West (automatisch).</small>
+          {{ plant_hint('pv_kwp', 'PV-Leistung') }}
         </div>
         <div>
           <label class="form-label" for="perfect_weather_sun_hours">Erwartete Sonnenstunden (bei 100&nbsp;% Schönwetter)</label>
@@ -2571,6 +2831,12 @@
             Referenz-Ertrag = kWp × diese Stunden (z.&nbsp;B. 190&nbsp;kWp × 6&nbsp;h = 1140&nbsp;kWh).
           </small>
         </div>
+      </div>
+      <div class="plant-estimate-row" aria-label="Schätzung Ost, West und Sonnenstand">
+        {{ plant_hint('pv_kwp_east', 'Ost-String') }}
+        {{ plant_hint('pv_kwp_west', 'West-String') }}
+        {{ plant_hint('pv_layout', 'Sonnenstand') }}
+        {{ plant_hint('pv_declination', 'Neigung') }}
       </div>
 
       <details class="ctrl-fold">
@@ -2600,17 +2866,20 @@
           <label class="form-check-label" for="pv_layout_single">Einzelfläche (z.&nbsp;B. nur Süd)</label>
         </div>
       </div>
+      {{ plant_hint('pv_layout', 'Sonnenstand') }}
       <div id="pv_model_fields" class="field-grid mb-3">
         <div id="pv_ew_fields" class="pv-layout-fields {% if (config.pv_layout or 'east_west') == 'east_west' %}active{% endif %}">
           <div>
             <label class="form-label" for="pv_kwp_east">kWp Ost-String</label>
             <input type="number" step="0.1" min="0" class="form-control" id="pv_kwp_east" name="pv_kwp_east"
               value="{{ config.pv_kwp_east if config.pv_kwp_east is not none else 95 }}">
+            {{ plant_hint('pv_kwp_east', 'Ost-String') }}
           </div>
           <div>
             <label class="form-label" for="pv_kwp_west">kWp West-String</label>
             <input type="number" step="0.1" min="0" class="form-control" id="pv_kwp_west" name="pv_kwp_west"
               value="{{ config.pv_kwp_west if config.pv_kwp_west is not none else 95 }}">
+            {{ plant_hint('pv_kwp_west', 'West-String') }}
           </div>
         </div>
         <div id="pv_single_fields" class="pv-layout-fields {% if config.pv_layout == 'single' %}active{% endif %}">
@@ -2625,6 +2894,7 @@
             <input type="number" step="1" min="0" max="360" class="form-control" id="pv_azimuth_south"
               name="pv_azimuth_south"
               value="{{ config.pv_azimuth_south if config.pv_azimuth_south is not none else 180 }}">
+            {{ plant_hint('pv_azimuth_south', 'Sonnenstand') }}
           </div>
         </div>
         <div>
@@ -2632,7 +2902,12 @@
           <input type="number" step="1" min="0" max="90" class="form-control" id="pv_declination"
             name="pv_declination"
             value="{{ config.pv_declination if config.pv_declination is not none else 30 }}">
+          {{ plant_hint('pv_declination', 'Neigung') }}
         </div>
+        <input type="hidden" name="pv_azimuth_east" id="pv_azimuth_east"
+          value="{{ config.pv_azimuth_east if config.pv_azimuth_east is not none else 90 }}">
+        <input type="hidden" name="pv_azimuth_west" id="pv_azimuth_west"
+          value="{{ config.pv_azimuth_west if config.pv_azimuth_west is not none else 270 }}">
         <div>
           <label class="form-label" for="pv_dc_efficiency">DC-Wirkungsgrad (0,5–1,0)</label>
           <input type="number" step="0.01" min="0.5" max="1" class="form-control" id="pv_dc_efficiency"
@@ -2709,6 +2984,7 @@
           <input type="number" step="1" min="0" max="100" class="form-control" id="min_soc_percent"
             name="min_soc_percent"
             value="{{ config.min_soc_percent if config.min_soc_percent is not none else 35 }}">
+          {{ plant_hint('min_soc_percent', 'Mindest-SoC') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2719,6 +2995,7 @@
           <input type="number" step="1" min="0" max="100" class="form-control" id="max_soc_percent"
             name="max_soc_percent"
             value="{{ config.max_soc_percent if config.max_soc_percent is not none else 95 }}">
+          {{ plant_hint('max_soc_percent', 'Max-SoC') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2729,6 +3006,10 @@
           <input type="number" step="1" min="0" max="100" class="form-control" id="max_soc_release_percent"
             name="max_soc_release_percent"
             value="{{ config.max_soc_release_percent if config.max_soc_release_percent is not none else 90 }}">
+          {{ plant_hint('max_soc_release_percent', 'Wieder aus') }}
+          <small class="plant-safety-note" id="plant_safety_note">
+            {% if plant_identity is defined and plant_identity.safety %}{{ plant_identity.safety.note }}{% endif %}
+          </small>
         </div>
         <div>
           <div class="field-label-row">
@@ -2739,6 +3020,7 @@
           <input type="number" step="1" min="0" max="30" class="form-control" id="max_soc_under_target_percent"
             name="max_soc_under_target_percent"
             value="{{ config.max_soc_under_target_percent if config.max_soc_under_target_percent is not none else 5 }}">
+          {{ guide_hint('Toleranz', '3 bis 8 Punkte', 'So weit darf der Speicher unter dem Tagesziel bleiben.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2749,6 +3031,7 @@
           <input type="number" step="1" min="0" max="100" class="form-control" id="risk_factor_percent"
             name="risk_factor_percent"
             value="{{ config.risk_factor_percent if config.risk_factor_percent is not none else 100 }}">
+          {{ guide_hint('Produktion', '85 bis 100 %', '100 % nimmt die Prognose voll. 85 % lässt einen Puffer.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2759,6 +3042,7 @@
           <input type="number" step="1" min="0" max="1000" class="form-control" id="consumption_risk_percent"
             name="consumption_risk_percent"
             value="{{ config.consumption_risk_percent if config.consumption_risk_percent is not none else 0 }}">
+          {{ guide_hint('Verbrauch', '0 bis 30 %', '0 % rechnet mit dem echten Verbrauch. 20 % ist ein kleiner Puffer.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2769,6 +3053,7 @@
           <input type="number" step="1" min="1" max="365" class="form-control" id="consumption_history_days"
             name="consumption_history_days"
             value="{{ config.consumption_history_days if config.consumption_history_days is not none else 60 }}">
+          {{ guide_hint('Archiv', '60 bis 90 Tage', 'So lange bleiben alte Tage gespeichert.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2779,6 +3064,7 @@
           <input type="number" step="1" min="7" max="365" class="form-control" id="consumption_profile_lookback_days"
             name="consumption_profile_lookback_days"
             value="{{ config.consumption_profile_lookback_days if config.consumption_profile_lookback_days is not none else 62 }}">
+          {{ guide_hint('Durchschnitt', '60 Tage', 'Etwa zwei Monate. Kürzer reagiert schneller, länger ist ruhiger.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2789,6 +3075,7 @@
           <input type="number" step="1" min="1" max="1000" class="form-control" id="anomaly_threshold_percent"
             name="anomaly_threshold_percent"
             value="{{ config.anomaly_threshold_percent if config.anomaly_threshold_percent is not none else 20 }}">
+          {{ guide_hint('Mehrverbrauch', '15 bis 30 %', 'Ab hier gilt der Verbrauch als ungewöhnlich hoch.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2799,6 +3086,7 @@
           <input type="number" step="0.1" min="0.5" max="12" class="form-control" id="anomaly_window_hours"
             name="anomaly_window_hours"
             value="{{ config.anomaly_window_hours if config.anomaly_window_hours is not none else 1.5 }}">
+          {{ guide_hint('Zeitfenster', '1 bis 3 Stunden', 'So lange wird der Verbrauch verglichen.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2809,6 +3097,7 @@
           <input type="number" step="1" min="5" max="120" class="form-control" id="anomaly_clear_stable_minutes"
             name="anomaly_clear_stable_minutes"
             value="{{ config.anomaly_clear_stable_minutes if config.anomaly_clear_stable_minutes is not none else 20 }}">
+          {{ guide_hint('Ende', '10 bis 30 Minuten', 'So lange muss es ruhig bleiben, bevor die Anomalie aufhört.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2819,6 +3108,7 @@
           <input type="number" step="1" min="10" max="120" class="form-control" id="anomaly_resume_delay_minutes"
             name="anomaly_resume_delay_minutes"
             value="{{ config.anomaly_resume_delay_minutes if config.anomaly_resume_delay_minutes is not none else 30 }}">
+          {{ guide_hint('Wartezeit', '15 bis 30 Minuten', 'Danach dürfen Geräte wieder angehen.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2829,6 +3119,7 @@
           <input type="number" step="1" min="5" max="60" class="form-control" id="anomaly_pause_interval_minutes"
             name="anomaly_pause_interval_minutes"
             value="{{ config.anomaly_pause_interval_minutes if config.anomaly_pause_interval_minutes is not none else 15 }}">
+          {{ guide_hint('Abstand', '10 bis 20 Minuten', 'Mindestpause zwischen zwei Abschaltungen.') }}
         </div>
         <div style="grid-column: 1 / -1;">
           <input type="hidden" name="algo_runtime_locks_present" value="1">
@@ -2890,6 +3181,7 @@
           <input type="number" step="0.5" min="0.5" max="24" class="form-control" id="min_device_runtime_hours"
             name="min_device_runtime_hours"
             value="{{ config.min_device_runtime_hours if config.min_device_runtime_hours is not none else 1 }}">
+          {{ guide_hint('Laufzeit', '1 Stunde', 'Mindestens so lange bleibt ein Gerät an.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2900,6 +3192,7 @@
           <input type="number" step="0.5" min="0" max="12" class="form-control" id="min_device_off_hours"
             name="min_device_off_hours"
             value="{{ config.min_device_off_hours if config.min_device_off_hours is not none else 1 }}">
+          {{ guide_hint('Ruhe', '1 Stunde', 'Empfohlene Pause nach dem Ausschalten.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2910,6 +3203,7 @@
           <input type="number" step="0.5" min="0" max="48" class="form-control" id="manual_override_hold_hours"
             name="manual_override_hold_hours"
             value="{{ config.manual_override_hold_hours | default(2) }}">
+          {{ guide_hint('Handschaltung', '2 Stunden', 'So lange bleibt eine manuelle Schaltung unangetastet.') }}
         </div>
       </div>
 
@@ -2953,6 +3247,7 @@
           <input type="number" step="1" min="1" max="1000" class="form-control" id="anomaly_low_threshold_percent"
             name="anomaly_low_threshold_percent"
             value="{{ config.anomaly_low_threshold_percent if config.anomaly_low_threshold_percent is not none else 20 }}">
+          {{ guide_hint('Unterverbrauch', '15 bis 30 %', 'Ab hier gilt der Verbrauch als ungewöhnlich niedrig.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2963,6 +3258,7 @@
           <input type="number" step="1" min="5" max="120" class="form-control" id="anomaly_low_clear_stable_minutes"
             name="anomaly_low_clear_stable_minutes"
             value="{{ config.anomaly_low_clear_stable_minutes if config.anomaly_low_clear_stable_minutes is not none else 20 }}">
+          {{ guide_hint('Ende', '15 bis 30 Minuten', 'So lange normal, dann ist die Anomalie vorbei.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -2973,6 +3269,7 @@
           <input type="number" step="1" min="5" max="60" class="form-control" id="anomaly_low_resume_interval_minutes"
             name="anomaly_low_resume_interval_minutes"
             value="{{ config.anomaly_low_resume_interval_minutes if config.anomaly_low_resume_interval_minutes is not none else 15 }}">
+          {{ guide_hint('Abstand', '10 bis 20 Minuten', 'Mindestpause zwischen zwei Einschaltungen.') }}
         </div>
       </div>
 
@@ -3017,6 +3314,7 @@
           <input type="number" step="1" min="5" max="40" class="form-control" id="consumption_pattern_engage_pct"
             name="consumption_pattern_engage_pct"
             value="{{ config.consumption_pattern_engage_pct if config.consumption_pattern_engage_pct is not none else 15 }}">
+          {{ guide_hint('Eingriff', '10 bis 20 %', 'Ab dieser Abweichung korrigiert das Muster den Plan.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -3027,6 +3325,7 @@
           <input type="number" step="1" min="3" max="30" class="form-control" id="consumption_pattern_release_pct"
             name="consumption_pattern_release_pct"
             value="{{ config.consumption_pattern_release_pct if config.consumption_pattern_release_pct is not none else 10 }}">
+          {{ guide_hint('Loslassen', '8 bis 12 %', 'Darunter hört die Korrektur wieder auf.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -3037,6 +3336,7 @@
           <input type="number" step="1" min="5" max="50" class="form-control" id="consumption_pattern_negative_cap_pct"
             name="consumption_pattern_negative_cap_pct"
             value="{{ config.consumption_pattern_negative_cap_pct if config.consumption_pattern_negative_cap_pct is not none else 25 }}">
+          {{ guide_hint('Weniger Verbrauch', '20 bis 30 %', 'So weit darf der Plan nach unten korrigiert werden.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -3047,6 +3347,7 @@
           <input type="number" step="1" min="5" max="40" class="form-control" id="consumption_pattern_positive_cap_pct"
             name="consumption_pattern_positive_cap_pct"
             value="{{ config.consumption_pattern_positive_cap_pct if config.consumption_pattern_positive_cap_pct is not none else 15 }}">
+          {{ guide_hint('Mehr Verbrauch', '10 bis 20 %', 'So weit darf der Plan nach oben korrigiert werden.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -3057,6 +3358,7 @@
           <input type="number" step="1" min="6" max="14" class="form-control" id="consumption_pattern_min_hour"
             name="consumption_pattern_min_hour"
             value="{{ config.consumption_pattern_min_hour if config.consumption_pattern_min_hour is not none else 8 }}">
+          {{ guide_hint('Start', '8 Uhr', 'Vorher bleibt das Muster aus.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -3067,6 +3369,7 @@
           <input type="number" step="0.5" min="3" max="80" class="form-control" id="consumption_pattern_min_expected_so_far_kwh"
             name="consumption_pattern_min_expected_so_far_kwh"
             value="{{ config.consumption_pattern_min_expected_so_far_kwh if config.consumption_pattern_min_expected_so_far_kwh is not none else 8 }}">
+          {{ guide_hint('Mindestmenge', '5 bis 10 kWh', 'Erst ab diesem Verbrauch am Tag greift das Muster.') }}
         </div>
         <div>
           <div class="field-label-row">
@@ -3077,6 +3380,7 @@
           <input type="number" step="0.05" min="0.25" max="0.95" class="form-control" id="consumption_pattern_trust"
             name="consumption_pattern_trust"
             value="{{ config.consumption_pattern_trust if config.consumption_pattern_trust is not none else 0.70 }}">
+          {{ guide_hint('Gewicht', '0,6 bis 0,8', '0,7 ist ein guter Mittelwert. Höher folgt dem heutigen Tag stärker.') }}
         </div>
       </div>
 
@@ -3892,31 +4196,12 @@
     }
 
     const ALGO_FIELD_HELP = {
-      min_soc_percent: `<strong>Was macht dieser Wert?</strong>
-Untergrenze des Speichers in %. Wird diese Schwelle unterschritten, schaltet das System alle gesteuerten Geräte sofort aus.
-Ohne feste SoC-Uhrzeiten plant der Algo zusätzlich so, dass der Speicher im 7-Tage-Horizont nie unter diesen Wert fällt (Verbrauch + PV-Prognose).
-<strong>Wenn SOC darunter fällt</strong>
-Sofort-Abschaltung (Sicherheit) – unabhängig von Priorität und optionalen Uhrzeit-Zielen.
-<strong>Wenn SOC darüber bleibt</strong>
-Normale Laststeuerung nach Budget und Priorität.`,
-      max_soc_percent: `<strong>Was macht dieser Wert?</strong>
-Obergrenze des Speichers in % für die 7-Tage-Energieplanung.
-<strong>Während des Horizonts</strong>
-Der Akku darf bei der Miner-Budget-Berechnung diese Schwelle nie überschreiten (kontinuierliche Obergrenze).
-<strong>Typisch 95 %</strong>
-Schützt vor Überladung; muss über Mindest-SoC liegen.`,
-      max_soc_release_percent: `<strong>Was macht dieser Wert?</strong>
-Unterkante des Halt-Bands (Stufe 1). Die Schwankbreite ist Max-SoC minus diesem Wert. Bei Max 95 und hier 90 sind das 5 Prozentpunkte.
-<strong>Über Max-SoC</strong>
-Alle gesteuerten Geräte gehen an und bleiben an, bis der Speicher auf diesen Wert gefallen ist.
-<strong>Zurück auf diesen Wert</strong>
-Alle gehen aus und bleiben aus, bis der Speicher das Maximum erneut erreicht.
-<strong>Max höher setzen</strong>
-Die Oberkante wandert mit. Bei Max 98 und hier 90 wird die Spanne 8 Punkte (98 bis 90), der untere Wert bleibt 90.
-<strong>Weiter entleeren</strong>
-Diesen Wert senken, z. B. auf 85. Dann laufen die Geräte von Max bis 85, danach alles aus bis wieder Max. Er muss echt zwischen Mindest-SoC und Max-SoC liegen.
-<strong>Darunter, ohne vorheriges Maximum</strong>
-Keine Wirkung.`,
+      min_soc_percent: `<strong>Bereich 20 bis 35 %</strong>
+Darunter gehen die Geräte aus. 20 % schont den Speicher, 35 % lässt mehr Reserve.`,
+      max_soc_percent: `<strong>Bereich 90 bis 95 %</strong>
+Alltagsladung. Nicht bis 100 % laden.`,
+      max_soc_release_percent: `<strong>Bereich 85 bis 90 %</strong>
+Etwa 5 Punkte unter dem Maximum. Dort gehen die Geräte wieder aus.`,
       max_soc_under_target_percent: `<strong>Was macht dieser Wert?</strong>
 Nachdem das angezeigte Tagesziel erreicht ist, darf der Speicher im Halt-Band so viele Prozentpunkte darunter fallen, solange die PV mindestens die Hälfte der laufenden Miner-Leistung liefert. Standard 5.
 <strong>Darüber</strong>
@@ -3934,97 +4219,54 @@ Vorsichtsfaktor für die geplante Produktion / Miner-Energie (Produktionsrisiko)
 Volle berechnete Produktion/Budget.
 <strong>85 %</strong>
 Nur 85 % davon als sicher verfügbar – 15 % Sicherheitspuffer.`,
-      consumption_risk_percent: `<strong>Was macht dieser Wert?</strong>
-Verbrauchsrisiko für die Energieplanung (Aufschlag auf den historischen Verbrauch).
-<strong>0 %</strong>
-Rechnung mit historischem Verbrauch (1,0×).
-<strong>100 %</strong>
-Rechnung mit doppeltem Verbrauch (2,0×).
-<strong>1000 %</strong>
-Maximum: 11× historischer Verbrauch.
-<strong>Wirkung</strong>
-Höheres Verbrauchsrisiko → weniger Miner-Budget / kürzere Plan-Laufzeiten. Anomalie-Erkennung bleibt unverändert (vergleicht weiter mit Historie ohne diesen Aufschlag).`,
-      consumption_history_days: `<strong>Was macht dieser Wert?</strong>
-Wie viele Tage Verbrauchsdaten im Archiv gespeichert bleiben (FIFO). Löscht ältere Tage dauerhaft.
-<strong>Hinweis</strong>
-Das ist nur die Speicherdauer – nicht der Durchschnitt. Den Mittelwert steuert „Verbrauchsdurchschnitt aus (Tage)“.
-<strong>Empfehlung</strong>
-Lieber groß lassen (z.&nbsp;B. 60–365), damit Muster/Anomalie genug Daten haben.`,
-      consumption_profile_lookback_days: `<strong>Was macht dieser Wert?</strong>
-Aus wie vielen zurückliegenden Tagen der Wochentags-Durchschnitt (Mo/Di/… So) berechnet wird.
-<strong>Beispiel</strong>
-<strong>14</strong> ≈ die letzten 2 Sonntage (bzw. 2× jeder Wochentag).
-<strong>62</strong> ≈ ~2 Monate (Standard, glatter).
-<strong>Wirkung</strong>
-Kleiner = reagiert schneller auf neue Gewohnheiten. Ändert das Archiv nicht – Daten bleiben gespeichert.`,
-      anomaly_threshold_percent: `<strong>Was macht dieser Wert?</strong>
-Ab welchem Mehrverbrauch gegenüber dem historischen Schnitt eine Anomalie gilt.
-<strong>Voraussetzung</strong>
-Mindestens 7 archivierte Tage Verbrauchshistorie – sonst ist die Anomalie-Erkennung deaktiviert (kein Vergleich mit der heutigen Tageskurve).
-<strong>Überschritten</strong>
-Keine neuen Einschaltungen; laufende Geräte können abgeschaltet werden.
-<strong>Unterverbrauch</strong>
-Separater Schalter unten (Unterverbrauch-Anomalie) – bei zu wenig Verbrauch mehr einschalten.`,
-      anomaly_window_hours: `<strong>Was macht dieser Wert?</strong>
-Zeitraum für den Verbrauchsvergleich mit dem historischen Stunden-Mittelwert.
-<strong>Kürzer</strong>
-Schnellere Reaktion auf Spitzen.
-<strong>Länger</strong>
-Geglätteter, weniger empfindlich.`,
-      anomaly_clear_stable_minutes: `<strong>Was macht dieser Wert?</strong>
-Wie lange der Verbrauch unter der Anomalie-Schwelle bleiben muss, bevor die Anomalie als beendet gilt.
-<strong>Kürzer</strong>
-Schnellerer Rückkehr zum Normalbetrieb.
-<strong>Länger</strong>
-Verhindert Flattern (Ein/Aus-Zyklen).`,
-      anomaly_resume_delay_minutes: `<strong>Was macht dieser Wert?</strong>
-Wartezeit nach Anomalie-Ende, bevor Miner wieder eingeschaltet werden dürfen.
-<strong>Kürzer</strong>
-Schnellere Wiederaufnahme des Minings.
-<strong>Länger</strong>
-Stabilerer Übergang, weniger Flattern.`,
-      anomaly_pause_interval_minutes: `<strong>Was macht dieser Wert?</strong>
-Mindestabstand zwischen zwei Anomalie-Abschaltungen.
-<strong>Kürzer</strong>
-Schnellere Reaktion auf echten Mehrverbrauch.
-<strong>Länger</strong>
-Verhindert Massen-Abschaltung aller Miner in kurzer Zeit.`,
+      consumption_risk_percent: `<strong>Bereich 0 bis 30 %</strong>
+0 % nimmt den echten Verbrauch. 20 % ist ein kleiner Puffer.`,
+      consumption_history_days: `<strong>Bereich 60 bis 90 Tage</strong>
+So lange bleiben alte Tage gespeichert. Bewährt: 60.`,
+      consumption_profile_lookback_days: `<strong>60 Tage</strong>
+Etwa zwei Monate für den Wochentags-Durchschnitt. Bewährt: 62.`,
+      anomaly_threshold_percent: `<strong>Bereich 15 bis 30 %</strong>
+Ab hier gilt der Verbrauch als ungewöhnlich hoch. Bewährt: 20 %.`,
+      anomaly_window_hours: `<strong>Bereich 1 bis 3 Stunden</strong>
+So lange wird der Verbrauch verglichen. Bewährt: 1,5.`,
+      anomaly_clear_stable_minutes: `<strong>Bereich 10 bis 30 Minuten</strong>
+So lange ruhig, dann ist die Anomalie vorbei. Bewährt: 20.`,
+      anomaly_resume_delay_minutes: `<strong>Bereich 15 bis 30 Minuten</strong>
+Danach dürfen Geräte wieder an. Bewährt: 30.`,
+      anomaly_pause_interval_minutes: `<strong>Bereich 10 bis 20 Minuten</strong>
+Mindestpause zwischen zwei Abschaltungen. Bewährt: 15.`,
       anomaly_low_enabled: `<strong>Was macht dieser Wert?</strong>
 Spiegel zur Mehrverbrauchs-Anomalie: bei zu wenig Grundverbrauch gestaffelt Geräte einschalten.
 <strong>Ein</strong>
 Unterverbrauch vs. Historie → mehr Last.
 <strong>Aus</strong>
 Nur die klassische Mehrverbrauchs-Anomalie bleibt aktiv.`,
-      anomaly_low_threshold_percent: `<strong>Was macht dieser Wert?</strong>
-Ab welchem Unterverbrauch gegenüber dem historischen Schnitt die Unterverbrauch-Anomalie greift.
-<strong>20 %</strong>
-Ist im Fenster ≤ 80 % der Erwartung → Einschalten (1 Gerät / Intervall).
-<strong>Mehrverbrauch hat Vorrang</strong>
-Beide Seiten können nicht gleichzeitig aktiv sein.`,
-      anomaly_low_clear_stable_minutes: `<strong>Was macht dieser Wert?</strong>
-Wie lange der Verbrauch wieder im Normalbereich bleiben muss, bevor die Unterverbrauch-Anomalie endet.`,
-      anomaly_low_resume_interval_minutes: `<strong>Was macht dieser Wert?</strong>
-Mindestabstand zwischen zwei Unterverbrauch-Einschaltungen (gestaffelt, wie Abschalt-Intervall oben).`,
+      anomaly_low_threshold_percent: `<strong>Bereich 15 bis 30 %</strong>
+Ab hier gilt der Verbrauch als ungewöhnlich niedrig. Bewährt: 20 %.`,
+      anomaly_low_clear_stable_minutes: `<strong>Bereich 15 bis 30 Minuten</strong>
+So lange normal, dann ist die Anomalie vorbei. Bewährt: 20.`,
+      anomaly_low_resume_interval_minutes: `<strong>Bereich 10 bis 20 Minuten</strong>
+Mindestpause zwischen zwei Einschaltungen. Bewährt: 15.`,
       consumption_pattern_enabled: `<strong>Was macht dieser Wert?</strong>
 Verbrauchs-Musterschätzer: Pace Ist vs. Historie skaliert den Plan-Grundverbrauch (wie PV-Muster-Override).
 <strong>Unterverbrauch</strong>
 Plan nach unten → mehr Miner-Budget.
 <strong>Mehrverbrauch</strong>
 Plan nach oben (gedeckelt) → konservativer.`,
-      consumption_pattern_engage_pct: `<strong>Was macht dieser Wert?</strong>
-Ab welcher |Pace-Abweichung| der Override greift (Standard ±15 %, analog PV).`,
-      consumption_pattern_release_pct: `<strong>Was macht dieser Wert?</strong>
-Hysterese: Override endet erst unter dieser |Abweichung| (Standard 10 %).`,
-      consumption_pattern_negative_cap_pct: `<strong>Was macht dieser Wert?</strong>
-Maximale Absenkung des Plan-Verbrauchs bei Unterverbrauch (Standard 25 % → Scale ≥ 0,75).`,
-      consumption_pattern_positive_cap_pct: `<strong>Was macht dieser Wert?</strong>
-Maximaler Aufschlag bei Mehrverbrauch (Standard 15 % → Scale ≤ 1,15).`,
-      consumption_pattern_min_hour: `<strong>Was macht dieser Wert?</strong>
-Früheste Stunde für den Override (Morgen-Schutz, Standard 8).`,
-      consumption_pattern_min_expected_so_far_kwh: `<strong>Was macht dieser Wert?</strong>
-Mindest-Erwartung bis jetzt (kWh), bevor Pace/Override starten darf.`,
-      consumption_pattern_trust: `<strong>Was macht dieser Wert?</strong>
-Gewicht des Pace-Signals (0,25–0,95). Höher = stärkere Korrektur Richtung Ist-Pace.`,
+      consumption_pattern_engage_pct: `<strong>Bereich 10 bis 20 %</strong>
+Ab dieser Abweichung korrigiert das Muster den Plan. Bewährt: 15 %.`,
+      consumption_pattern_release_pct: `<strong>Bereich 8 bis 12 %</strong>
+Darunter hört die Korrektur auf. Bewährt: 10 %.`,
+      consumption_pattern_negative_cap_pct: `<strong>Bereich 20 bis 30 %</strong>
+So weit darf der Plan nach unten. Bewährt: 25 %.`,
+      consumption_pattern_positive_cap_pct: `<strong>Bereich 10 bis 20 %</strong>
+So weit darf der Plan nach oben. Bewährt: 15 %.`,
+      consumption_pattern_min_hour: `<strong>8 Uhr</strong>
+Vorher bleibt das Muster aus.`,
+      consumption_pattern_min_expected_so_far_kwh: `<strong>Bereich 5 bis 10 kWh</strong>
+Erst ab diesem Verbrauch am Tag greift das Muster. Bewährt: 8.`,
+      consumption_pattern_trust: `<strong>Bereich 0,6 bis 0,8</strong>
+0,7 ist ein guter Mittelwert. Höher folgt dem heutigen Tag stärker.`,
       min_device_runtime_hours: `<strong>Was macht dieser Wert?</strong>
 Mindestdauer nach Einschalten, bevor planmäßiges Ausschalten erlaubt ist.
 <strong>1 Stunde</strong>
@@ -4047,16 +4289,10 @@ Feature deaktiviert. Ausnahme: Min-SoC-Notaus darf trotzdem pausieren.`,
 Schaltet den 3. Wetter-Sicherheitslayer ein/aus (harte Abschaltung bei zu wenig PV).
 <strong>Die 3 Layer</strong>
 1) Muster-Override (~15 %) korrigiert die Prognose · 2) Survival/Nacht-Sperre · 3) diese Sicherheitsabschaltung (~20 %).`,
-      pv_safety_threshold_percent: `<strong>Was macht dieser Wert?</strong>
-Ab welcher negativen Pace-Abweichung (Ist vs. Morgenprognose bis jetzt) die Sicherheitsabschaltung greift.
-<strong>20 %</strong>
-Ist bis jetzt ≤ 80 % der erwarteten kWh → nach Dreifach-Check alle Geräte aus.
-<strong>Dreifach-Check</strong>
-Tages-Pace + Kurzfenster + Stress (Override aktiv / Live-PV schwach / SOC fällt).`,
-      pv_safety_clear_percent: `<strong>Was macht dieser Wert?</strong>
-Hysterese zum Aufheben der Sperre beim Recheck (muss besser sein als die Auslöseschwelle).
-<strong>12 % bei Schwelle 20 %</strong>
-Pace muss wieder über −12 % steigen, bevor eingeschaltet werden darf.`,
+      pv_safety_threshold_percent: `<strong>Bereich 15 bis 25 %</strong>
+Ab hier ist zu wenig Sonne da und die Geräte gehen aus. Bewährt: 20 %.`,
+      pv_safety_clear_percent: `<strong>Bereich 10 bis 15 %</strong>
+Erst dann dürfen sie wieder an. Bewährt: 12 %, unter der Auslöseschwelle.`,
       pv_safety_recheck_minutes: `<strong>Was macht dieser Wert?</strong>
 Wie oft bei aktiver Sperre erneut geprüft wird (Standard 60 min).
 <strong>Beim Recheck</strong>
@@ -7622,6 +7858,7 @@ Früher Alarm möglich · <strong>größer</strong> robuster bei kleinen Anlagen
       }).catch(function () {});
       fetch('/api/control_algorithm/status').then(function (r) { return r.json(); }).then(function (data) {
         if (!data) return;
+          if (window.renderPlantSuggestions) window.renderPlantSuggestions(data.plant_identity);
           const yt = data.pv_yield_today_kwh;
           const ym = data.pv_yield_tomorrow_kwh;
           const yda = data.pv_yield_day_after_kwh;

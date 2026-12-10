@@ -24,6 +24,7 @@ from control_algorithm.config import (
     load_ha_devices,
     load_miners,
     load_state,
+    save_config,
     save_state,
 )
 from control_algorithm.live_data import get_actual_pv_kwh_today, load_live_snapshot
@@ -590,19 +591,19 @@ def run_tick(dry_run_override: Optional[bool] = None) -> Dict[str, Any]:
     # Pro Tick: teure required_soc-Suchen nicht N× wiederholen
     state["_required_soc_cache"] = {}
 
+    # Alter Modus „Aus“ (enabled falsch) wird Lernen ohne Schalten:
+    # enabled bleibt wahr, dry_run unterdrückt nur die Ausgänge.
     if not config.get("enabled"):
-        state["daemon_status"] = "disabled"
-        state["planned_actions"] = []
-        state["info_messages"] = ["Steuerungsalgorithmus ist deaktiviert."]
-        state["last_tick"] = datetime.now().isoformat()
-        save_state(state)
-        # Daemon braucht kein UI-Status-JSON — Web-UI baut das on-demand.
-        return {
-            "ok": True,
-            "enabled": False,
-            "dry_run": bool(config.get("dry_run", True)),
-            "last_tick": state.get("last_tick"),
-        }
+        config["enabled"] = True
+        config["dry_run"] = True
+        try:
+            disk = load_config()
+            if not disk.get("enabled"):
+                disk["enabled"] = True
+                disk["dry_run"] = True
+                save_config(disk)
+        except Exception:
+            pass
 
     force_weather = bool(state.pop("force_weather_refresh", False))
     state = refresh_weather(
@@ -613,6 +614,12 @@ def run_tick(dry_run_override: Optional[bool] = None) -> Dict[str, Any]:
     live = load_live_snapshot(str(BACKEND_DIR))
     state["live_soc"] = live.get("soc_percent")
     state["live_pv_kw"] = live.get("pv_kw")
+    try:
+        from control_algorithm.plant_identity import update_plant_identity
+
+        update_plant_identity(config, state, live)
+    except Exception:
+        pass
     state.pop("end_of_production_target", None)
     state.pop("end_target_hold", None)
     try:

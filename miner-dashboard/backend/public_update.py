@@ -586,6 +586,7 @@ def standard_overlay() -> Dict[str, str]:
     algo["storage_kwh"] = 0
     algo["has_pv"] = False
     algo["pv_kwp"] = 0
+    algo["plant_locks"] = {}
 
     example_miner = {
         "ip": EXAMPLE_IP,

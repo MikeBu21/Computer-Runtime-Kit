@@ -21,11 +21,18 @@ class ParseRunModeTests(unittest.TestCase):
         self.assertTrue(enabled)
         self.assertFalse(dry)
 
-    def test_off_mode(self):
+    def test_off_mode_keeps_learning(self):
         from control_algorithm_web import parse_run_mode
 
         enabled, dry = parse_run_mode({"run_mode": "off"})
-        self.assertFalse(enabled)
+        self.assertTrue(enabled)
+        self.assertTrue(dry)
+
+    def test_legacy_test_mode_is_off(self):
+        from control_algorithm_web import parse_run_mode
+
+        enabled, dry = parse_run_mode({"run_mode": "test"})
+        self.assertTrue(enabled)
         self.assertTrue(dry)
 
 
