@@ -77,6 +77,7 @@ ROLLBACK_KEEP = 3
 # Schlüssel liegen im verschlüsselten Ordner und werden nie hochgeladen oder überschrieben.
 KEYS_REL = "config/update-keys"
 KEYS_DIR = REPO_ROOT / KEYS_REL
+GITHUB_AUTH_FILE = REPO_ROOT / "config" / "github_backup_auth.json"
 NETWORK_KEY_FILE = KEYS_DIR / "network_update.key"
 SIGNING_KEY_FILE = KEYS_DIR / "admin_signing.key"
 SIGNING_PUB_FILE = KEYS_DIR / "admin_signing.pub"
@@ -163,6 +164,7 @@ SKIP_FILE_NAMES = {
     "daten.json",
     "anlagen_backup_auto.json",
     "anlagen_backup_schedule.json",
+    "github_backup_auth.json",
     # Nur auf diesem Pi: Einmal-Klon-Endpunkt nicht an andere Pis verteilen.
     "einmal_clone.py",
 }
@@ -1156,22 +1158,37 @@ def _run_git(args: List[str], cwd: Path) -> None:
         raise RuntimeError(tail)
 
 
+def _read_github_auth_file() -> Tuple[str, str]:
+    """Lokale Anmeldung für das Anlagen-Backup. Liegt nicht im öffentlichen Code."""
+    try:
+        data = json.loads(GITHUB_AUTH_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("token") or data.get("password") or "").strip()
+    return username, password
+
+
 def _github_auth() -> Tuple[str, str]:
-    proc = subprocess.run(
-        ["git", "credential", "fill"],
-        input="protocol=https\nhost=github.com\n\n",
-        text=True,
-        capture_output=True,
-        check=False,
-        env=_git_env(),
-    )
-    username = ""
-    password = ""
-    for line in (proc.stdout or "").splitlines():
-        if line.startswith("username="):
-            username = line.split("=", 1)[1]
-        elif line.startswith("password="):
-            password = line.split("=", 1)[1]
+    username, password = _read_github_auth_file()
+    if not (username and password):
+        proc = subprocess.run(
+            ["git", "credential", "fill"],
+            input="protocol=https\nhost=github.com\n\n",
+            text=True,
+            capture_output=True,
+            check=False,
+            env=_git_env(),
+        )
+        username = ""
+        password = ""
+        for line in (proc.stdout or "").splitlines():
+            if line.startswith("username="):
+                username = line.split("=", 1)[1].strip()
+            elif line.startswith("password="):
+                password = line.split("=", 1)[1].strip()
     if not username or not password:
         raise RuntimeError("Hinterlegte GitHub-Anmeldung fehlt. Es wird kein Passwort abgefragt.")
     return username, password

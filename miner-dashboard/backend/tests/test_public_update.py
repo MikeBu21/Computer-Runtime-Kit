@@ -555,3 +555,14 @@ class HaRepairTests(unittest.TestCase):
             self.assertIn(name, text)
         self.assertIn("pkill -KILL", text)
         self.assertNotIn("reboot", text)
+
+
+class GithubAuthFileTests(unittest.TestCase):
+    def test_local_file_is_used_and_not_exported(self):
+        self.assertTrue(pu.skip_export("config/github_backup_auth.json"))
+        self.assertFalse(pu.is_public_export("config/github_backup_auth.json"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "github_backup_auth.json"
+            path.write_text(json.dumps({"username": "ada", "token": "lokales-geheimnis"}) + "\n", encoding="utf-8")
+            with patch.object(pu, "GITHUB_AUTH_FILE", path):
+                self.assertEqual(pu._github_auth(), ("ada", "lokales-geheimnis"))
