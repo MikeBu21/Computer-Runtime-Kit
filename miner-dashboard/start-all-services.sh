@@ -140,13 +140,15 @@ open_chromium_window() {
   for attempt in 1 2 3; do
     ensure_graphical_env
     # Normales Fenster. Nicht Vollbild, damit der Start die Arbeitsfläche nicht verdeckt.
+    # basic: Chromium fragt den GNOME-Schlüsselbund nicht. Sonst blockiert
+    # nach einem Neustart das Fenster „Unlock Keyring“ die Seiten.
     if chromium_running; then
-      chromium --new-window "$url" >>"$CHROMIUM_LOG" 2>&1 &
+      chromium --password-store=basic --new-window "$url" >>"$CHROMIUM_LOG" 2>&1 &
     else
       rm -f "$HOME/.config/chromium/SingletonLock" \
         "$HOME/.config/chromium/SingletonCookie" \
         "$HOME/.config/chromium/SingletonSocket"
-      chromium "$url" >>"$CHROMIUM_LOG" 2>&1 &
+      chromium --password-store=basic "$url" >>"$CHROMIUM_LOG" 2>&1 &
     fi
     sleep 4
     if chromium_running; then
