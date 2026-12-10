@@ -264,7 +264,7 @@ def settings():
 def backup_page():
     if not session.get('logged_in'):
         return redirect(url_for('login'))
-    return render_template('backup.html')
+    return render_template('anlagenstand.html')
 
 
 @app.route('/api/backup/create', methods=['POST'])
@@ -272,7 +272,7 @@ def api_backup_create():
     if not session.get('logged_in'):
         return jsonify({"ok": False, "message": "Anmeldung fehlt."}), 401
     try:
-        from anlagen_backup import create_and_upload
+        from anlagenstand import create_and_upload
 
         result = create_and_upload()
     except Exception as exc:
@@ -286,7 +286,7 @@ def api_backup_restore():
         return jsonify({"ok": False, "message": "Anmeldung fehlt."}), 401
     confirmed = request.form.get("confirm") in ("1", "true", "on")
     try:
-        from anlagen_backup import restore_from_code
+        from anlagenstand import restore_from_code
 
         result = restore_from_code(request.form.get("code") or "", confirm=confirmed)
     except Exception as exc:
@@ -299,7 +299,7 @@ def api_backup_devices():
     if not session.get('logged_in'):
         return jsonify({"ok": False, "message": "Anmeldung fehlt."}), 401
     try:
-        from anlagen_backup import backup_device_rows
+        from anlagenstand import backup_device_rows
 
         devices = backup_device_rows()
     except Exception as exc:

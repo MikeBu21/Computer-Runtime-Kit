@@ -1733,6 +1733,9 @@ PERSONAL_DIR_NAMES = {
 }
 
 # Dateinamen, die trotz Code-Endung benutzerspezifisch sind.
+# „backup“ im Dateinamen wird nicht verteilt. Die Backup-Seite heißt deshalb
+# anlagenstand.py und templates/anlagenstand.html, sonst bleibt /backup auf
+# normalen Steuerungen ein Serverfehler.
 PERSONAL_NAME_MARKERS = (
     "backup",
     "secret",

@@ -1,0 +1,196 @@
+{% extends "base.html" %}
+
+{% block title %}Backup{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <h2>Backup</h2>
+    <p>Steuerwerte, Lernfaktoren und Historie sichern und auf einer neuen Steuerung wiederherstellen.</p>
+  </div>
+
+  <div class="panel" style="max-width: 720px;">
+    <h5 class="panel-title">Backup erstellen</h5>
+    <p style="color: var(--muted);">
+      Das Archiv wird verschlüsselt in das öffentliche Repo
+      <code>MikeBu21/piminer-anlagenstand</code> geladen.
+      Passwort, Telegram-Token und Einladungscodes bleiben draußen.
+      Logger-Adresse und Gerätezuordnung liegen nur im verschlüsselten Archiv.
+    </p>
+    <div class="action-row">
+      <button type="button" class="btn-primary-custom" id="backup_create">Backup erstellen</button>
+    </div>
+    <div class="mb-3" style="margin-top: 1rem;">
+      <label class="form-label" for="backup_code">Kopiercode</label>
+      <textarea class="form-control" id="backup_code" rows="3" readonly placeholder="Erscheint nach dem Upload."></textarea>
+    </div>
+    <div class="action-row">
+      <button type="button" class="btn-secondary-custom" id="backup_copy" disabled>Kopieren</button>
+    </div>
+    <p id="backup_create_hint" style="color: var(--muted); min-height: 1.2rem; margin: 0.75rem 0 0;"></p>
+  </div>
+
+  <div class="panel" style="max-width: 720px;">
+    <h5 class="panel-title">Backup wiederherstellen</h5>
+    <p style="color: var(--muted);">
+      Der Code ersetzt die lokalen Steuerwerte, Lernstände und die Historie.
+      Danach die Dienste neu starten, damit der Stand gelesen wird.
+      Vorhandenes Passwort, Telegram-Token und Einladungscodes bleiben stehen.
+    </p>
+    <form id="backup_restore_form">
+      <div class="mb-3">
+        <label class="form-label" for="restore_code">Backup-Code</label>
+        <textarea class="form-control" id="restore_code" name="code" rows="3" required placeholder="pim1.…"></textarea>
+      </div>
+      <div class="action-row">
+        <button type="submit" class="btn-primary-custom" id="backup_restore">Wiederherstellen</button>
+      </div>
+    </form>
+    <p id="backup_restore_hint" style="color: var(--muted); min-height: 1.2rem; margin: 0.75rem 0 0;"></p>
+  </div>
+
+  <div class="panel" style="max-width: 720px;">
+    <h5 class="panel-title">Updates</h5>
+    <p style="color: var(--muted);">
+      Jedes Gerät mit vollständigem Namen, Backup-Schlüssel und Seriennummer.
+      Die Liste füllt sich, wenn ein Backup erstellt wird.
+    </p>
+    <div id="backup_updates" style="overflow-x: auto;">
+      <p style="color: var(--muted); margin: 0;">Liste wird geladen…</p>
+    </div>
+  </div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+(function () {
+  const createBtn = document.getElementById("backup_create");
+  const copyBtn = document.getElementById("backup_copy");
+  const codeBox = document.getElementById("backup_code");
+  const createHint = document.getElementById("backup_create_hint");
+  const restoreForm = document.getElementById("backup_restore_form");
+  const restoreHint = document.getElementById("backup_restore_hint");
+  const updates = document.getElementById("backup_updates");
+
+  function show(el, text, ok) {
+    el.textContent = text || "";
+    el.style.color = ok ? "var(--accent)" : (text ? "#f44336" : "var(--muted)");
+  }
+
+  createBtn.addEventListener("click", async function () {
+    createBtn.disabled = true;
+    show(createHint, "Backup wird gepackt und hochgeladen…", true);
+    try {
+      const response = await fetch("/api/backup/create", { method: "POST", credentials: "same-origin" });
+      const data = await response.json();
+      if (!response.ok || !data.ok) {
+        show(createHint, data.message || "Backup fehlgeschlagen.", false);
+        return;
+      }
+      codeBox.value = data.code || "";
+      copyBtn.disabled = !codeBox.value;
+      show(createHint, data.message || "Backup hochgeladen.", true);
+    } catch (err) {
+      show(createHint, "Backup fehlgeschlagen.", false);
+    } finally {
+      createBtn.disabled = false;
+    }
+  });
+
+  copyBtn.addEventListener("click", async function () {
+    if (!codeBox.value) return;
+    try {
+      await navigator.clipboard.writeText(codeBox.value);
+      show(createHint, "Code kopiert.", true);
+    } catch (err) {
+      codeBox.focus();
+      codeBox.select();
+      show(createHint, "Code markiert. Bitte manuell kopieren.", false);
+    }
+  });
+
+  restoreForm.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    const code = document.getElementById("restore_code").value.trim();
+    if (!code) return;
+    const agreed = window.confirm("Lernstände und Historie dieser Steuerung werden ersetzt. Fortfahren?");
+    if (!agreed) return;
+    const restoreBtn = document.getElementById("backup_restore");
+    restoreBtn.disabled = true;
+    show(restoreHint, "Backup wird geladen…", true);
+    try {
+      const body = new URLSearchParams();
+      body.set("code", code);
+      body.set("confirm", "1");
+      const response = await fetch("/api/backup/restore", {
+        method: "POST",
+        body: body,
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" }
+      });
+      const data = await response.json();
+      show(restoreHint, data.message || (data.ok ? "Wiederhergestellt." : "Wiederherstellen fehlgeschlagen."), !!data.ok && response.ok);
+    } catch (err) {
+      show(restoreHint, "Wiederherstellen fehlgeschlagen.", false);
+    } finally {
+      restoreBtn.disabled = false;
+    }
+  });
+
+  function cell(text) {
+    const td = document.createElement("td");
+    td.textContent = text || "nicht hinterlegt";
+    td.style.padding = "0.35rem 0.6rem 0.35rem 0";
+    td.style.verticalAlign = "top";
+    td.style.wordBreak = "break-all";
+    return td;
+  }
+
+  function renderUpdates(devices) {
+    updates.textContent = "";
+    if (!devices.length) {
+      const empty = document.createElement("p");
+      empty.style.color = "var(--muted)";
+      empty.style.margin = "0";
+      empty.textContent = "Noch kein Gerät in der Liste.";
+      updates.appendChild(empty);
+      return;
+    }
+    const table = document.createElement("table");
+    table.style.width = "100%";
+    table.style.borderCollapse = "collapse";
+    const head = document.createElement("tr");
+    ["Gerät", "Seriennummer", "Backup-Schlüssel"].forEach(function (label) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      th.style.textAlign = "left";
+      th.style.padding = "0.35rem 0.6rem 0.35rem 0";
+      th.style.color = "var(--muted)";
+      th.style.fontWeight = "600";
+      head.appendChild(th);
+    });
+    table.appendChild(head);
+    devices.forEach(function (device) {
+      const row = document.createElement("tr");
+      row.appendChild(cell(device.name));
+      row.appendChild(cell(device.serial));
+      row.appendChild(cell(device.key));
+      table.appendChild(row);
+    });
+    updates.appendChild(table);
+  }
+
+  fetch("/api/backup/devices", { credentials: "same-origin" })
+    .then(function (response) { return response.json(); })
+    .then(function (data) {
+      if (!data.ok) {
+        updates.textContent = data.message || "Geräteliste nicht lesbar.";
+        return;
+      }
+      renderUpdates(data.devices || []);
+    })
+    .catch(function () {
+      updates.textContent = "Geräteliste nicht lesbar.";
+    });
+})();
+</script>
+{% endblock %}

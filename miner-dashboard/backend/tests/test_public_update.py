@@ -131,6 +131,10 @@ def test_download_installs_only_program_code(tmp_path: Path):
             continue
         assert (dest / rel).read_text(encoding="utf-8") == content
     assert not (dest / "README.md").exists()
+    assert pu.is_installable_code("miner-dashboard/backend/anlagenstand.py")
+    assert pu.is_installable_code("miner-dashboard/backend/templates/anlagenstand.html")
+    assert pu.is_installable_code("miner-dashboard/backend/anlagen_backup.py") is False
+    assert pu.is_installable_code("miner-dashboard/backend/templates/backup.html") is False
     assert pu.is_installable_code("miner-dashboard/backend/app.py")
     assert pu.is_installable_code("miner-dashboard/backend/control_algorithm/config.py")
     assert pu.is_installable_code("miner-dashboard/backend/miners.json") is False

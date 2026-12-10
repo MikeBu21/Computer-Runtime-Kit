@@ -311,7 +311,7 @@ def scheduler_loop():
 
         _last_loop_at = now_dt
         try:
-            from anlagen_backup import maybe_scheduled_backup
+            from anlagenstand import maybe_scheduled_backup
 
             outcome = maybe_scheduled_backup(now_dt)
             if outcome.get("uploaded"):
