@@ -161,6 +161,8 @@ SKIP_FILE_NAMES = {
     "bms_test_log.json",
     "ip_recovery_notifications.json",
     "daten.json",
+    "anlagen_backup_auto.json",
+    "anlagen_backup_schedule.json",
     # Nur auf diesem Pi: Einmal-Klon-Endpunkt nicht an andere Pis verteilen.
     "einmal_clone.py",
 }

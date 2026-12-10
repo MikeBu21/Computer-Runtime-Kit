@@ -260,6 +260,53 @@ def settings():
     return render_template('settings.html', username=load_settings().get('login_username') or '')
 
 
+@app.route('/backup')
+def backup_page():
+    if not session.get('logged_in'):
+        return redirect(url_for('login'))
+    return render_template('backup.html')
+
+
+@app.route('/api/backup/create', methods=['POST'])
+def api_backup_create():
+    if not session.get('logged_in'):
+        return jsonify({"ok": False, "message": "Anmeldung fehlt."}), 401
+    try:
+        from anlagen_backup import create_and_upload
+
+        result = create_and_upload()
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc) or "Backup fehlgeschlagen."}), 502
+    return jsonify({"ok": True, **result})
+
+
+@app.route('/api/backup/restore', methods=['POST'])
+def api_backup_restore():
+    if not session.get('logged_in'):
+        return jsonify({"ok": False, "message": "Anmeldung fehlt."}), 401
+    confirmed = request.form.get("confirm") in ("1", "true", "on")
+    try:
+        from anlagen_backup import restore_from_code
+
+        result = restore_from_code(request.form.get("code") or "", confirm=confirmed)
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc) or "Wiederherstellen fehlgeschlagen."}), 400
+    return jsonify({"ok": True, "message": result["message"], "files": result["files"]})
+
+
+@app.route('/api/backup/devices')
+def api_backup_devices():
+    if not session.get('logged_in'):
+        return jsonify({"ok": False, "message": "Anmeldung fehlt."}), 401
+    try:
+        from anlagen_backup import backup_device_rows
+
+        devices = backup_device_rows()
+    except Exception as exc:
+        return jsonify({"ok": False, "message": str(exc) or "Geräteliste nicht lesbar.", "devices": []}), 502
+    return jsonify({"ok": True, "devices": devices})
+
+
 @app.context_processor
 def inject_nav_badges():
     try:

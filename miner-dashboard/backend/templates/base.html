@@ -613,7 +613,7 @@
           </div>
         </div>
 
-        {% set settings_paths = ['/dienste', '/reboot', '/updates', '/netzwerk', '/settings'] %}
+        {% set settings_paths = ['/dienste', '/reboot', '/updates', '/netzwerk', '/settings', '/backup'] %}
         {% set settings_open = request.path in settings_paths %}
         <div class="nav-group" data-nav-group>
           <button type="button" class="nav-group-toggle" aria-expanded="{{ 'true' if settings_open else 'false' }}" aria-controls="nav_settings_group" data-nav-group-toggle>
@@ -631,6 +631,7 @@
             </a>
             <a class="nav-link nav-link-leaf{% if request.path == '/netzwerk' %} active{% endif %}" href="/netzwerk">🌐 Netzwerkeinstellungen</a>
             <a class="nav-link nav-link-leaf{% if request.path == '/settings' %} active{% endif %}" href="/settings">🔑 Zugang</a>
+            <a class="nav-link nav-link-leaf{% if request.path == '/backup' %} active{% endif %}" href="/backup">💾 Backup</a>
           </div>
         </div>
 

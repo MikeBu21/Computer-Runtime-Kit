@@ -16,6 +16,54 @@
       margin: 1.5rem 0 0.85rem;
     }
     .section-label:first-child { margin-top: 0; }
+    .ctrl-stack { display: flex; flex-direction: column; gap: 0.75rem; max-width: none; }
+    .ctrl-fold {
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 14px;
+      background: rgba(0, 0, 0, 0.18);
+      overflow: hidden;
+    }
+    .ctrl-fold-lead { border-color: rgba(0, 230, 118, 0.45); background: linear-gradient(180deg, rgba(0, 230, 118, 0.08), rgba(0, 0, 0, 0.18)); }
+    .ctrl-fold > summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.9rem 1rem;
+      user-select: none;
+    }
+    .ctrl-fold > summary::-webkit-details-marker { display: none; }
+    .ctrl-fold > summary::after {
+      content: "▸";
+      color: var(--accent, #00e676);
+      font-size: 1rem;
+      margin-left: 0.6rem;
+    }
+    .ctrl-fold[open] > summary::after { content: "▾"; }
+    .ctrl-fold > summary:hover { background: rgba(255, 255, 255, 0.04); }
+    .ctrl-kicker {
+      display: block;
+      font-size: 0.68rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent, #00e676);
+    }
+    .ctrl-title { display: block; font-size: 1.05rem; font-weight: 750; color: #fff; }
+    .ctrl-sub { color: var(--muted); font-size: 0.82rem; text-align: right; }
+    .ctrl-body { padding: 0.2rem 1rem 1rem; border-top: 1px solid rgba(255, 255, 255, 0.06); }
+    .ctrl-fold .ctrl-fold { margin-top: 0.85rem; }
+    .ctrl-save {
+      position: sticky;
+      bottom: 0.6rem;
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      padding: 0.75rem 0.2rem 0.2rem;
+      background: linear-gradient(180deg, rgba(11, 15, 20, 0), var(--bg, #0b0f14) 35%);
+    }
     .page-section-title {
       font-size: 1.12rem;
       font-weight: 800;
@@ -2429,7 +2477,16 @@
   <div id="recovery_banner_algo" class="panel" style="display:none; margin-bottom:1rem; border-color:rgba(255,152,0,0.45);"></div>
 
   <form method="post" action="/save_steuerungsalgorithmus" id="algo_form">
-    <div class="panel">
+    <div class="panel ctrl-stack">
+      <details class="ctrl-fold ctrl-fold-lead" open>
+        <summary>
+          <span>
+            <span class="ctrl-kicker">Betrieb</span>
+            <span class="ctrl-title">Steuerung aktivieren</span>
+          </span>
+          <span class="ctrl-sub">Aus, Test oder aktiv</span>
+        </summary>
+        <div class="ctrl-body">
       <div class="mode-radio-group">
         <div class="form-check">
           <input class="form-check-input" type="radio" name="run_mode" id="run_mode_off" value="off"
@@ -2451,8 +2508,18 @@
         Empfehlung erste 1–2 Tage: <strong>Testmodus</strong> – Wetter &amp; Ertrag lernen, ohne Miner zu schalten.
         <br><strong>Wichtig:</strong> Modus ändern und unten <strong>„Speichern“</strong> klicken – erst dann startet der Steuerungs-Daemon.
       </p>
+        </div>
+      </details>
 
-      <p class="section-label">Anlageninformationen</p>
+      <details class="ctrl-fold" open>
+        <summary>
+          <span>
+            <span class="ctrl-kicker">Anlage</span>
+            <span class="ctrl-title">Anlageninformationen</span>
+          </span>
+          <span class="ctrl-sub">Standort, Speicher, PV</span>
+        </summary>
+        <div class="ctrl-body">
       <div class="field-grid mb-3">
         <div>
           <label class="form-label" for="city">Stadt / Standort</label>
@@ -2506,7 +2573,15 @@
         </div>
       </div>
 
-      <p class="section-label" style="margin-top: 0.5rem;">PV-Modell (open-meteo-solar-forecast)</p>
+      <details class="ctrl-fold">
+        <summary>
+          <span>
+            <span class="ctrl-kicker">Prognose</span>
+            <span class="ctrl-title">PV-Modell</span>
+          </span>
+          <span class="ctrl-sub">Ausrichtung und Wirkungsgrad</span>
+        </summary>
+        <div class="ctrl-body">
       <p style="color: var(--muted); font-size: 0.85rem; margin-bottom: 0.75rem;">
         Berechnung läuft lokal auf dem Pi (MIT-Lizenz). Wetterdaten von Open-Meteo.
         Azimut Kompass: 0°=Nord, 90°=Ost, 180°=Süd, 270°=West.
@@ -2571,9 +2646,21 @@
             placeholder="Leer = https://api.open-meteo.com (eigener Server z.B. http://192.168.1.50:8080)">
         </div>
       </div>
+        </div>
+      </details>
       </div>
+        </div>
+      </details>
 
-      <p class="section-label">Steuerungsalgorithmus-Einstellungen</p>
+      <details class="ctrl-fold">
+        <summary>
+          <span>
+            <span class="ctrl-kicker">Speicher</span>
+            <span class="ctrl-title">SoC-Zeiten</span>
+          </span>
+          <span class="ctrl-sub">Optional, sonst entscheidet der Algorithmus</span>
+        </summary>
+        <div class="ctrl-body">
       <p style="color: var(--muted); font-size: 0.88rem;">
         Optionale SoC-Uhrzeiten (leer = Algo entscheidet selbst über Min-SoC, Verbrauch &amp; PV-Prognose).
         Alle Zeilen löschen ist erlaubt – speichern nicht vergessen.
@@ -2600,8 +2687,18 @@
       </p>
       <button type="button" class="btn-secondary-custom btn-sm mt-2" id="add_soc_target">+ Zeit / % hinzufügen</button>
       <input type="hidden" name="soc_targets_json" id="soc_targets_json" value="">
+        </div>
+      </details>
 
-      <p class="section-label" style="margin-top: 1.5rem;">Laststeuerung &amp; Sicherheit</p>
+      <details class="ctrl-fold">
+        <summary>
+          <span>
+            <span class="ctrl-kicker">Schalten</span>
+            <span class="ctrl-title">Laststeuerung und Sicherheit</span>
+          </span>
+          <span class="ctrl-sub">SoC-Grenzen, Risiko, Laufzeiten</span>
+        </summary>
+        <div class="ctrl-body">
       <div class="field-grid mb-3">
         <div>
           <div class="field-label-row">
@@ -2816,7 +2913,18 @@
         </div>
       </div>
 
-      <p class="section-label" style="margin-top: 1.5rem;">Unterverbrauch-Anomalie</p>
+        </div>
+      </details>
+
+      <details class="ctrl-fold">
+        <summary>
+          <span>
+            <span class="ctrl-kicker">Verbrauch</span>
+            <span class="ctrl-title">Unterverbrauch-Anomalie</span>
+          </span>
+          <span class="ctrl-sub">Geräte nachziehen, wenn der Grundverbrauch niedrig ist</span>
+        </summary>
+        <div class="ctrl-body">
       <p style="color: var(--muted); font-size: 0.88rem; margin-bottom: 0.75rem;">
         Wenn der Grundverbrauch deutlich <strong>unter</strong> dem historischen Schnitt liegt,
         schaltet dieses Modul gestaffelt weitere Geräte ein (Spiegel zur Mehrverbrauchs-Anomalie).
@@ -2868,7 +2976,18 @@
         </div>
       </div>
 
-      <p class="section-label" style="margin-top: 1.5rem;">Verbrauchs-Musterschätzer (Pace-Override)</p>
+        </div>
+      </details>
+
+      <details class="ctrl-fold">
+        <summary>
+          <span>
+            <span class="ctrl-kicker">Verbrauch</span>
+            <span class="ctrl-title">Verbrauchs-Musterschätzer</span>
+          </span>
+          <span class="ctrl-sub">Pace-Override</span>
+        </summary>
+        <div class="ctrl-body">
       <p style="color: var(--muted); font-size: 0.88rem; margin-bottom: 0.75rem;">
         Wie beim PV-Muster: vergleicht heutigen Grundverbrauch mit Historie. Bei starker Pace-Abweichung
         skaliert die Steuerung den Plan-Verbrauch (Unterverbrauch → mehr Miner-Budget,
@@ -2961,7 +3080,18 @@
         </div>
       </div>
 
-      <p class="section-label" style="margin-top: 1.5rem;">PV-Sicherheitsabschaltung (Wetter-Layer 3)</p>
+        </div>
+      </details>
+
+      <details class="ctrl-fold">
+        <summary>
+          <span>
+            <span class="ctrl-kicker">PV</span>
+            <span class="ctrl-title">PV-Sicherheitsabschaltung</span>
+          </span>
+          <span class="ctrl-sub">Wetter-Layer 3</span>
+        </summary>
+        <div class="ctrl-body">
       <p style="color: var(--muted); font-size: 0.88rem; margin-bottom: 0.75rem;">
         Wenn trotz Muster-Override und Survival weiterhin zu wenig PV kommt (Pace unter Schwelle),
         schaltet dieses Modul alle Geräte ab und prüft stündlich nach. Dreifach-Check:
@@ -3044,7 +3174,18 @@
         </div>
       </div>
 
-      <p class="section-label" style="margin-top: 1.5rem;">Geräte (Miner, Steckdosen &amp; Gibbo-Pins)</p>
+        </div>
+      </details>
+
+      <details class="ctrl-fold">
+        <summary>
+          <span>
+            <span class="ctrl-kicker">Geräte</span>
+            <span class="ctrl-title">Miner, Steckdosen und Gibbo-Pins</span>
+          </span>
+          <span class="ctrl-sub">Einbeziehen, Leistung, Priorität</span>
+        </summary>
+        <div class="ctrl-body">
       <p style="color: var(--muted); font-size: 0.88rem;">
         Aktivierte Geräte werden vom Algorithmus gesteuert — Miner, Home-Assistant-Steckdosen/Schalter und Gibbo-Pins aus dem Dashboard.
         <strong>Ist</strong> = aus Energiedaten gelernt (Hauslast-Delta beim Ein-/Ausschalten; auch Heizkörper).
@@ -3112,7 +3253,10 @@
       </p>
       {% endfor %}
 
-      <div class="action-row">
+        </div>
+      </details>
+
+      <div class="ctrl-save">
         <button type="submit" class="btn-primary-custom">💾 Speichern</button>
         <a href="/" class="btn-secondary-custom">🔙 Dashboard</a>
       </div>

@@ -101,11 +101,17 @@
       padding: 0.2rem 0.35rem;
     }
     .term-chip select { min-width: 7rem; width: auto; }
+    .term-stack { margin-left: calc(var(--term-depth, 0) * 1.35rem); }
+    .term-op { display: flex; align-items: flex-end; }
     .term-sign {
-      width: 2.2rem !important;
-      min-width: 2.2rem !important;
-      padding-left: 0.25rem;
-      padding-right: 0.25rem;
+      width: 3.4rem !important;
+      min-width: 3.4rem !important;
+      max-width: 3.4rem;
+      padding-left: 0.2rem;
+      padding-right: 0.2rem;
+      text-align: center;
+      font-size: 1.25rem;
+      font-weight: 700;
     }
     .btn-term-add, .btn-term-del, .btn-clause-add {
       border: 1px dashed rgba(0, 230, 118, 0.4);
@@ -221,13 +227,57 @@
       color: var(--muted);
     }
     .info-card strong { color: #fff; }
+    .rule-list { display: flex; flex-direction: column; gap: 0.85rem; }
+    .rule-card {
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 14px;
+      background: rgba(0,0,0,0.22);
+      padding: 0.85rem 0.9rem 0.95rem;
+    }
+    .rule-head { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.55rem 0.8rem; margin-bottom: 0.65rem; }
+    .rule-name-field { flex: 1 1 12rem; min-width: 10rem; display: flex; flex-direction: column; }
+    .rule-head .rule-label { width: 100%; min-width: 0; }
+    .rule-on {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-size: 1rem;
+      font-weight: 700;
+      color: #e8eef7;
+      margin: 0 0 0.35rem;
+      cursor: pointer;
+    }
+    .rule-on input[type="checkbox"] {
+      width: 1.45rem;
+      height: 1.45rem;
+      margin: 0;
+      accent-color: #00e676;
+      cursor: pointer;
+    }
+    .rule-sentence {
+      font-size: 0.95rem;
+      line-height: 1.45;
+      color: #e8eef7;
+      background: rgba(255,255,255,0.04);
+      border-radius: 10px;
+      padding: 0.55rem 0.7rem;
+      margin: 0 0 0.7rem;
+    }
+    .sentence-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.45rem; margin-bottom: 0.45rem; }
+    .field-label { display: block; font-size: 0.72rem; color: var(--muted); margin-bottom: 0.15rem; }
+    .clause-compare { min-width: 11rem; width: auto; }
+    .clause-threshold { width: 7rem; }
+    .clause-avg { width: 8rem; }
+    .rule-action { width: auto; min-width: 14rem; }
+    .or-note { color: var(--muted); font-size: 0.82rem; margin: 0.2rem 0; }
+    .field-help { color: var(--muted); font-size: 0.75rem; margin: 0 0 0.45rem; }
   </style>
 {% endblock %}
 
 {% block content %}
   <div class="auto-hero">
-    <h2>🤖 Automatikmodus — Formel-Builder</h2>
-    <p>Pro Gerät beliebig viele Regeln: Werte kombinieren (+/−), Durchschnitt wählen, Bedingung festlegen → Pause oder Resume.</p>
+    <h2>🤖 Automatikmodus — Regeln</h2>
+    <p>Eine Regel liest sich wie ein Satz. Die Sensornamen bleiben Wörter. Plus und Minus stehen hinter dem Sensor, der Schwellenwert ist ein beschriftetes Feld.</p>
   </div>
 
   <div class="battery-banner">
@@ -241,10 +291,12 @@
   </div>
 
   <div class="info-card">
-    <strong>So funktioniert's:</strong>
-    <em>Live</em> = Momentanwert. <em>Ø</em> = Durchschnitt für die Entscheidung.
-    Mit <strong>+ / −</strong> Werte in einer Bedingung summieren. Mit <strong>UND</strong> mehrere Bedingungen verknüpfen — alle müssen gleichzeitig erfüllt sein.
-    An <span class="info-btn" style="cursor:default">i</span> findest du Kurzhilfen.
+    <strong>So liest du eine Regel:</strong>
+    Zuerst den Sensor, zum Beispiel Netz, Wohnhaus, Erzeugung oder Netzbezug.
+    Ein <strong>+</strong> hinter dem Sensor übernimmt den Wert. Ein <strong>−</strong> zieht ihn ab.
+    <strong>Schwellenwert</strong> ist die Zahl, mit der verglichen wird.
+    Bei Minuten bedeutet 0 genau jetzt, leer die übliche Einstellung, eine Zahl den Durchschnitt über so viele Minuten.
+    Eine weitere Bedingung muss gleichzeitig gelten. Eine weitere Regel am selben Gerät gilt extra. Treffen Pausieren und Starten gleichzeitig zu, pausiert das Gerät.
   </div>
 
   <div id="device_tabs" class="device-tabs"></div>
@@ -269,6 +321,7 @@
     function markDirty() {
       configDirty = true;
       document.getElementById("config_dirty_hint").style.display = "inline";
+      if (typeof refreshSentences === "function") refreshSentences();
     }
 
     function clearDirty() {
@@ -333,12 +386,12 @@
       const avgMin = cs.avg_minutes;
       const needsAvg = avgMin === null || avgMin === undefined || avgMin === "" || Number(avgMin) > 0;
       if (needsAvg && !cs.avg_ready) {
-        return "Ø " + (cs.avg_samples || 0) + "/" + (cs.avg_window || "?");
+        return "Durchschnitt sammelt " + (cs.avg_samples || 0) + " von " + (cs.avg_window || "?");
       }
       const live = cs.live_value !== null && cs.live_value !== undefined ? cs.live_value : "n/a";
       const avg = cs.avg_value !== null && cs.avg_value !== undefined ? cs.avg_value : live;
-      let flag = cs.condition_met ? " ✓" : "";
-      return "Live " + live + " · Ø " + avg + flag;
+      let flag = cs.condition_met ? " · gilt" : "";
+      return "Jetzt " + live + " · für die Entscheidung " + avg + flag;
     }
 
     function formatRuleStatus(rule) {
@@ -346,64 +399,112 @@
       const clauses = rule.clause_states || [];
       if (rule.mode === "and" && clauses.length > 1) {
         return clauses.map((cs, i) =>
-          '<div class="clause-status">' + (i ? "UND " : "") + formatClauseStatus(cs) + '</div>'
+          '<div class="clause-status">' + (i ? "und " : "") + formatClauseStatus(cs) + '</div>'
         ).join("");
       }
-      if (rule.would_trigger) return '<span style="color:#00e676">löst aus</span>';
-      if (rule.condition_met) return '<span style="color:#ffc107">alle Bedingungen ja</span>';
-      if (rule.avg_ready === false) return '<span style="color:#ffc107">Ø lädt…</span>';
+      if (rule.would_trigger) return '<span style="color:#00e676">greift</span>';
+      if (rule.condition_met) return '<span style="color:#ffc107">alles gilt</span>';
+      if (rule.avg_ready === false) return '<span style="color:#ffc107">Durchschnitt wird gesammelt</span>';
       return '<span style="color:var(--muted)">wartet</span>';
+    }
+
+    function escText(value) {
+      return String(value).replace(/[&<>"']/g, ch => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[ch]));
+    }
+
+    function clauseSentence(clause) {
+      const terms = clause.terms || [];
+      const parts = terms.map((term, idx) => {
+        const name = sourceLabel(term.source);
+        const op = term.sign === "-" ? " −" : " +";
+        return (idx === 0 ? "" : ", ") + name + op;
+      });
+      const op = { ">": "größer als", "<": "kleiner als", ">=": "mindestens", "<=": "höchstens" }[clause.compare] || "mindestens";
+      const avg = clause.avg_minutes;
+      let when = "";
+      if (avg === 0 || avg === "0") when = " jetzt";
+      else if (avg !== null && avg !== undefined && avg !== "") when = " im Durchschnitt der letzten " + avg + " Minuten";
+      const threshold = clause.threshold !== undefined && clause.threshold !== null && clause.threshold !== "" ? clause.threshold : "…";
+      return "Wenn " + (parts.join("") || "der Sensor") + when + " " + op + " Schwellenwert " + threshold + " ist";
+    }
+
+    function ruleSentence(rule) {
+      const parts = (rule.clauses || []).map(clauseSentence);
+      const action = rule.action === "resume" ? "Gerät wieder starten" : "Gerät pausieren";
+      return (parts.join(", und ") || "Wenn die Bedingung gilt") + ", dann " + action + ".";
+    }
+
+    function refreshSentences() {
+      document.querySelectorAll(".rule-sentence").forEach(el => {
+        const device = automationDraft.devices[Number(el.dataset.d)];
+        const rule = device && device.rules[Number(el.dataset.r)];
+        if (rule) el.textContent = ruleSentence(rule);
+      });
+    }
+
+    function signSelect(dIdx, rIdx, cIdx, tIdx, term) {
+      const plus = tIdx === 0 ? "diesen Wert nehmen" : "Erhöhen um";
+      const minus = tIdx === 0 ? "diesen Wert abziehen" : "Verringern um";
+      return '<select class="form-control term-sign" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" data-t="' + tIdx + '" title="' + plus + ' oder ' + minus + '" aria-label="' + plus + ' oder ' + minus + '">' +
+        '<option value="+"' + (term.sign !== "-" ? " selected" : "") + '>+</option>' +
+        '<option value="-"' + (term.sign === "-" ? " selected" : "") + '>−</option></select>';
     }
 
     function renderClauseTerms(dIdx, rIdx, cIdx, terms) {
       let html = "";
       (terms || []).forEach((term, tIdx) => {
-        html += '<span class="term-chip">';
+        const label = tIdx === 0 ? "Sensor" : "Weiterer Sensor";
+        html += '<div class="sentence-row term-stack" style="--term-depth:' + tIdx + '">';
+        html += '<div><span class="field-label">' + label + '</span>' +
+          buildSourceSelect(term.source, "form-control term-source", ' data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" data-t="' + tIdx + '"') +
+          '</div>';
+        html += '<div class="term-op">' + signSelect(dIdx, rIdx, cIdx, tIdx, term) + '</div>';
         if (tIdx > 0) {
-          html += '<select class="form-control term-sign clause-mini" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" data-t="' + tIdx + '">' +
-            '<option value="+"' + (term.sign !== "-" ? " selected" : "") + '>+</option>' +
-            '<option value="-"' + (term.sign === "-" ? " selected" : "") + '>−</option></select>';
+          html += '<button type="button" class="btn-term-del" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" data-t="' + tIdx + '" title="Diesen Sensor entfernen">×</button>';
         }
-        html += buildSourceSelect(term.source, "form-control term-source", ' data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" data-t="' + tIdx + '"') +
-          infoIcon("source");
-        if (tIdx > 0) {
-          html += '<button type="button" class="btn-term-del" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" data-t="' + tIdx + '">×</button>';
-        }
-        html += "</span>";
+        html += '</div>';
       });
-      html += '<button type="button" class="btn-term-add" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" title="Wert zur Summe">+ Wert</button>' +
-        infoIcon("plus") + infoIcon("minus");
+      html += '<button type="button" class="btn-term-add" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '">Weiteren Sensor dazunehmen</button>';
       return html;
     }
 
     function renderLogicBuilder(dIdx, rIdx, rule) {
       ensureClauses(rule);
+      const compareWords = [
+        [">", "ist größer als"],
+        ["<", "ist kleiner als"],
+        [">=", "ist mindestens"],
+        ["<=", "ist höchstens"],
+      ];
       let html = '<div class="logic-builder" data-d="' + dIdx + '" data-r="' + rIdx + '">';
       rule.clauses.forEach((clause, cIdx) => {
-        if (cIdx > 0) html += '<div class="clause-and">▼ UND (alle müssen erfüllt sein) ' + infoIcon("und") + '</div>';
+        if (cIdx > 0) html += '<div class="clause-and">und, das muss gleichzeitig gelten</div>';
         const cs = (rule.clause_states || []).find(c => c.id === clause.id) || {};
         html += '<div class="clause-block" data-c="' + cIdx + '">';
-        html += '<div class="clause-row">' + renderClauseTerms(dIdx, rIdx, cIdx, clause.terms) + '</div>';
-        html += '<div class="clause-row" style="margin-top:0.35rem">';
-        html += '<select class="form-control clause-compare clause-mini" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '">' +
-          [">", "<", ">=", "<="].map(op =>
-            '<option value="' + op + '"' + (clause.compare === op ? " selected" : "") + '>' + op + '</option>'
-          ).join("") + '</select>' + infoIcon("compare");
-        html += '<input type="number" step="any" class="form-control clause-threshold clause-mini" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" value="' +
-          (clause.threshold !== undefined ? clause.threshold : "") + '" placeholder="Schwelle">' + infoIcon("threshold");
-        html += '<input type="number" min="0" step="1" class="form-control clause-avg" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" value="' +
+        html += renderClauseTerms(dIdx, rIdx, cIdx, clause.terms);
+        html += '<div class="sentence-row">';
+        html += '<div><span class="field-label">Wann gilt es</span><select class="form-control clause-compare" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '">' +
+          compareWords.map(pair =>
+            '<option value="' + pair[0] + '"' + (clause.compare === pair[0] ? " selected" : "") + '>' + pair[1] + '</option>'
+          ).join("") + '</select></div>';
+        html += '<div><span class="field-label">Schwellenwert</span><input type="number" step="any" class="form-control clause-threshold" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" value="' +
+          (clause.threshold !== undefined ? clause.threshold : "") + '" placeholder="Zahl"></div>';
+        html += '<div><span class="field-label">Minuten</span><input type="number" min="0" step="1" class="form-control clause-avg" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" value="' +
           (clause.avg_minutes === null || clause.avg_minutes === undefined ? "" : clause.avg_minutes) +
-          '" placeholder="Ø Min" title="0=live, leer=global">' + infoIcon("avg");
+          '" placeholder="leer = üblich" title="0 = genau jetzt, leer = übliche Einstellung, Zahl = Durchschnitt in Minuten"></div>';
         if (rule.clauses.length > 1) {
-          html += '<button type="button" class="btn-term-del clause-del" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" title="UND-Bedingung entfernen">×</button>';
+          html += '<button type="button" class="btn-term-del clause-del" data-d="' + dIdx + '" data-r="' + rIdx + '" data-c="' + cIdx + '" title="Diese Bedingung entfernen">×</button>';
         }
         html += '</div>';
+        html += '<p class="field-help">Minuten: 0 ist genau jetzt. Leer lässt die übliche Einstellung. Eine Zahl ist der Durchschnitt über so viele Minuten.</p>';
         if (cs.live_value !== undefined) {
           html += '<div class="clause-status">' + formatClauseStatus(cs) + '</div>';
         }
         html += '</div>';
       });
-      html += '<button type="button" class="btn-clause-add" data-d="' + dIdx + '" data-r="' + rIdx + '">＋ UND-Bedingung</button>';
+      html += '<button type="button" class="btn-clause-add" data-d="' + dIdx + '" data-r="' + rIdx + '">Und, das muss gleichzeitig gelten</button>';
       html += "</div>";
       return html;
     }
@@ -438,30 +539,41 @@
           '<h5>⚙️ ' + (device.label || device.id) +
           (device.subtitle ? ' <span style="color:var(--muted);font-weight:400;font-size:0.82rem;">' + device.subtitle + '</span>' : '') +
           '</h5>' +
-          '<div class="config-table-wrap"><table class="config-table"><thead><tr>' +
-          '<th>Aktiv</th><th>Name</th><th>Logik-Bedingungen</th><th>Aktion</th><th>Status</th><th></th>' +
-          '</tr></thead><tbody id="rules_body_' + dIdx + '"></tbody></table></div>' +
-          '<button type="button" class="btn-row-add" data-add-device="' + dIdx + '">＋ Regel hinzufügen</button>' +
+          '<p class="or-note">Eine weitere Regel gilt extra. Treffen Pausieren und Starten gleichzeitig zu, pausiert das Gerät.</p>' +
+          '<div class="rule-list" id="rules_body_' + dIdx + '"></div>' +
+          '<button type="button" class="btn-row-add" data-add-device="' + dIdx + '">＋ Regel für dieses Gerät</button>' +
           '</div>';
         panels.appendChild(panel);
 
-        const tbody = panel.querySelector("tbody");
+        const list = panel.querySelector(".rule-list");
         (device.rules || []).forEach((rule, rIdx) => {
           ensureClauses(rule);
-          const tr = document.createElement("tr");
-          tr.innerHTML =
-            '<td><input type="checkbox" class="rule-enabled" data-d="' + dIdx + '" data-r="' + rIdx + '"' +
-            (rule.enabled !== false ? " checked" : "") + '></td>' +
-            '<td><input type="text" class="form-control rule-label" data-d="' + dIdx + '" data-r="' + rIdx + '" value="' +
-            (rule.label || "").replace(/"/g, "&quot;") + '"></td>' +
-            '<td>' + renderLogicBuilder(dIdx, rIdx, rule) + '</td>' +
-            '<td><select class="form-control rule-action" data-d="' + dIdx + '" data-r="' + rIdx + '">' +
-            '<option value="pause"' + (rule.action === "pause" ? " selected" : "") + '>Pause</option>' +
-            '<option value="resume"' + (rule.action === "resume" ? " selected" : "") + '>Resume</option>' +
-            '</select> ' + infoIcon("action") + '</td>' +
-            '<td>' + formatRuleStatus(rule) + '</td>' +
-            '<td><button type="button" class="btn-row-del rule-del" data-d="' + dIdx + '" data-r="' + rIdx + '">×</button></td>';
-          tbody.appendChild(tr);
+          if (rIdx > 0) {
+            const note = document.createElement("p");
+            note.className = "or-note";
+            note.textContent = "oder, eine weitere Regel. Sie gilt für sich.";
+            list.appendChild(note);
+          }
+          const card = document.createElement("article");
+          card.className = "rule-card";
+          card.innerHTML =
+            '<div class="rule-head">' +
+            '<label class="rule-on"><input type="checkbox" class="rule-enabled" data-d="' + dIdx + '" data-r="' + rIdx + '"' +
+            (rule.enabled !== false ? " checked" : "") + '> Automatikmodus</label>' +
+            '<div class="rule-name-field"><span class="field-label">bitte benennen Sie einen Regelnamen</span>' +
+            '<input type="text" class="form-control rule-label" data-d="' + dIdx + '" data-r="' + rIdx + '" value="' +
+            (rule.label || "").replace(/"/g, "&quot;") + '" placeholder="Name der Regel"></div>' +
+            '<span>' + formatRuleStatus(rule) + '</span>' +
+            '<button type="button" class="btn-row-del rule-del" data-d="' + dIdx + '" data-r="' + rIdx + '" title="Regel entfernen">×</button>' +
+            '</div>' +
+            '<p class="rule-sentence" data-d="' + dIdx + '" data-r="' + rIdx + '">' + escText(ruleSentence(rule)) + '</p>' +
+            renderLogicBuilder(dIdx, rIdx, rule) +
+            '<div class="sentence-row"><div><span class="field-label">Dann</span>' +
+            '<select class="form-control rule-action" data-d="' + dIdx + '" data-r="' + rIdx + '">' +
+            '<option value="pause"' + (rule.action === "pause" ? " selected" : "") + '>Gerät pausieren</option>' +
+            '<option value="resume"' + (rule.action === "resume" ? " selected" : "") + '>Gerät wieder starten</option>' +
+            '</select></div></div>';
+          list.appendChild(card);
         });
       });
 
@@ -598,7 +710,7 @@
           automationDraft.devices[d].rules.push({
             id: uid("rule"),
             enabled: true,
-            label: "Beispiel",
+            label: "Neue Regel",
             mode: "expr",
             clauses: [{
               id: uid("clause"),

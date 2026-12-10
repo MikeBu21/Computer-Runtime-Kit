@@ -310,6 +310,20 @@ def scheduler_loop():
                     run_gpio_action(pin, 'resume')
 
         _last_loop_at = now_dt
+        try:
+            from anlagen_backup import maybe_scheduled_backup
+
+            outcome = maybe_scheduled_backup(now_dt)
+            if outcome.get("uploaded"):
+                print(f"🗄 Backup hochgeladen: {outcome.get('backup_id')}")
+                if outcome.get("telegram"):
+                    print(f"🗄 Geräteliste nicht aktualisiert: {outcome.get('telegram')}")
+                else:
+                    print("🗄 Geräteliste aktualisiert.")
+            elif outcome.get("reason") == "unchanged":
+                print("🗄 Backup unverändert, nichts neu gepackt.")
+        except Exception as exc:
+            print(f"🗄 Automatisches Backup fehlgeschlagen: {exc}")
         time.sleep(30)
 
         # Täglicher MAC-Scan für fehlende Miner (internes 24h-Intervall)

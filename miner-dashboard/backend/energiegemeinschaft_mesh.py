@@ -95,31 +95,33 @@ def code_is_valid(code: str) -> bool:
     return all(len(g) == 4 and all(ch in _ALPHABET for ch in g) for g in groups)
 
 
-def device_fingerprint() -> str:
-    """Kennung der Hardware, nicht des Images: geklonte SD-Karten teilen machine-id
-    und Einstellungen, aber nicht die Seriennummer des Raspberry Pi."""
-    sources: List[str] = []
+def device_serial() -> str:
+    """Seriennummer des Raspberry Pi. Leer, wenn keine Hardware-Nummer lesbar ist."""
     for path in ("/sys/firmware/devicetree/base/serial-number", "/proc/device-tree/serial-number"):
         try:
             text = Path(path).read_bytes().decode("ascii", errors="ignore").strip("\x00 \n")
         except OSError:
             continue
         if text:
-            sources.append(text)
-            break
-    if not sources:
-        try:
-            for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.lower().startswith("serial") and ":" in line:
-                    serial = line.split(":", 1)[1].strip()
-                    if serial.strip("0"):
-                        sources.append(serial)
-                    break
-        except OSError:
-            pass
-    if not sources:
-        sources.append(f"{uuid.getnode():012x}")
-    return hashlib.sha256("|".join(sources).encode("utf-8")).hexdigest()[:32]
+            return text
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("serial") and ":" in line:
+                serial = line.split(":", 1)[1].strip()
+                if serial.strip("0"):
+                    return serial
+                break
+    except OSError:
+        pass
+    return ""
+
+
+def device_fingerprint() -> str:
+    """Kennung der Hardware, nicht des Images: geklonte SD-Karten teilen machine-id
+    und Einstellungen, aber nicht die Seriennummer des Raspberry Pi."""
+    serial = device_serial()
+    source = serial if serial else f"{uuid.getnode():012x}"
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()[:32]
 
 
 def ensure_device_code() -> bool:
