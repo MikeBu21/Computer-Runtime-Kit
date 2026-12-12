@@ -48,6 +48,7 @@
     <p id="backup_restore_hint" style="color: var(--muted); min-height: 1.2rem; margin: 0.75rem 0 0;"></p>
   </div>
 
+  {% if show_backup_index %}
   <div class="panel" style="max-width: 720px;">
     <h5 class="panel-title">Updates</h5>
     <p style="color: var(--muted);">
@@ -58,6 +59,7 @@
       <p style="color: var(--muted); margin: 0;">Liste wird geladen…</p>
     </div>
   </div>
+  {% endif %}
 {% endblock %}
 
 {% block extra_scripts %}
@@ -136,61 +138,63 @@
     }
   });
 
-  function cell(text) {
-    const td = document.createElement("td");
-    td.textContent = text || "nicht hinterlegt";
-    td.style.padding = "0.35rem 0.6rem 0.35rem 0";
-    td.style.verticalAlign = "top";
-    td.style.wordBreak = "break-all";
-    return td;
-  }
-
-  function renderUpdates(devices) {
-    updates.textContent = "";
-    if (!devices.length) {
-      const empty = document.createElement("p");
-      empty.style.color = "var(--muted)";
-      empty.style.margin = "0";
-      empty.textContent = "Noch kein Gerät in der Liste.";
-      updates.appendChild(empty);
-      return;
+  if (updates) {
+    function cell(text) {
+      const td = document.createElement("td");
+      td.textContent = text || "nicht hinterlegt";
+      td.style.padding = "0.35rem 0.6rem 0.35rem 0";
+      td.style.verticalAlign = "top";
+      td.style.wordBreak = "break-all";
+      return td;
     }
-    const table = document.createElement("table");
-    table.style.width = "100%";
-    table.style.borderCollapse = "collapse";
-    const head = document.createElement("tr");
-    ["Gerät", "Seriennummer", "Backup-Schlüssel"].forEach(function (label) {
-      const th = document.createElement("th");
-      th.textContent = label;
-      th.style.textAlign = "left";
-      th.style.padding = "0.35rem 0.6rem 0.35rem 0";
-      th.style.color = "var(--muted)";
-      th.style.fontWeight = "600";
-      head.appendChild(th);
-    });
-    table.appendChild(head);
-    devices.forEach(function (device) {
-      const row = document.createElement("tr");
-      row.appendChild(cell(device.name));
-      row.appendChild(cell(device.serial));
-      row.appendChild(cell(device.key));
-      table.appendChild(row);
-    });
-    updates.appendChild(table);
-  }
 
-  fetch("/api/backup/devices", { credentials: "same-origin" })
-    .then(function (response) { return response.json(); })
-    .then(function (data) {
-      if (!data.ok) {
-        updates.textContent = data.message || "Geräteliste nicht lesbar.";
+    function renderUpdates(devices) {
+      updates.textContent = "";
+      if (!devices.length) {
+        const empty = document.createElement("p");
+        empty.style.color = "var(--muted)";
+        empty.style.margin = "0";
+        empty.textContent = "Noch kein Gerät in der Liste.";
+        updates.appendChild(empty);
         return;
       }
-      renderUpdates(data.devices || []);
-    })
-    .catch(function () {
-      updates.textContent = "Geräteliste nicht lesbar.";
-    });
+      const table = document.createElement("table");
+      table.style.width = "100%";
+      table.style.borderCollapse = "collapse";
+      const head = document.createElement("tr");
+      ["Gerät", "Seriennummer", "Backup-Schlüssel"].forEach(function (label) {
+        const th = document.createElement("th");
+        th.textContent = label;
+        th.style.textAlign = "left";
+        th.style.padding = "0.35rem 0.6rem 0.35rem 0";
+        th.style.color = "var(--muted)";
+        th.style.fontWeight = "600";
+        head.appendChild(th);
+      });
+      table.appendChild(head);
+      devices.forEach(function (device) {
+        const row = document.createElement("tr");
+        row.appendChild(cell(device.name));
+        row.appendChild(cell(device.serial));
+        row.appendChild(cell(device.key));
+        table.appendChild(row);
+      });
+      updates.appendChild(table);
+    }
+
+    fetch("/api/backup/devices", { credentials: "same-origin" })
+      .then(function (response) { return response.json(); })
+      .then(function (data) {
+        if (!data.ok) {
+          updates.textContent = data.message || "Geräteliste nicht lesbar.";
+          return;
+        }
+        renderUpdates(data.devices || []);
+      })
+      .catch(function () {
+        updates.textContent = "Geräteliste nicht lesbar.";
+      });
+  }
 })();
 </script>
 {% endblock %}

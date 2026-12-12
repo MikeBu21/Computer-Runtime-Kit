@@ -13,6 +13,14 @@ from miner_flow_data import build_flow_response
 
 def _flow_battery_power_kw() -> Optional[float]:
     try:
+        from miner_flow_data import direct_role_numbers
+
+        numbers = direct_role_numbers()
+        if numbers and numbers.get("battery_kw") is not None:
+            return float(numbers["battery_kw"])
+    except Exception:
+        pass
+    try:
         from dashboard_battery import load_battery_power_kw
 
         return load_battery_power_kw()
@@ -324,6 +332,14 @@ def accumulate_from_flow(base_dir: str) -> Dict[str, Any]:
         flow = build_flow_response(
             base_dir, battery_soc_loader=None, battery_power_kw=battery_kw
         )
+        try:
+            from miner_flow_data import apply_direct_role_alignment
+
+            apply_direct_role_alignment(flow)
+            if flow.get("battery_power_kw") is not None:
+                battery_kw = float(flow["battery_power_kw"])
+        except Exception:
+            pass
         _maybe_backfill_from_timeseries(state, base_dir, flow)
 
         if hours > 0:
@@ -430,6 +446,14 @@ def _live_slice_kwh_estimate(base_dir: str, source: str) -> float:
 
         battery_kw = _flow_battery_power_kw()
         flow = build_flow_response(base_dir, battery_soc_loader=None, battery_power_kw=battery_kw)
+        try:
+            from miner_flow_data import apply_direct_role_alignment
+
+            apply_direct_role_alignment(flow)
+            if flow.get("battery_power_kw") is not None:
+                battery_kw = float(flow["battery_power_kw"])
+        except Exception:
+            pass
         kw = integration_kw_for_pie(source, flow, battery_kw)
         if kw <= 0:
             return 0.0

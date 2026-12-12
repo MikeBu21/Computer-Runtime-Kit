@@ -162,6 +162,21 @@ def load_battery_soc() -> Optional[float]:
         backend = Path(__file__).resolve().parent.parent
         if str(backend) not in sys.path:
             sys.path.insert(0, str(backend))
+        from control_algorithm.live_data import load_live_snapshot
+
+        live = load_live_snapshot(str(backend))
+        if live.get("measurements_usable") and live.get("soc_percent") is not None:
+            soc = _parse_soc(live.get("soc_percent"))
+            if soc is not None and 0 <= soc <= 100:
+                return soc
+    except Exception:
+        pass
+    try:
+        import sys
+
+        backend = Path(__file__).resolve().parent.parent
+        if str(backend) not in sys.path:
+            sys.path.insert(0, str(backend))
         from dashboard_battery import load_battery_soc as load_soc_str
 
         raw = load_soc_str()
@@ -186,7 +201,23 @@ def load_battery_soc() -> Optional[float]:
 
 
 def _read_kelag_from_ha() -> Optional[float]:
-    """Live-Kelag aus HA/RAM (Flask ha_dashboard_loop), ohne Enline."""
+    """Netzleistung: direkte Lesung, sonst der HA-Cache."""
+    try:
+        import sys
+
+        backend = str(_BACKEND_DIR)
+        if backend not in sys.path:
+            sys.path.insert(0, backend)
+        from bms_handoff import direct_is_fresh, last_direct
+        from miner_flow_data import direct_role_numbers
+
+        sample = last_direct()
+        if direct_is_fresh(sample):
+            numbers = direct_role_numbers(sample)
+            if numbers and numbers.get("grid_kw") is not None:
+                return float(numbers["grid_kw"])
+    except Exception:
+        pass
     try:
         import sys
 

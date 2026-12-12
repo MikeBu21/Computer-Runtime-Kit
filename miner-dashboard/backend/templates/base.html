@@ -593,9 +593,8 @@
             <a class="nav-link nav-link-leaf{% if request.path == '/energie' %} active{% endif %}" href="/energie">🎛️ Steuerung</a>
             <a class="nav-link nav-link-leaf{% if request.path == '/boersenhandel' %} active{% endif %}" href="/boersenhandel">📈 Börsenhandel<canvas id="nav_price_spark" class="nav-spark" width="52" height="16" aria-hidden="true"></canvas></a>
             <a class="nav-link nav-link-leaf{% if request.path == '/energiegemeinschaft' %} active{% endif %}" href="/energiegemeinschaft">🤝 Energiegemeinschaft<canvas id="nav_community_wave" class="nav-spark" width="52" height="16" aria-hidden="true"></canvas></a>
-            {# VORLÄUFIG TEMPORARY_BMS_TAKEOVER: Menüpunkt nach der Übernahme wieder entfernen. #}
-            <a class="nav-link nav-link-leaf{% if request.path == '/wechselrichter-bms' %} active{% endif %}" href="/wechselrichter-bms">🔋 Wechselrichter BMS</a>
-            <a class="nav-link nav-link-leaf{% if request.path == '/wechselrichter-bms/netzbezug' %} active{% endif %}" href="/wechselrichter-bms/netzbezug">Netzbezug</a>
+            <a class="nav-link nav-link-leaf{% if request.path == '/wechselrichter-bms/netzbezug' %} active{% endif %}" href="/wechselrichter-bms/netzbezug">🔋 Netzbezug</a>
+            <a class="nav-link nav-link-leaf{% if request.path == '/energie/datenquelle' %} active{% endif %}" href="/energie/datenquelle">Datenquelle hinzufügen</a>
           </div>
         </div>
 

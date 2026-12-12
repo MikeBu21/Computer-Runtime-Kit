@@ -1479,9 +1479,9 @@ def _storage_kwh() -> Optional[float]:
 
 def _live_soc_percent() -> Optional[float]:
     try:
-        from dashboard_battery import load_battery_data
+        from control_algorithm.live_data import load_live_snapshot
 
-        raw = load_battery_data().get("soc")
+        raw = load_live_snapshot().get("soc_percent")
         if raw is None:
             return None
         return max(0.0, min(100.0, float(str(raw).replace("%", "").replace(",", "."))))

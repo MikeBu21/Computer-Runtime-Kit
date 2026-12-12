@@ -1,0 +1,256 @@
+{% extends "base.html" %}
+
+{% block title %}Datenquelle{% endblock %}
+
+{% block extra_head %}
+<style>
+  .source-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; }
+  .source-pill { display: inline-block; margin-top: 0.35rem; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.8rem; font-weight: 700; }
+  .source-pill.on { background: rgba(76, 175, 80, 0.2); color: #b6f0c2; }
+  .source-pill.off { background: rgba(255, 152, 0, 0.18); color: #ffd59a; }
+  .flow-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.65rem; }
+  .flow-steps li { display: grid; grid-template-columns: auto 1fr; gap: 0.75rem; align-items: start; }
+  .flow-num { width: 1.8rem; height: 1.8rem; border-radius: 50%; display: grid; place-items: center; background: var(--accent, #4caf50); color: #04140c; font-weight: 800; }
+  .flow-steps p { margin: 0.15rem 0 0; color: var(--muted); }
+  .sensor-table { width: 100%; border-collapse: collapse; }
+  .sensor-table th, .sensor-table td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid rgba(255,255,255,0.08); }
+  .sensor-table th { color: var(--muted); font-weight: 600; }
+  .sensor-group { margin-top: 1rem; }
+</style>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <h2>Datenquelle</h2>
+    <p>Woher die Messwerte kommen, und ob sie ankommen. Unter Energie steht der Ablauf von der Wechselrichter-Lesung bis zum BMS.</p>
+  </div>
+
+  <div class="panel">
+    <h5 class="panel-title">Wechselrichter · Netzwerk</h5>
+    <p style="color:var(--muted); margin-top:0;">Der Wechselrichter wird im Netz erkannt. IP und MAC bleiben gespeichert. Wechselt die IP, trägt das Programm die neue Adresse ein. Die Sensoren darunter liest der direkte Solarman-Zweig.</p>
+    <form id="scan_form">
+      <div>
+        <label class="form-label" for="inverter">Wechselrichtertyp</label>
+        <select class="form-control" id="inverter" name="inverter">
+          {% for item in inverters %}
+            <option value="{{ item.id }}" {% if settings.inverter == item.id or item.selected %}selected{% endif %}>{{ item.label }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="action-row">
+        <button type="submit" class="btn-primary-custom" id="scan_button">Netzwerk auf Wechselrichter scannen</button>
+      </div>
+    </form>
+    <p id="scan_hint" style="color:var(--muted); min-height:1.2rem;"></p>
+    <p id="logger_line" style="margin:0.35rem 0 0;">
+      IP {{ settings.logger_ip or settings.modbus_host or "—" }}
+      · MAC {{ settings.logger_mac or "—" }}
+      · Seriennummer {{ settings.logger_serial or "—" }}
+    </p>
+    <form id="serial_form" style="margin-top:0.8rem;">
+      <label class="form-label" for="logger_serial">Seriennummer</label>
+      <input class="form-control" id="logger_serial" name="logger_serial" inputmode="numeric" value="{{ settings.logger_serial or '' }}" autocomplete="off">
+      <p style="color:var(--muted); margin:0.35rem 0 0.6rem;">Der Solarman-Rahmen braucht diese Nummer. Ein Logger-Passwort braucht der Lesezweig nicht.</p>
+      <button type="submit" class="btn-primary-custom" id="serial_button">Seriennummer speichern</button>
+    </form>
+    <p id="serial_hint" style="color:var(--muted); min-height:1.2rem;"></p>
+  </div>
+
+  <div class="panel">
+    <h5 class="panel-title">Aktive Datenquelle</h5>
+    <p id="source_label" style="margin:0; font-size:1.35rem; font-weight:700;">–</p>
+    <span id="source_state" class="source-pill off">prüfe …</span>
+    <p id="source_age" style="color:var(--muted); margin:0.6rem 0 0;"></p>
+    <p id="watchdog_line" style="margin:0.4rem 0 0;"></p>
+    <div class="source-grid" style="margin-top:1rem;">
+      <div class="stat-card" style="margin:0;"><h5>Ladestand</h5><p id="val_soc" style="margin:0; font-size:1.4rem; font-weight:700;">–</p></div>
+      <div class="stat-card" style="margin:0;"><h5>Batterie</h5><p id="val_bat" style="margin:0; font-size:1.4rem; font-weight:700;">–</p></div>
+      <div class="stat-card" style="margin:0;"><h5>Netz</h5><p id="val_grid" style="margin:0; font-size:1.4rem; font-weight:700;">–</p></div>
+      <div class="stat-card" style="margin:0;"><h5>PV</h5><p id="val_pv" style="margin:0; font-size:1.4rem; font-weight:700;">–</p></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h5 class="panel-title">Energie · so arbeitet das Programm</h5>
+    <ol class="flow-steps">
+      <li>
+        <span class="flow-num">1</span>
+        <div>
+          <strong>Wechselrichter auslesen</strong>
+          <p>Eine kurze Solarman-Verbindung liest Ladestand, Batterie, Netz und PV. Danach geht die Verbindung wieder zu.</p>
+        </div>
+      </li>
+      <li>
+        <span class="flow-num">2</span>
+        <div>
+          <strong>Quelle wählen</strong>
+          <p>Kommen direkte Werte an und Home Assistant liefert nichts, gilt der Solarman-Lesezweig. Hat der frühere Snapshot noch Werte und die Direktlesung fehlt, bleibt Home Assistant der Ersatz.</p>
+        </div>
+      </li>
+      <li>
+        <span class="flow-num">3</span>
+        <div>
+          <strong>Steuerung</strong>
+          <p>Der Steueralgorithmus rechnet mit diesen Messwerten. Fehlen sie, wird nicht mit 0 kW weitergeschaltet.</p>
+        </div>
+      </li>
+      <li>
+        <span class="flow-num">4</span>
+        <div>
+          <strong>BMS</strong>
+          <p>Dieselben Werte gehen an den BMS-Takt. Register werden nur geschrieben, wenn genau ein Schreibweg freigegeben ist. Sonst wird nur gelesen.</p>
+        </div>
+      </li>
+    </ol>
+    <p id="write_line" style="color:var(--muted); margin:0.9rem 0 0;"></p>
+  </div>
+
+  <div class="panel">
+    <h5 class="panel-title">Sensoren · Wechselrichter</h5>
+    <p style="color:var(--muted); margin-top:0;">Dieselben Ausgangswerte wie die Solarman-Sensoren: Name, Zahl, Einheit, Quelle. Die Karten oben bleiben die vier Steuerwerte.</p>
+    <div id="sensor_list"></div>
+  </div>
+
+  <script>
+    function num(value, unit) {
+      if (value === null || value === undefined || value === "") return "–";
+      var n = Number(value);
+      if (!isFinite(n)) return "–";
+      return n.toLocaleString("de-DE", { maximumFractionDigits: 2 }) + (unit || "");
+    }
+
+    function paint(data) {
+      document.getElementById("source_label").textContent = data.label || "–";
+      var pill = document.getElementById("source_state");
+      pill.textContent = data.values_arriving ? "Werte kommen an" : "Keine frischen Werte";
+      pill.className = "source-pill " + (data.values_arriving ? "on" : "off");
+      var age = data.age_sec;
+      document.getElementById("source_age").textContent = age == null
+        ? "Noch keine Direktlesung."
+        : "Letzte Direktlesung vor " + Math.round(age) + " Sekunden.";
+      var d = data.direct || {};
+      document.getElementById("val_soc").textContent = num(d.soc_percent, " %");
+      document.getElementById("val_bat").textContent = num(d.battery_kw, " kW");
+      document.getElementById("val_grid").textContent = num(d.grid_kw, " kW");
+      document.getElementById("val_pv").textContent = num(d.pv_kw, " kW");
+      document.getElementById("write_line").textContent = data.writes_allowed
+        ? "Register-Schreiben ist freigegeben."
+        : "Register-Schreiben ist aus. Es wird nur gelesen.";
+      var watch = data.watchdog || {};
+      var watchLine = document.getElementById("watchdog_line");
+      if (!watch.state || watch.state === "ok") {
+        watchLine.textContent = "Watchdog: Lesung lebt, Werte sind innerhalb der Grenze.";
+        watchLine.style.color = "var(--muted)";
+      } else {
+        watchLine.textContent = watch.message || "Verbindungsverlust";
+        watchLine.style.color = "#ffd59a";
+      }
+      paintSensors(data.sensors || []);
+      paintLogger(data.logger || {});
+    }
+
+    function paintLogger(logger) {
+      var line = document.getElementById("logger_line");
+      if (!line) return;
+      line.textContent = "IP " + (logger.ip || "—")
+        + " · MAC " + (logger.mac || "—")
+        + " · Seriennummer " + (logger.serial || "—")
+        + (logger.tracked_at ? " · zuletzt " + logger.tracked_at : "");
+      var field = document.getElementById("logger_serial");
+      if (field && document.activeElement !== field && logger.serial) {
+        field.value = logger.serial;
+      }
+    }
+
+    function paintSensors(rows) {
+      var host = document.getElementById("sensor_list");
+      if (!rows.length) {
+        host.textContent = "Noch keine Sensorlesung.";
+        return;
+      }
+      var groups = [];
+      var byName = {};
+      rows.forEach(function (row) {
+        var group = row.group || "Sensor";
+        if (!byName[group]) {
+          byName[group] = [];
+          groups.push(group);
+        }
+        byName[group].push(row);
+      });
+      function esc(text) {
+        return String(text == null ? "" : text)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+      }
+      host.innerHTML = groups.map(function (group) {
+        var body = byName[group].map(function (row) {
+          var shown = row.value === null || row.value === undefined || row.value === "" ? "–" : row.value;
+          return "<tr><td>" + esc(row.name) + "</td><td>" + esc(shown) + "</td><td>" + esc(row.unit || "") + "</td><td>" + esc(row.source || "") + "</td></tr>";
+        }).join("");
+        return "<h6 class=\"sensor-group\">" + esc(group) + "</h6><table class=\"sensor-table\"><thead><tr><th>Name</th><th>Wert</th><th>Einheit</th><th>Quelle</th></tr></thead><tbody>" + body + "</tbody></table>";
+      }).join("");
+    }
+
+    function load() {
+      fetch("/api/energie/datenquelle")
+        .then(function (res) { return res.json(); })
+        .then(paint)
+        .catch(function () {
+          document.getElementById("source_state").textContent = "Abfrage fehlgeschlagen";
+        });
+    }
+    load();
+    setInterval(load, 5000);
+
+    var scanForm = document.getElementById("scan_form");
+    var scanHint = document.getElementById("scan_hint");
+    var scanButton = document.getElementById("scan_button");
+    scanForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      scanButton.disabled = true;
+      scanHint.textContent = "Netzwerk wird durchsucht…";
+      scanHint.style.color = "var(--muted)";
+      fetch("/api/bms-netzbezug/inverters/scan", {
+        method: "POST",
+        body: new FormData(scanForm),
+        credentials: "same-origin"
+      }).then(function (res) { return res.json(); }).then(function (data) {
+        var saved = !!data.ok;
+        scanHint.textContent = data.message || (saved ? "Wechselrichter gespeichert." : "Suche fehlgeschlagen.");
+        scanHint.style.color = saved ? "var(--accent)" : "#f44336";
+        if (saved) {
+          paintLogger({ ip: data.ip, mac: data.mac, serial: data.serial });
+          load();
+        }
+      }).catch(function () {
+        scanHint.textContent = "Suche fehlgeschlagen.";
+        scanHint.style.color = "#f44336";
+      }).finally(function () {
+        scanButton.disabled = false;
+      });
+    });
+
+    document.getElementById("serial_form").addEventListener("submit", function (event) {
+      event.preventDefault();
+      var hint = document.getElementById("serial_hint");
+      var button = document.getElementById("serial_button");
+      button.disabled = true;
+      fetch("/api/energie/datenquelle/serial", {
+        method: "POST",
+        body: new FormData(event.target),
+        credentials: "same-origin"
+      }).then(function (res) { return res.json(); }).then(function (data) {
+        hint.textContent = data.message || (data.ok ? "Gespeichert." : "Nicht gespeichert.");
+        hint.style.color = data.ok ? "var(--accent)" : "#f44336";
+        load();
+      }).catch(function () {
+        hint.textContent = "Speichern fehlgeschlagen.";
+        hint.style.color = "#f44336";
+      }).finally(function () {
+        button.disabled = false;
+      });
+    });
+  </script>
+{% endblock %}

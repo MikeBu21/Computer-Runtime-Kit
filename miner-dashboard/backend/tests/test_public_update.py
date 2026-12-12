@@ -568,3 +568,135 @@ class GithubAuthFileTests(unittest.TestCase):
             path.write_text(json.dumps({"username": "ada", "token": "lokales-geheimnis"}) + "\n", encoding="utf-8")
             with patch.object(pu, "GITHUB_AUTH_FILE", path):
                 self.assertEqual(pu._github_auth(), ("ada", "lokales-geheimnis"))
+
+
+class VersionReleaseTests(unittest.TestCase):
+    def test_version_tags_keep_the_newest_20(self):
+        kept, drop = pu.select_kept_versions(range(1, 31), keep=20)
+        self.assertEqual(kept, list(range(30, 10, -1)))
+        self.assertEqual(drop, list(range(10, 0, -1)))
+        self.assertEqual(pu.parse_version_tag("v87"), 87)
+        self.assertIsNone(pu.parse_version_tag("v0.87"))
+        self.assertEqual(pu.version_tag(87), "v87")
+
+    def test_published_versions_are_newest_first(self):
+        body = [{"tag_name": "v10"}, {"tag_name": "v30"}, {"tag_name": "nightly"}, {"tag_name": "v20"}]
+        with patch.object(pu, "_github_public_json", lambda url: (200, body)):
+            items = pu.list_published_versions()
+        self.assertEqual([item["version"] for item in items], [30, 20, 10])
+        self.assertEqual([item["rank"] for item in items], [1, 2, 3])
+        self.assertEqual(items[0]["display"], "0.30")
+        self.assertEqual(items[1]["tag"], "v20")
+
+    def test_prune_deletes_tags_older_than_the_newest_20(self):
+        deleted = []
+        refs = {number: number for number in range(1, 26)}
+
+        def fake_delete(url):
+            deleted.append(url)
+
+        with patch.object(pu, "_version_refs", lambda: refs), patch.object(pu, "_delete_github", fake_delete):
+            dropped = pu.prune_version_releases(20)
+        self.assertEqual(dropped, list(range(5, 0, -1)))
+        self.assertEqual(len(deleted), 10)
+        self.assertTrue(any(url.endswith("/releases/1") for url in deleted))
+        self.assertTrue(any(url.endswith("/git/refs/tags/v1") for url in deleted))
+        self.assertTrue(all(not url.endswith("/releases/6") and not url.endswith("/git/refs/tags/v6") for url in deleted))
+
+    def test_publish_creates_release_then_prunes(self):
+        calls = []
+        pruned = []
+
+        def fake_api(method, url, payload=None):
+            calls.append((method, url, payload))
+            if method == "POST":
+                return 201, {"tag_name": "v90", "id": 90}
+            return 200, {"tag_name": "v90"}
+
+        def fake_prune(keep=20):
+            pruned.append(keep)
+            return []
+
+        with patch.object(pu, "_github_api", fake_api), patch.object(
+            pu, "prune_version_releases", fake_prune
+        ), patch.object(pu, "_backfill_recent_releases", lambda limit=20: None):
+            pu.publish_version_release(90)
+        method, url, payload = calls[0]
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/releases"))
+        self.assertEqual(payload["tag_name"], "v90")
+        self.assertEqual(payload["target_commitish"], "main")
+        self.assertEqual(payload["make_latest"], "true")
+        self.assertEqual(pruned, [20])
+
+    def test_backfill_tags_older_commits_without_moving_latest(self):
+        created = []
+
+        def fake_create(version, target, *, make_latest):
+            created.append((version, target, make_latest))
+
+        commits = [{"sha": "aaa"}, {"sha": "bbb"}, {"sha": "ccc"}]
+        versions = {"aaa": 90, "bbb": 90, "ccc": 80}
+
+        with patch.object(pu, "_github_request", lambda *a, **k: (200, commits)), patch.object(
+            pu, "_version_refs", lambda: {90: 1}
+        ), patch.object(pu, "_version_at_ref", lambda ref: versions.get(ref)), patch.object(
+            pu, "_create_version_release", fake_create
+        ):
+            pu._backfill_recent_releases(20)
+        self.assertEqual(created, [(80, "ccc", False)])
+
+    def test_upload_stores_release_after_push(self):
+        source = inspect.getsource(pu._upload_worker)
+        self.assertLess(source.index("_push_publish()"), source.index("publish_version_release(version)"))
+
+    def test_start_download_rejects_version_outside_the_last_20(self):
+        with patch.object(
+            pu,
+            "list_published_versions",
+            lambda limit=20: [{"version": 90, "display": "0.90", "tag": "v90", "rank": 1}],
+        ), patch.object(pu, "fetch_remote_version", lambda use_cache=True: 90):
+            ok, message = pu.start_download(70)
+        self.assertFalse(ok)
+        self.assertIn("0.70", message)
+
+    def test_start_download_of_older_release_uses_that_tag(self):
+        started = {}
+
+        class _Thread:
+            def __init__(self, target, args=(), daemon=False):
+                started["target"] = target
+                started["args"] = args
+
+            def start(self):
+                return None
+
+        with patch.object(
+            pu,
+            "list_published_versions",
+            lambda limit=20: [{"version": 90, "rank": 1}, {"version": 80, "rank": 11}],
+        ), patch.object(pu, "fetch_remote_version", lambda use_cache=True: 90), patch.object(
+            pu, "_job", lambda: {"uploading": False, "downloading": False}
+        ), patch.object(pu, "_write_job", lambda **fields: started.update(job=fields)), patch.object(
+            pu.threading, "Thread", _Thread
+        ):
+            ok, message = pu.start_download(80)
+        self.assertTrue(ok)
+        self.assertIn("0.80", message)
+        self.assertEqual(started["args"], (80,))
+        self.assertIs(started["target"], pu._download_worker)
+
+    def test_clone_of_older_version_uses_version_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "download"
+            seen = []
+
+            def fake_run(args, cwd):
+                seen.append(list(args))
+                dest.mkdir(parents=True, exist_ok=True)
+                (dest / "standard_release.json").write_text("{}\n", encoding="utf-8")
+
+            with patch.object(pu, "_ram_dir", lambda: Path(tmp)), patch.object(pu, "_run_git", fake_run):
+                pu._clone_release(dest, "downloading", 80)
+        self.assertEqual(seen[0][:4], ["clone", "--depth", "1", "--branch"])
+        self.assertEqual(seen[0][4], "v80")

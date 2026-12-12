@@ -70,6 +70,138 @@ def reserve_priority_active(
     return False
 
 
+def plan_surplus_battery_charge(
+    *,
+    live_export_kw: float,
+    pv_surplus_kw: float,
+    soc_percent: Optional[float],
+    target_soc_percent: float,
+    charge_kw: float,
+    charge_limit_kw: Optional[float],
+    learn_thr: float,
+    near_target_band_percent: float = 5.0,
+    binding: str = "",
+) -> Dict[str, Any]:
+    """Lade-Soll für gemessenen PV-Überschuss, bevor der Export-Floor Miner stapelt.
+
+    Der Floor kennt nur ganze Geräte. Was der Speicher noch aufnehmen kann, wird
+    hier vom Überschuss abgezogen. Der Floor und das Hochsetzen des Miner-Budgets
+    sehen nur den Rest.
+
+    Grenzen, die sonst nirgends als eigene Lade-Regel stehen:
+    - „Nahe Ziel“ ist inklusive: SOC >= Ziel minus Band. Das Band ist
+      max_soc_under_target_percent (Standard 5 Punkte). Dieselbe Distanz nutzt
+      der Planer schon als „hoher Ladestand“ unter dem Max-SOC. Ein engeres
+      Band gibt es nicht.
+    - Ohne lesbaren SOC wird nicht hochgeregelt. Ob der Speicher den Überschuss
+      verträgt, ist dann nicht bekannt, der Floor behält ihn.
+    - charge_limit_kw ist die Decke in kW. None heißt: im Planer ist keine
+      Wechselrichter-Grenze hinterlegt (die Ampere-Grenze liegt in den
+      BMS-Einstellungen, nicht hier). Der Soll darf dann um den vollen
+      Überschuss steigen. Eine still erfundene kW-Decke gibt es nicht.
+    - Positives charge_kw ist die schon laufende Ladung. Negativ heißt Entladen
+      und zählt nicht als Basis, sonst würde der Soll zu klein.
+    - Ein Überschuss unter einem Miner-Gerät geht trotzdem in den Speicher.
+      Der Soll wird dabei nicht künstlich auf die Geräte-Nennleistung angehoben.
+      Über der Nennleistung liegt er nur, wenn der Überschuss selbst größer ist.
+    - survival_mode und die anderen Reserve-Bindings sind kein Grund, den
+      Überschuss liegen zu lassen. Sie begrenzen weiter die Miner-Last, nicht
+      das Einlagern von Leistung, die schon ins Netz läuft.
+    - Unter der Lern-Schwelle und unter 0,5 kW PV-Überschuss ist es dasselbe
+      Rauschen, das der Export-Floor schon ignoriert.
+    """
+    export_kw = max(0.0, float(live_export_kw or 0.0))
+    pv_extra_kw = max(0.0, float(pv_surplus_kw or 0.0))
+    thr = float(learn_thr or 0.0)
+    # learn_thr <= 0 ist im Planer nicht als „jedes Watt zählt“ definiert.
+    # 0,05 kW ist die bestehende Totzone der Batterie-Regelung (halten unter 0,05).
+    if thr <= 0:
+        thr = 0.05
+    band = max(0.0, float(near_target_band_percent or 0.0))
+    baseline = float(charge_kw or 0.0)
+    if baseline < 0:
+        baseline = 0.0
+    target = float(target_soc_percent)
+
+    def _idle(skipped: str, message: str) -> Dict[str, Any]:
+        return {
+            "charge_setpoint_kw": round(baseline, 3),
+            "added_kw": 0.0,
+            "residual_export_kw": round(export_kw, 3),
+            "residual_pv_surplus_kw": round(pv_extra_kw, 3),
+            "covers_export": False,
+            "skipped": skipped,
+            "binding": str(binding or ""),
+            "message": message,
+        }
+
+    surplus = export_kw if export_kw >= thr else 0.0
+    if pv_extra_kw >= 0.5:
+        surplus = max(surplus, pv_extra_kw)
+    if surplus <= 0:
+        return _idle("no_surplus", "")
+
+    if soc_percent is None:
+        return _idle(
+            "soc_unknown",
+            "Überschuss nicht in den Speicher: Ladestand fehlt, Export-Floor behält ihn.",
+        )
+    soc = float(soc_percent)
+    if soc >= target - band:
+        return _idle(
+            "near_target",
+            (
+                f"Überschuss nicht in den Speicher: Ladestand {soc:.0f} % "
+                f"nahe Ziel {target:.0f} % (Band {band:.0f} Punkte)."
+            ),
+        )
+
+    room: Optional[float] = None
+    if charge_limit_kw is not None:
+        try:
+            room = max(0.0, float(charge_limit_kw) - baseline)
+        except (TypeError, ValueError):
+            room = None
+    if room is not None and room <= 0.05:
+        limit_txt = float(charge_limit_kw or 0.0)
+        return _idle(
+            "at_limit",
+            (
+                f"Überschuss nicht in den Speicher: Ladegrenze {limit_txt:.2f} kW "
+                f"erreicht, Export-Floor behält {export_kw:.2f} kW."
+            ),
+        )
+
+    take = surplus if room is None else min(surplus, room)
+    setpoint = baseline + take
+    residual_export = max(0.0, export_kw - take)
+    residual_pv = max(0.0, pv_extra_kw - take)
+    covers = take > 0.05 and residual_export < thr and residual_pv < 0.5
+    mode = str(binding or "").strip()
+    mode_txt = f", {mode}" if mode else ""
+    if room is not None and take + 0.05 < surplus:
+        message = (
+            f"Überschuss {surplus:.2f} kW, Ladegrenze lässt {take:.2f} kW zu, "
+            f"Lade-Soll {setpoint:.2f} kW, Rest {residual_export:.2f} kW "
+            f"für den Export-Floor{mode_txt}."
+        )
+    else:
+        message = (
+            f"Überschuss {surplus:.2f} kW in den Speicher, Lade-Soll {setpoint:.2f} kW "
+            f"(vor Export-Floor{mode_txt})."
+        )
+    return {
+        "charge_setpoint_kw": round(setpoint, 3),
+        "added_kw": round(take, 3),
+        "residual_export_kw": round(residual_export, 3),
+        "residual_pv_surplus_kw": round(residual_pv, 3),
+        "covers_export": covers,
+        "skipped": None,
+        "binding": mode,
+        "message": message,
+    }
+
+
 def compute_export_absorb_floor(
     devices: List[Dict[str, Any]],
     *,

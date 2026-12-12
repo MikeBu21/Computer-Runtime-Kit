@@ -35,6 +35,12 @@
       </div>
     </div>
     <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center;">
+      <label for="public_version_select" style="display:flex; flex-direction:column; gap:0.25rem; color: var(--muted); font-size: 0.8rem;">
+        Version
+        <select id="public_version_select" style="min-width: 14rem; padding: 0.45rem 0.6rem;">
+          <option value="">Neueste</option>
+        </select>
+      </label>
       <button type="button" class="btn-secondary-custom" id="public_download_btn" style="position: relative;">
         Update herunterladen
         {% if public_update.pending_updates and public_update.pending_updates > 0 %}
@@ -51,6 +57,9 @@
       </button>
       {% endif %}
     </div>
+    <p style="color: var(--muted); font-size: 0.8rem; margin: 0.5rem 0 0;">
+      Auf GitHub bleiben die letzten 20 Versionen. Hier kann eine ältere gewählt und heruntergeladen werden, zum Beispiel die 10. oder 20. neueste.
+    </p>
     {% if public_update.auto_update_available %}
     <p style="color: var(--muted); font-size: 0.8rem; margin: 0.5rem 0 0;">
       Auto-Update lädt neue Versionen und Einstellungs-Pakete selbst. Nach jedem Einschalten ist es wieder an.
@@ -95,6 +104,7 @@
     (function () {
       const messageEl = document.getElementById("public_update_message");
       const downloadBtn = document.getElementById("public_download_btn");
+      const versionSelect = document.getElementById("public_version_select");
       const progressWrap = document.getElementById("public_update_progress_wrap");
       const progressBar = document.getElementById("public_update_progress_bar");
       const progressPct = document.getElementById("public_update_progress_pct");
@@ -206,6 +216,7 @@
         ensureUploadButton(Boolean(data.upload_allowed));
         const busy = Boolean(data.uploading || data.downloading);
         if (downloadBtn) downloadBtn.disabled = busy;
+        if (versionSelect) versionSelect.disabled = busy;
         const uploadBtn = document.getElementById("public_upload_btn");
         if (uploadBtn) uploadBtn.disabled = busy;
         const adminBtn = document.getElementById("admin_publish_btn");
@@ -337,11 +348,51 @@
         if (tokenEl) tokenEl.value = "";
       }
 
+      function renderVersionChoices(versions) {
+        if (!versionSelect) return;
+        const current = versionSelect.value;
+        const key = (versions || []).map(function (item) { return item.version; }).join(",");
+        if (versionSelect.dataset.key === key) return;
+        versionSelect.dataset.key = key;
+        versionSelect.innerHTML = "";
+        const latest = document.createElement("option");
+        latest.value = "";
+        latest.textContent = "Neueste";
+        versionSelect.appendChild(latest);
+        (versions || []).forEach(function (item) {
+          const option = document.createElement("option");
+          option.value = String(item.version);
+          const rank = Number(item.rank) || 0;
+          const label = item.display || formatVersion(item.version);
+          option.textContent = rank > 1 ? (label + " · " + rank + ". neueste") : label;
+          versionSelect.appendChild(option);
+        });
+        if (current && Array.prototype.some.call(versionSelect.options, function (option) { return option.value === current; })) {
+          versionSelect.value = current;
+        }
+      }
+
+      async function refreshVersionChoices() {
+        try {
+          const response = await fetch("/api/public-update/versions", { credentials: "same-origin" });
+          const data = await response.json();
+          if (data.ok) renderVersionChoices(data.versions || []);
+        } catch (err) {
+          /* Liste bleibt bei „Neueste“, der Download der aktuellen Version geht weiter. */
+        }
+      }
+
       if (downloadBtn) {
         downloadBtn.addEventListener("click", function () {
+          const chosen = versionSelect && versionSelect.value ? Number(versionSelect.value) : null;
+          const option = versionSelect && versionSelect.selectedIndex >= 0 ? versionSelect.options[versionSelect.selectedIndex] : null;
+          if (chosen) {
+            const label = option ? option.textContent : formatVersion(chosen);
+            if (!window.confirm(label + " herunterladen?")) return;
+          }
           setProgress(true, 5, "Download wird gestartet…");
           if (messageEl) messageEl.textContent = "Download wird gestartet…";
-          postUpdate("/api/public-update/download", {});
+          postUpdate("/api/public-update/download", chosen ? { version: chosen } : {});
         });
       }
       const existingUpload = document.getElementById("public_upload_btn");
@@ -356,6 +407,7 @@
         });
       }
       refreshUpdateStatus();
+      refreshVersionChoices();
     })();
   </script>
 {% endblock %}

@@ -35,6 +35,9 @@ RAW_RELEASE_URL = (
     f"https://raw.githubusercontent.com/{OWNER}/{REPO_NAME}/main/standard_release.json"
 )
 BRANCH = "main"
+# GitHub-Releases (Tags v<Nummer>). Neuere Veröffentlichung behält die letzten 20, ältere Tags fallen weg.
+RELEASE_KEEP = 20
+_VERSION_TAG_RE = re.compile(r"^v(\d+)$")
 RAW_ADMIN_INDEX_URL = f"https://raw.githubusercontent.com/{OWNER}/{REPO_NAME}/main/admin/index.json"
 
 STATE_DIR = Path(
@@ -103,9 +106,11 @@ CLONE_RETRY_SEC = 60
 CLONE_RETRY_MAX = 60
 HEALTH_WAIT_SEC = 90
 _remote_cache: Dict[str, Any] = {"at": 0.0, "value": None}
+_versions_cache: Dict[str, Any] = {"at": 0.0, "value": None}
 _remote_refresh_lock = threading.Lock()
 _remote_refresh_running = False
 REMOTE_CACHE_SEC = 30
+VERSIONS_CACHE_SEC = 60
 AUTO_UPDATE_WAIT_SEC = 60
 AUTO_UPDATE_POLL_SEC = 30
 AUTO_ADMIN_CHECK_SEC = 300
@@ -1195,36 +1200,261 @@ def _github_auth() -> Tuple[str, str]:
     return username, password
 
 
-def _github_api(method: str, url: str, payload: Optional[dict] = None) -> tuple[int, dict]:
-    username, password = _github_auth()
-    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+def _github_request(method: str, url: str, payload: Optional[dict] = None, *, auth: bool) -> tuple[int, Any]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "piminer-standard",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if auth:
+        username, password = _github_auth()
+        token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
     data = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "User-Agent": "piminer-standard",
-            "Authorization": f"Basic {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=45) as response:
             raw = response.read().decode("utf-8")
             body = json.loads(raw) if raw.strip() else {}
-            return int(response.status), body if isinstance(body, dict) else {}
+            return int(response.status), body
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
         try:
             body = json.loads(raw) if raw.strip() else {}
         except Exception:
             body = {"message": raw[:200]}
-        if not isinstance(body, dict):
-            body = {"message": str(body)}
         return int(exc.code), body
+
+
+def _github_api(method: str, url: str, payload: Optional[dict] = None) -> tuple[int, dict]:
+    code, body = _github_request(method, url, payload, auth=True)
+    if not isinstance(body, dict):
+        body = {"message": str(body)}
+    return code, body
+
+
+def version_tag(version: int) -> str:
+    return f"v{int(version)}"
+
+
+def parse_version_tag(tag: Any) -> Optional[int]:
+    match = _VERSION_TAG_RE.fullmatch(str(tag or "").strip())
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def select_kept_versions(versions: Iterable[int], keep: int = RELEASE_KEEP) -> Tuple[List[int], List[int]]:
+    """Neueste Versionsnummern behalten. Rückgabe: (behalten, löschen), jeweils absteigend."""
+    ordered = sorted({int(item) for item in versions if int(item) > 0}, reverse=True)
+    limit = max(0, int(keep))
+    return ordered[:limit], ordered[limit:]
+
+
+def _github_public_json(url: str) -> tuple[int, Any]:
+    return _github_request("GET", url, auth=False)
+
+
+def list_published_versions(limit: int = RELEASE_KEEP) -> Optional[List[Dict[str, Any]]]:
+    """Öffentliche Releases, neueste zuerst. None, wenn GitHub nicht antwortet."""
+    url = f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/releases?per_page=100"
+    code, body = _github_public_json(url)
+    if code != 200 or not isinstance(body, list):
+        return None
+    found: List[int] = []
+    seen: Set[int] = set()
+    for entry in body:
+        if not isinstance(entry, dict):
+            continue
+        version = parse_version_tag(entry.get("tag_name"))
+        if version is None or version in seen:
+            continue
+        seen.add(version)
+        found.append(version)
+    found.sort(reverse=True)
+    items: List[Dict[str, Any]] = []
+    for index, version in enumerate(found[: max(0, int(limit))]):
+        items.append(
+            {
+                "version": version,
+                "display": format_version_display(version),
+                "tag": version_tag(version),
+                "rank": index + 1,
+            }
+        )
+    return items
+
+
+def fetch_published_versions(use_cache: bool = True) -> Optional[List[Dict[str, Any]]]:
+    age = time.time() - float(_versions_cache["at"])
+    have_cache = float(_versions_cache["at"]) > 0
+    if use_cache and have_cache and age < VERSIONS_CACHE_SEC:
+        cached = _versions_cache["value"]
+        return cached if isinstance(cached, list) else None
+    value = list_published_versions()
+    if value is None and have_cache:
+        cached = _versions_cache["value"]
+        return cached if isinstance(cached, list) else None
+    _versions_cache["at"] = time.time()
+    _versions_cache["value"] = value
+    return value
+
+
+def _github_list(url: str) -> List[dict]:
+    """Alle Seiten einer GitHub-Liste (Releases oder Tags)."""
+    items: List[dict] = []
+    for page in range(1, 6):
+        code, body = _github_request("GET", f"{url}{'&' if '?' in url else '?'}page={page}&per_page=100", auth=True)
+        if code != 200 or not isinstance(body, list):
+            if page == 1 and code != 200:
+                detail = body.get("message") if isinstance(body, dict) else ""
+                raise RuntimeError(str(detail or f"GitHub-Liste nicht lesbar ({code})."))
+            break
+        items.extend(entry for entry in body if isinstance(entry, dict))
+        if len(body) < 100:
+            break
+    return items
+
+
+def _version_refs() -> Dict[int, Optional[int]]:
+    """Versionsnummer → Release-ID, oder None wenn nur der Tag existiert."""
+    found: Dict[int, Optional[int]] = {}
+    releases = _github_list(f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/releases")
+    for entry in releases:
+        version = parse_version_tag(entry.get("tag_name"))
+        if version is None:
+            continue
+        release_id = entry.get("id")
+        found[version] = int(release_id) if release_id else None
+    tags = _github_list(f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/tags")
+    for entry in tags:
+        version = parse_version_tag(entry.get("name"))
+        if version is None:
+            continue
+        found.setdefault(version, None)
+    return found
+
+
+def _delete_github(url: str) -> None:
+    code, body = _github_api("DELETE", url)
+    if code in (200, 202, 204, 404):
+        return
+    detail = str(body.get("message") or "").strip() or f"HTTP {code}"
+    raise RuntimeError(detail)
+
+
+def prune_version_releases(keep: int = RELEASE_KEEP) -> List[int]:
+    """Löscht Tags und Releases älter als die keep neuesten Versionsnummern."""
+    found = _version_refs()
+    _kept, drop = select_kept_versions(found.keys(), keep)
+    for version in drop:
+        release_id = found.get(version)
+        if release_id:
+            _delete_github(f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/releases/{release_id}")
+        _delete_github(f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/git/refs/tags/{version_tag(version)}")
+    return drop
+
+
+def _create_version_release(version: int, target: str, *, make_latest: bool) -> None:
+    tag = version_tag(version)
+    code, body = _github_api(
+        "POST",
+        f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/releases",
+        {
+            "tag_name": tag,
+            "target_commitish": target,
+            "name": f"Version {format_version_display(version)}",
+            "body": "Standardversion ohne persönliche Daten.",
+            "draft": False,
+            "prerelease": False,
+            "make_latest": "true" if make_latest else "false",
+        },
+    )
+    if code in (200, 201):
+        return
+    exists = False
+    if code == 422:
+        probe, current = _github_api(
+            "GET",
+            f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/releases/tags/{tag}",
+        )
+        exists = probe == 200 and parse_version_tag(current.get("tag_name")) == version
+    if not exists:
+        detail = str(body.get("message") or "").strip() or f"HTTP {code}"
+        raise RuntimeError(f"Release {tag} nicht angelegt: {detail}")
+
+
+def _version_at_ref(ref: str) -> Optional[int]:
+    url = f"https://raw.githubusercontent.com/{OWNER}/{REPO_NAME}/{ref}/standard_release.json"
+    request = urllib.request.Request(url, headers={"User-Agent": "piminer-standard"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        number = int(payload.get("version") or 0)
+    except Exception:
+        return None
+    return number or None
+
+
+def _backfill_recent_releases(limit: int = RELEASE_KEEP) -> None:
+    """Fehlende Tags für die letzten veröffentlichten Stände nachziehen.
+
+    Jeder Upload legt nur den neuen Stand an. Ältere Commits auf main bekommen
+    dabei ebenfalls ein Release, bis RELEASE_KEEP Versionen vorhanden sind.
+    """
+    code, body = _github_request(
+        "GET",
+        f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/commits?per_page=80",
+        auth=True,
+    )
+    if code != 200 or not isinstance(body, list):
+        detail = body.get("message") if isinstance(body, dict) else ""
+        raise RuntimeError(str(detail or f"Commit-Liste nicht lesbar ({code})."))
+    existing = set(_version_refs())
+    seen: Set[int] = set()
+    found: List[Tuple[int, str]] = []
+    for entry in body:
+        if not isinstance(entry, dict):
+            continue
+        sha = str(entry.get("sha") or "").strip()
+        if not sha:
+            continue
+        number = _version_at_ref(sha)
+        if not number or number in seen:
+            continue
+        seen.add(number)
+        found.append((number, sha))
+        if len(found) >= max(0, int(limit)):
+            break
+    errors: List[str] = []
+    for number, sha in found:
+        if number in existing:
+            continue
+        try:
+            _create_version_release(number, sha, make_latest=False)
+        except Exception as exc:
+            errors.append(str(exc))
+    if errors:
+        raise RuntimeError(errors[0])
+
+
+def publish_version_release(version: int) -> None:
+    """Legt Tag und GitHub-Release an und behält nur die letzten RELEASE_KEEP Versionen."""
+    version = int(version)
+    if version <= 0:
+        raise RuntimeError("Release braucht eine Versionsnummer.")
+    _create_version_release(version, BRANCH, make_latest=True)
+    backfill_error: Optional[BaseException] = None
+    try:
+        _backfill_recent_releases()
+    except Exception as exc:
+        backfill_error = exc
+    prune_version_releases()
+    _versions_cache["at"] = 0.0
+    _versions_cache["value"] = None
+    if backfill_error is not None:
+        raise backfill_error
 
 
 def ensure_public_repo() -> None:
@@ -1557,14 +1787,18 @@ def _drop_personal_files(snapshot: Path, problems: Iterable[str]) -> List[str]:
     return dropped
 
 
-def _clone_release(dest: Path, job_key: str) -> None:
-    """Öffentliche Version nach dest (RAM) holen. Netzfehler: alle 60 s neu versuchen."""
+def _clone_release(dest: Path, job_key: str, version: Optional[int] = None) -> None:
+    """Öffentliche Version nach dest (RAM) holen. Netzfehler: alle 60 s neu versuchen.
+
+    version=None lädt den aktuellen main-Stand. Eine Nummer lädt den Tag v<Nummer>.
+    """
+    ref = BRANCH if not version else version_tag(int(version))
     _ram_dir()
     for attempt in range(1, CLONE_RETRY_MAX + 1):
         if dest.exists():
             shutil.rmtree(dest, ignore_errors=True)
         try:
-            _run_git(["clone", "--depth", "1", "--branch", BRANCH, REPO_URL, str(dest)], RAM_DIR)
+            _run_git(["clone", "--depth", "1", "--branch", ref, REPO_URL, str(dest)], RAM_DIR)
             break
         except RuntimeError as exc:
             if attempt >= CLONE_RETRY_MAX:
@@ -1659,6 +1893,14 @@ def _upload_worker(version: int, force: bool = False) -> None:
         ensure_public_repo()
         _mirror_into_publish(snapshot)
         _push_publish()
+        try:
+            publish_version_release(version)
+            notes.append(
+                f"Release {version_tag(version)} gespeichert. "
+                f"Auf GitHub bleiben die letzten {RELEASE_KEEP} Versionen."
+            )
+        except Exception as exc:
+            notes.append(f"Code ist öffentlich, die Versionsliste konnte nicht aktualisiert werden: {exc}")
         state = load_state()
         state["local_version"] = int(version)
         save_state(state)
@@ -3078,20 +3320,37 @@ def _start_health_watch(backup_dir: Path, version: int, previous_version: int) -
     )
 
 
-def _download_worker() -> None:
+def _download_worker(version: Optional[int] = None) -> None:
     notes: List[str] = []
+    requested = int(version) if version else None
     try:
         _ram_dir()
         _cleanup_legacy_workdirs()
-        _write_job(downloading=True, phase="fetch", message="Öffentliche Version wird geladen (nur im RAM).")
-        _clone_release(DOWNLOAD_DIR, "downloading")
+        if requested:
+            fetch_message = f"Version {format_version_display(requested)} wird geladen (nur im RAM)."
+        else:
+            fetch_message = "Öffentliche Version wird geladen (nur im RAM)."
+        _write_job(downloading=True, phase="fetch", message=fetch_message)
+        if requested:
+            _clone_release(DOWNLOAD_DIR, "downloading", requested)
+        else:
+            _clone_release(DOWNLOAD_DIR, "downloading")
         report = validate_release(DOWNLOAD_DIR, upload=False)
         if report["hash_mismatch"]:
-            _clone_release(DOWNLOAD_DIR, "downloading")
+            if requested:
+                _clone_release(DOWNLOAD_DIR, "downloading", requested)
+            else:
+                _clone_release(DOWNLOAD_DIR, "downloading")
             report = validate_release(DOWNLOAD_DIR, upload=False)
         state = load_state()
         previous_version = int(state.get("local_version") or 0)
         version = int(report.get("version") or 0)
+        if requested and version != requested:
+            loaded = format_version_display(version) if version else "ohne Nummer"
+            raise RuntimeError(
+                f"Geladen wurde Version {loaded}, angefordert war {format_version_display(requested)}. "
+                "Es wurde nichts geschrieben."
+            )
         if version <= 0:
             remote = fetch_remote_version()
             version = int(remote) if remote else previous_version + 1
@@ -3126,6 +3385,12 @@ def _download_worker() -> None:
         state["last_rollback_dir"] = str(backup_dir)
         state.pop("rolled_back_version", None)
         save_state(state)
+        try:
+            serial_note = adopt_solarman_serials_once()
+        except Exception:
+            serial_note = ""
+        if serial_note:
+            notes.append(serial_note)
         _prune_rollbacks()
         note = (", ".join(setup_notes) if setup_notes else "Setup ok")
         _write_job(
@@ -3283,17 +3548,68 @@ def _auto_update_loop() -> None:
         time.sleep(AUTO_UPDATE_POLL_SEC)
 
 
+def adopt_solarman_serials_once() -> str:
+    """Alte Solarman-Seriennummer einmal auf die Logger-Nummer stellen.
+
+    Das Flag liegt im Update-Stand außerhalb des Programmcodes. Steht es, passiert
+    nichts mehr. Ohne Flag läuft der Versuch einmal je installierter Version,
+    nicht bei jedem Prozessstart. Erst ein abgeschlossener Abgleich setzt das Flag.
+    """
+    state = load_state()
+    if state.get("solarman_serial_adopted"):
+        return ""
+    local = int(state.get("local_version") or 0)
+    if "solarman_serial_adopt_tried_version" in state and int(state.get("solarman_serial_adopt_tried_version") or 0) == local:
+        return ""
+    try:
+        from bms_seite import adopt_stale_solarman_serials
+
+        result = adopt_stale_solarman_serials()
+    except Exception as exc:
+        result = {"done": False, "message": str(exc)}
+    state = load_state()
+    state["solarman_serial_adopt_tried_version"] = local
+    if result.get("done"):
+        state["solarman_serial_adopted"] = True
+    save_state(state)
+    if result.get("changed"):
+        return str(result.get("message") or "")
+    return ""
+
+
 def start_auto_update() -> None:
     """Startet die Überwachung einmal pro Prozess; ob geladen wird, entscheidet auto_update_active()."""
     global _auto_update_started
     if _auto_update_started:
         return
     _auto_update_started = True
+    threading.Thread(target=adopt_solarman_serials_once, name="solarman-serial-once", daemon=True).start()
     threading.Thread(target=_auto_update_loop, name="public-update-watch", daemon=True).start()
     print("Automatische Update-Erkennung läuft.", flush=True)
 
 
-def start_download() -> Tuple[bool, str]:
+def start_download(version: Optional[int] = None) -> Tuple[bool, str]:
+    requested: Optional[int] = None
+    if version is not None and str(version).strip() != "":
+        try:
+            requested = int(version)
+        except (TypeError, ValueError):
+            return False, "Unbekannte Version."
+        if requested <= 0:
+            return False, "Unbekannte Version."
+        published = list_published_versions()
+        if published is None:
+            return False, "Die Versionsliste ist gerade nicht abrufbar."
+        known = {int(item["version"]) for item in published}
+        remote = fetch_remote_version(use_cache=True)
+        if requested not in known:
+            if remote and requested == int(remote):
+                requested = None
+            else:
+                return False, (
+                    f"Version {format_version_display(requested)} liegt nicht unter den letzten {RELEASE_KEEP} Veröffentlichungen."
+                )
+    label = format_version_display(requested) if requested else ""
     with _job_lock:
         job = _job()
         if job.get("uploading") or job.get("downloading"):
@@ -3302,11 +3618,12 @@ def start_download() -> Tuple[bool, str]:
             downloading=True,
             uploading=False,
             phase="start",
-            message="Download gestartet.",
+            message=(f"Download von Version {label} gestartet." if requested else "Download gestartet."),
             pid=os.getpid(),
             notes=[],
             skipped_files=[],
             syntax_errors=[],
+            target_version=requested or 0,
         )
-    threading.Thread(target=_download_worker, daemon=True).start()
-    return True, "Download gestartet."
+    threading.Thread(target=_download_worker, args=(requested,), daemon=True).start()
+    return True, (f"Download von Version {label} gestartet." if requested else "Download gestartet.")

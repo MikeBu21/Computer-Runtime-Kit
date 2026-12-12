@@ -9,6 +9,22 @@
       gap: 1rem;
       max-width: 920px;
     }
+    .err-grid.publisher {
+      max-width: 1280px;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      align-items: start;
+    }
+    .err-grid.publisher > .span-all,
+    .err-grid.publisher > .fleet-intro,
+    .err-grid.publisher > .fleet-row {
+      grid-column: 1 / -1;
+    }
+    .fleet-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 1rem;
+      align-items: start;
+    }
     .err-meta {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
@@ -108,7 +124,7 @@
     <p>Alle 14 Tage per Miner-Telegram-Bot nur an Michael (konfigurierte chat_ids)</p>
   </div>
 
-  <div class="err-grid">
+  <div class="err-grid{% if fleet is not none %} publisher{% endif %}">
     <div class="panel">
       <h5 class="panel-title">Zeitplan & Empfänger</h5>
       <div class="err-meta">
@@ -215,19 +231,22 @@
       <pre id="preview_text" hidden></pre>
     </div>
 
+    {% if fleet is none %}
     <div class="panel">
       <h5 class="panel-title">Änderungswünsche</h5>
       <p style="color: var(--muted); font-size: 0.88rem; margin: 0 0 0.75rem;">
-        Was an der Steuerung geändert werden soll. Der Text liegt in der Outbox und wird mitgeschickt, wenn die Outbox ohnehin rausgeht. Es wird nicht sofort gesendet.
+        Was an der Steuerung geändert werden soll. Der Text geht sofort per Telegram an die Empfänger der Fehlerberichte und bleibt zusätzlich in der Outbox für den nächsten Fehlerbericht.
       </p>
       <label class="form-label" for="wuensche_text">Wunsch</label>
       <textarea id="wuensche_text" class="form-control wuensche-box" maxlength="4000">{{ status.wishes }}</textarea>
       <div style="margin-top: 0.75rem;">
-        <button type="button" class="btn-primary-custom" id="wuensche_btn">In die Outbox legen</button>
+        <button type="button" class="btn-primary-custom" id="wuensche_btn">Speichern und per Telegram senden</button>
       </div>
       <p id="wuensche_message" style="margin: 0.75rem 0 0; color: var(--muted); min-height: 1.2rem;"></p>
     </div>
+    {% endif %}
 
+    {% if fleet is none %}
     <div class="panel">
       <div style="display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap;">
         <h5 class="panel-title" style="margin: 0;">Outbox</h5>
@@ -265,8 +284,9 @@
       <p class="pkg-empty" style="margin-top: 0.75rem;">Outbox leer.</p>
       {% endif %}
     </div>
+    {% endif %}
 
-    <div class="panel">
+    <div class="panel span-all">
       <h5 class="panel-title">Zuletzt gesendet</h5>
       {% if status.sent %}
       <div style="overflow-x: auto;">
@@ -295,6 +315,129 @@
       <p class="pkg-empty">Noch keine gesendeten Pakete.</p>
       {% endif %}
     </div>
+
+    {% if fleet is not none %}
+    <div class="panel fleet-intro">
+      <h5 class="panel-title">Andere Steuerungen</h5>
+      <p style="color: var(--muted); font-size: 0.88rem; margin: 0;">
+        Fehlerberichte, Änderungswünsche und Backup-Liste jeder anderen Steuerung.
+      </p>
+      {% if fleet_error %}
+      <p style="color: #f44336; margin: 0.75rem 0 0;">{{ fleet_error }}</p>
+      {% endif %}
+    </div>
+    <div class="fleet-row">
+    {% for unit in fleet %}
+    <div class="panel">
+      <h5 class="panel-title">{{ unit.name }}</h5>
+      <p style="color: var(--muted); font-size: 0.85rem; margin: 0 0 0.75rem;">
+        Seriennummer: {{ unit.serial or "nicht hinterlegt" }}
+        {% if unit.updated_at %} · Stand {{ unit.updated_at }}{% endif %}
+      </p>
+
+      <div class="label" style="color: var(--muted); font-size: 0.78rem;">Fehlerberichte</div>
+      {% if unit.findings %}
+      <div style="margin-top: 0.5rem; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+        <span class="err-badge {% if unit.severity_counts.critical %}crit{% else %}off{% endif %}">{{ unit.severity_counts.critical }} kritisch</span>
+        <span class="err-badge {% if unit.severity_counts.error %}err{% else %}off{% endif %}">{{ unit.severity_counts.error }} Fehler</span>
+        <span class="err-badge {% if unit.severity_counts.warning %}warn{% else %}off{% endif %}">{{ unit.severity_counts.warning }} Warnungen</span>
+        {% if unit.period_start %}
+        <span style="color: var(--muted); font-size: 0.82rem;">seit {{ unit.period_start }}</span>
+        {% endif %}
+      </div>
+      <div style="overflow-x: auto; margin-top: 0.75rem;">
+        <table class="pkg-table">
+          <thead>
+            <tr>
+              <th>Schwere</th>
+              <th>Anzahl</th>
+              <th>Bereich</th>
+              <th>Meldung</th>
+              <th>Zuletzt</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for f in unit.findings %}
+            <tr>
+              <td class="sev-cell"><span class="err-badge {% if f.severity == 'critical' %}crit{% elif f.severity == 'error' %}err{% else %}warn{% endif %}">{{ f.severity_label or f.severity }}</span></td>
+              <td>{{ f.count }}×</td>
+              <td>{{ f.category }}</td>
+              <td>{{ f.title }}</td>
+              <td class="sev-cell">{{ f.last_seen }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% elif not unit.sent %}
+      <p class="pkg-empty" style="margin-top: 0.5rem;">Noch kein Fehlerbericht gemeldet.</p>
+      {% endif %}
+      {% if unit.sent %}
+      <div style="overflow-x: auto; margin-top: 0.75rem;">
+        <table class="pkg-table">
+          <thead>
+            <tr>
+              <th>Gesendet</th>
+              <th>Einträge</th>
+              <th>Zeitraum</th>
+              <th>Erzeugt</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for p in unit.sent %}
+            <tr>
+              <td><code>{{ p.label }}</code></td>
+              <td>{{ p.event_count }}</td>
+              <td>{{ p.period_label }}{% if p.period_days %} ({{ p.period_days }}d){% endif %}</td>
+              <td>{{ p.generated_at or "—" }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+
+      <div class="label" style="color: var(--muted); font-size: 0.78rem; margin-top: 1rem;">Änderungswünsche</div>
+      {% if unit.wishes %}
+      <pre style="white-space: pre-wrap; margin: 0.5rem 0 0; font-size: 0.85rem;">{{ unit.wishes }}</pre>
+      {% else %}
+      <p class="pkg-empty" style="margin-top: 0.5rem;">Keine Änderungswünsche.</p>
+      {% endif %}
+
+      <div class="label" style="color: var(--muted); font-size: 0.78rem; margin-top: 1rem;">Backups</div>
+      <p style="margin: 0.35rem 0 0; word-break: break-all;">Backup-Schlüssel: {{ unit.key or "nicht hinterlegt" }}</p>
+      {% if unit.backups %}
+      <div style="overflow-x: auto; margin-top: 0.5rem;">
+        <table class="pkg-table">
+          <thead>
+            <tr>
+              <th>Datei</th>
+              <th>Zeitpunkt</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for b in unit.backups %}
+            <tr>
+              <td><code>{{ b.file }}</code></td>
+              <td>{{ b.at or "—" }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="pkg-empty" style="margin-top: 0.5rem;">Kein Backup in der Liste.</p>
+      {% endif %}
+    </div>
+    {% else %}
+    {% if not fleet_error %}
+    <div class="panel">
+      <p class="pkg-empty">Keine anderen Steuerungen in der Liste.</p>
+    </div>
+    {% endif %}
+    {% endfor %}
+    </div>
+    {% endif %}
   </div>
 {% endblock %}
 
@@ -313,9 +456,9 @@
   const wuenscheText = document.getElementById('wuensche_text');
   const wuenscheMsg = document.getElementById('wuensche_message');
 
-  wuenscheBtn.addEventListener('click', async () => {
+  if (wuenscheBtn && wuenscheText && wuenscheMsg) wuenscheBtn.addEventListener('click', async () => {
     wuenscheBtn.disabled = true;
-    wuenscheMsg.textContent = 'Lege in die Outbox …';
+    wuenscheMsg.textContent = 'Speichere und sende …';
     wuenscheMsg.style.color = 'var(--muted)';
     try {
       const res = await fetch('/api/fehlerberichte/wuensche', {
@@ -363,7 +506,7 @@
     }
   });
 
-  btn.addEventListener('click', async () => {
+  if (btn && msgEl && detailEl) btn.addEventListener('click', async () => {
     btn.disabled = true;
     setMsg('Sende …', true);
     detailEl.hidden = true;

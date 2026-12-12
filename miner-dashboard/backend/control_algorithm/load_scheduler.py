@@ -1246,6 +1246,70 @@ def protection_shutdown_is_emergency(
     )
 
 
+def _settle_surplus_charge(
+    charge_plan: Dict[str, Any],
+    state: Dict[str, Any],
+    messages: List[str],
+    live_export_kw: float,
+    pv_surplus_kw: float,
+) -> bool:
+    """Lade-Soll an den Wechselrichter geben. Ohne Übernahme deckt es die Einspeisung nicht.
+
+    Unter pytest wird nicht geschrieben, der Plan bleibt wie berechnet.
+    """
+    import os
+    import sys
+
+    covers = bool(charge_plan.get("covers_export"))
+    try:
+        setpoint = float(charge_plan.get("charge_setpoint_kw") or 0)
+    except (TypeError, ValueError):
+        setpoint = 0.0
+    under_test = bool(os.environ.get("PYTEST_CURRENT_TEST")) or any(
+        name == "tests" or name.startswith("tests.") for name in sys.modules
+    )
+    if under_test:
+        state["surplus_charge_active"] = covers
+        return False
+    if not covers or setpoint <= 0.05:
+        state["surplus_charge_active"] = False
+        state["surplus_charge_write"] = None
+        try:
+            from bms_seite import clear_surplus_charge
+
+            clear_surplus_charge()
+        except Exception:
+            pass
+        return False
+    try:
+        from bms_seite import apply_surplus_charge
+
+        verdict = apply_surplus_charge(setpoint)
+    except Exception as exc:
+        verdict = {"ok": False, "accepted": False, "message": str(exc)}
+    accepted = bool(verdict.get("accepted"))
+    state["surplus_charge_write"] = {
+        "accepted": accepted,
+        "setpoint_kw": setpoint,
+        "message": str(verdict.get("message") or ""),
+    }
+    state["surplus_charge_active"] = accepted
+    if accepted:
+        messages.append(
+            f"Lade-Soll {setpoint:.2f} kW geschrieben und übernommen "
+            "(Exportgrenze 0 W, Entladestrom 0 A, Solar Sell aus)."
+        )
+        return False
+    charge_plan["covers_export"] = False
+    charge_plan["residual_export_kw"] = round(max(0.0, float(live_export_kw or 0)), 3)
+    charge_plan["residual_pv_surplus_kw"] = round(max(0.0, float(pv_surplus_kw or 0)), 3)
+    messages.append(
+        "Lade-Soll nicht übernommen. Einspeisung bleibt beim Export-Floor: "
+        + str(verdict.get("message") or "keine Bestätigung")
+    )
+    return True
+
+
 def plan_load_actions(
     config: Dict[str, Any],
     live: Dict[str, Any],
@@ -1921,6 +1985,57 @@ def plan_load_actions(
         reserve_priority = bool(morning_threat)
     state["reserve_priority_active"] = reserve_priority
 
+    # Lade-Soll vor dem Export-Floor. Der Floor stapelt nur ganze Miner.
+    # Was der Speicher aufnimmt, darf das Miner-Budget in diesem Tick nicht
+    # noch einmal als Einspeisung sehen. Die gemessene Einspeisung bleibt für
+    # den Guard erhalten, sonst würde survival_mode den laufenden Miner
+    # im selben Tick abwerfen, bevor der Speicher nachgezogen hat.
+    pv_surplus_now = max(0.0, pv_kw - float(live.get("verbrauch_kw") or 0))
+    charge_plan: Dict[str, Any] = {
+        "charge_setpoint_kw": 0.0,
+        "added_kw": 0.0,
+        "residual_export_kw": live_export_kw,
+        "residual_pv_surplus_kw": pv_surplus_now,
+        "covers_export": False,
+        "skipped": "no_surplus",
+        "message": "",
+    }
+    try:
+        from control_algorithm.battery_protection import _live_battery_charge_kw
+        from control_algorithm.decision_arbitrator import plan_surplus_battery_charge
+
+        # Kein max_battery_charge_kw in der Planer-Konfiguration. None = keine
+        # erfundene kW-Decke; die Ampere-Grenze kennt nur das BMS.
+        raw_limit = config.get("max_battery_charge_kw")
+        charge_limit = None
+        if raw_limit is not None and raw_limit != "":
+            charge_limit = float(raw_limit)
+        charge_now = _live_battery_charge_kw(live)
+        charge_plan = plan_surplus_battery_charge(
+            live_export_kw=live_export_kw,
+            pv_surplus_kw=pv_surplus_now,
+            soc_percent=float(soc) if soc is not None else None,
+            target_soc_percent=float(config.get("max_soc_percent") or 95.0),
+            charge_kw=charge_now,
+            charge_limit_kw=charge_limit,
+            learn_thr=learn_thr,
+            near_target_band_percent=float(
+                config.get("max_soc_under_target_percent") or 5.0
+            ),
+            binding=binding,
+        )
+    except Exception as e:
+        charge_plan["message"] = f"Lade-Soll bei Überschuss nicht berechnet: {e}"
+    state["surplus_charge_setpoint_kw"] = charge_plan.get("charge_setpoint_kw")
+    state["surplus_charge_added_kw"] = charge_plan.get("added_kw")
+    state["surplus_charge_skipped"] = charge_plan.get("skipped")
+    if charge_plan.get("message"):
+        messages.append(str(charge_plan["message"]))
+    if _settle_surplus_charge(charge_plan, state, messages, live_export_kw, pv_surplus_now):
+        pass
+    export_for_miners_kw = float(charge_plan.get("residual_export_kw") or 0.0)
+    pv_for_miners_kw = float(charge_plan.get("residual_pv_surplus_kw") or 0.0)
+
     # Vorladung/Reserve: Entladen nur bei echter Einspeisung, nicht volle Flotte halten
     if str(binding) in ("pre_storm_charge", "survival_mode") and live_export_kw < learn_thr:
         discharge_mode = False
@@ -1934,23 +2049,28 @@ def plan_load_actions(
             "gestaffelt sparen (nicht alles aus, mathematisches Cap)."
         )
 
-    if export_mode:
+    if export_mode and charge_plan.get("covers_export"):
+        # Der Überschuss steht im Lade-Soll. Hier kein zweites Mal Miner stapeln.
+        messages.append(
+            "Export-Floor: Überschuss liegt im Lade-Soll, Miner-Budget bleibt unverändert."
+        )
+    elif export_mode:
         # Budget so hoch, dass Surplus/Export weg ist – Anker + Flex (Luftgekühlt)
         try:
             first_pwr = float(sort_for_resume(devices)[0].get("power_kw") or 0)
         except Exception:
             first_pwr = 0.0
-        surplus_now = max(0.0, pv_kw - float(live.get("verbrauch_kw") or 0))
+        surplus_now = pv_for_miners_kw
         high_soc = soc is not None and float(soc) >= max(
             soc_preempt_level(config, state), max_soc - 5.0
         )
-        # Zusätzlich zur laufenden Last: Export + Puffer müssen weggesaugt werden
-        # (früher nur export_kw → Budget blieb bei 1× Anker trotz 4 kW Einspeisung).
+        # Miner sehen nur den Rest nach dem Lade-Soll. Die volle Einspeisung
+        # steht schon in surplus_charge_setpoint_kw.
         stack_need = max(
-            running_load + live_export_kw + 0.5,
-            live_export_kw + first_pwr + 0.5,
+            running_load + export_for_miners_kw + 0.5,
+            export_for_miners_kw + first_pwr + 0.5,
             surplus_now + (0.8 if high_soc else 0.0),
-            first_pwr if live_export_kw >= learn_thr or high_soc else 0.0,
+            first_pwr if export_for_miners_kw >= learn_thr or high_soc else 0.0,
             pv_kw * 0.85 if binding == "export_avoidance" or high_soc else 0.0,
         )
         guard_floor = (
@@ -1964,14 +2084,14 @@ def plan_load_actions(
         # trotz Überproduktion / Speicher über Max (Export wird nur schlimmer).
         if morning_shed:
             stack_need = max(
-                live_export_kw + first_pwr + 0.5 if live_export_kw >= learn_thr else 0.0,
-                first_pwr if live_export_kw >= learn_thr else 0.0,
+                export_for_miners_kw + first_pwr + 0.5 if export_for_miners_kw >= learn_thr else 0.0,
+                first_pwr if export_for_miners_kw >= learn_thr else 0.0,
             )
             guard_floor = 0.0
             stacked = _stack_power_until(devices, stack_need) if stack_need > 0 else 0.0
             effective_budget = max(
                 stacked,
-                live_export_kw + 0.5 if live_export_kw >= learn_thr else 0.0,
+                export_for_miners_kw + 0.5 if export_for_miners_kw >= learn_thr else 0.0,
             )
             messages.append(
                 f"Export-Vermeidung (Morgen-Floor): Einspeisung {live_export_kw:.2f} kW, "
@@ -1989,7 +2109,7 @@ def plan_load_actions(
                 total_kw * 0.5
                 if (
                     binding == "export_avoidance"
-                    and live_export_kw >= 2.0
+                    and export_for_miners_kw >= 2.0
                 )
                 else 0.0,
             )
@@ -2039,16 +2159,14 @@ def plan_load_actions(
             else:
                 absorb_only = compute_export_absorb_floor(
                     devices,
-                    live_export_kw=live_export_kw,
+                    live_export_kw=export_for_miners_kw,
                     learn_thr=learn_thr,
-                    pv_surplus_kw=max(
-                        0.0, pv_kw - float(live.get("verbrauch_kw") or 0)
-                    ),
+                    pv_surplus_kw=pv_for_miners_kw,
                     peak_spill_boost=lehr_peak_spill_boost,
                 )
                 guard_floor_kw = (
                     max(absorb_only, effective_budget)
-                    if live_export_kw >= learn_thr
+                    if export_for_miners_kw >= learn_thr
                     else min(effective_budget, total_kw)
                     if total_kw > 0
                     else effective_budget
@@ -2062,7 +2180,7 @@ def plan_load_actions(
                         if (morning_threat and not morning_shed)
                         else (
                             f"Einspeisung absorbieren (Floor {guard_floor_kw:.1f} kW)"
-                            if live_export_kw >= learn_thr
+                            if export_for_miners_kw >= learn_thr
                             else "Einspeisung vermeiden – Vorrang vor Reserve-Budget"
                         )
                     ),
@@ -2127,14 +2245,22 @@ def plan_load_actions(
             reconcile_export_guard,
         )
 
-        pv_surplus_now = max(0.0, pv_kw - float(live.get("verbrauch_kw") or 0))
         export_absorb_floor = compute_export_absorb_floor(
             devices,
-            live_export_kw=live_export_kw,
+            live_export_kw=export_for_miners_kw,
             learn_thr=learn_thr,
-            pv_surplus_kw=pv_surplus_now,
+            pv_surplus_kw=pv_for_miners_kw,
             peak_spill_boost=lehr_peak_spill_boost,
         )
+        # Der Floor bleibt auf der schon laufenden Last, solange der Zähler
+        # noch einspeist. Sonst würde survival_mode den Miner im selben Tick
+        # abwerfen, in dem der Lade-Soll den Überschuss erst übernimmt.
+        if (
+            charge_plan.get("covers_export")
+            and running_load > 0.05
+            and live_export_kw >= learn_thr
+        ):
+            export_absorb_floor = max(export_absorb_floor, running_load)
         sustainable_for_cap = None
         if reserve_priority or budget_kw < 0.05:
             if str(binding) not in ("pre_storm_charge", "survival_mode"):
@@ -2212,8 +2338,8 @@ def plan_load_actions(
             morning_floor=checkpoint_soc,
         )
         absorb = 0.0
-        if live_export_kw >= learn_thr and soc_ok_for_export:
-            absorb = _stack_power_until(devices, live_export_kw + 0.5)
+        if export_for_miners_kw >= learn_thr and soc_ok_for_export:
+            absorb = _stack_power_until(devices, export_for_miners_kw + 0.5)
         cap = max(absorb, sustainable)
         state["morning_sustainable_cap_kw"] = round(cap, 3)
         if cap >= 0 and budget_kw > cap + 0.5:
@@ -2277,8 +2403,9 @@ def plan_load_actions(
         if (
             not resume_blocked
             and soc_ok_for_export
+            and not charge_plan.get("covers_export")
             and (
-                live_export_kw >= learn_thr
+                export_for_miners_kw >= learn_thr
                 or binding == "export_avoidance"
                 or run_through.get("treat_as_export")
             )
@@ -2287,7 +2414,7 @@ def plan_load_actions(
                 soc is not None
                 and float(soc) >= max(soc_preempt_level(config, state), max_soc - 5.0)
             )
-            surplus_now = max(0.0, pv_kw - float(live.get("verbrauch_kw") or 0))
+            surplus_now = pv_for_miners_kw
             try:
                 first_pwr = float(sort_for_resume(devices)[0].get("power_kw") or 0)
             except Exception:
@@ -2303,7 +2430,7 @@ def plan_load_actions(
                 # Kein großes Gerät für eine kleine Einspeisung – die Differenz
                 # käme aus dem Speicher und wäre keine Einspeisungsvermeidung.
                 # Bei hohem SoC mit PV ist Überfahren gewollt (Abregeln droht).
-                headroom_kw = max(live_export_kw, surplus_now)
+                headroom_kw = max(export_for_miners_kw, surplus_now)
                 if not (high_soc and pv_kw >= 0.5) and pwr > headroom_kw * 1.15 + 0.3:
                     messages.append(
                         f"Export: {ip} bleibt aus – {pwr:.1f} kW Gerät gegen "

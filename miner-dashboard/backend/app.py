@@ -264,7 +264,16 @@ def settings():
 def backup_page():
     if not session.get('logged_in'):
         return redirect(url_for('login'))
-    return render_template('anlagenstand.html')
+    publisher = False
+    try:
+        from public_update import is_publisher
+
+        publisher = bool(is_publisher())
+    except Exception:
+        publisher = False
+    from fleet_berichte import show_backup_index
+
+    return render_template('anlagenstand.html', show_backup_index=show_backup_index(publisher))
 
 
 @app.route('/api/backup/create', methods=['POST'])
@@ -658,16 +667,56 @@ def api_energiegemeinschaft_member_delete():
     return jsonify({"ok": True})
 
 
+@app.route('/energie/datenquelle')
+def energie_datenquelle_page():
+    from bms_seite import bms_type_choices, load_settings
+
+    settings = load_settings()
+    return render_template(
+        "datenquelle.html",
+        settings=settings,
+        inverters=bms_type_choices(str(settings.get("inverter") or "")),
+    )
+
+
+@app.route('/api/energie/datenquelle')
+def api_energie_datenquelle():
+    from bms_handoff import source_status
+    from bms_seite import load_settings
+
+    settings = load_settings()
+    return jsonify({
+        "ok": True,
+        **source_status(),
+        "logger": {
+            "ip": settings.get("modbus_host") or settings.get("logger_ip") or "",
+            "mac": settings.get("logger_mac") or "",
+            "serial": int(settings.get("logger_serial") or 0),
+            "tracked_at": settings.get("logger_tracked_at") or "",
+        },
+    })
+
+
+@app.route('/api/energie/datenquelle/serial', methods=['POST'])
+def api_energie_datenquelle_serial():
+    from bms_seite import save_logger_serial
+
+    payload = request.get_json(silent=True) or {}
+    raw = request.form.get("logger_serial") or payload.get("logger_serial") or ""
+    result = save_logger_serial(raw)
+    code = 200 if result.get("ok") else 400
+    return jsonify(result), code
+
+
 @app.route('/wechselrichter-bms')
 def wechselrichter_bms_page():
-    # VORLÄUFIG TEMPORARY_BMS_TAKEOVER: Route und Seite nach der Übernahme entfernen.
-    from bms_seite import inverter_choices, load_settings
+    from bms_seite import bms_type_choices, load_settings
 
     settings = load_settings()
     return render_template(
         "wechselrichter_bms.html",
         settings=settings,
-        inverters=inverter_choices(str(settings.get("inverter") or "")),
+        inverters=bms_type_choices(str(settings.get("inverter") or "")),
     )
 
 
@@ -771,6 +820,35 @@ def api_bms_install_read():
     return jsonify(result), code
 
 
+@app.route('/api/bms-netzbezug/sonderbetrieb', methods=['GET', 'POST'])
+def api_bms_sonderbetrieb():
+    from sonderbetrieb import load_view, read_fields, save_fields
+
+    if request.method == 'GET':
+        return jsonify(load_view())
+    payload = request.get_json(silent=True) or {}
+    action = str(payload.get("action") or request.form.get("action") or "save")
+    fields = payload.get("fields")
+    if action == "read":
+        result = read_fields(fields)
+    elif fields is None:
+        result = {"ok": False, "message": "Felder fehlen."}
+    else:
+        result = save_fields(fields)
+    code = 200 if result.get("ok") else 400
+    return jsonify(result), code
+
+
+@app.route('/api/bms-netzbezug/sonderbetrieb/write', methods=['POST'])
+def api_bms_sonderbetrieb_write():
+    from sonderbetrieb import write_fields
+
+    payload = request.get_json(silent=True) or {}
+    result = write_fields(payload.get("fields"))
+    code = 200 if result.get("ok") else 409
+    return jsonify(result), code
+
+
 @app.route('/api/bms-netzbezug/mac-scan', methods=['POST'])
 def api_bms_netzbezug_mac_scan():
     from bms_seite import track_logger
@@ -790,9 +868,13 @@ def api_bms_netzbezug_mac_scan():
 
 @app.route('/api/bms-netzbezug/inverters/scan', methods=['POST'])
 def api_bms_inverters_scan():
-    from bms_seite import scan_inverters
+    from bms_seite import scan_network_for_inverter
 
-    return jsonify(scan_inverters())
+    payload = request.get_json(silent=True) or {}
+    inverter = request.form.get("inverter") or payload.get("inverter") or ""
+    result = scan_network_for_inverter(str(inverter))
+    code = 200 if result.get("ok") or result.get("found") is not None else 404
+    return jsonify(result), code
 
 
 @app.route('/api/bms-netzbezug/inverters/add', methods=['POST'])
@@ -2100,7 +2182,29 @@ def fehlerberichte():
         return redirect(url_for('login'))
     from error_reports_ui import build_status
 
-    return render_template('fehlerberichte.html', status=build_status())
+    fleet = None
+    fleet_error = ""
+    publisher = False
+    try:
+        from public_update import is_publisher
+
+        publisher = bool(is_publisher())
+    except Exception:
+        publisher = False
+    if publisher:
+        try:
+            from fleet_berichte import other_controllers
+
+            fleet = other_controllers()
+        except Exception:
+            fleet = []
+            fleet_error = "Meldungen der anderen Steuerungen sind gerade nicht lesbar."
+    return render_template(
+        'fehlerberichte.html',
+        status=build_status(),
+        fleet=fleet,
+        fleet_error=fleet_error,
+    )
 
 
 @app.route('/api/fehlerberichte/status', methods=['GET'])
@@ -2116,7 +2220,7 @@ def api_fehlerberichte_status():
 def api_fehlerberichte_wuensche():
     if not session.get('logged_in'):
         return jsonify({"ok": False, "error": "unauthorized"}), 401
-    from error_reports_ui import save_wishes
+    from error_reports_ui import save_wishes, send_wishes_now
 
     payload = request.get_json(silent=True) or {}
     text = payload.get("text")
@@ -2124,10 +2228,57 @@ def api_fehlerberichte_wuensche():
         text = request.form.get("text") or ""
     saved = save_wishes(str(text))
     if saved:
-        message = "In der Outbox. Geht mit dem nächsten Versand mit."
+        sent = send_wishes_now()
+        ok = bool(sent.get("ok"))
+        message = (
+            "Gespeichert und per Telegram gesendet."
+            if ok
+            else (sent.get("message") or "Gespeichert. Telegram-Versand ist fehlgeschlagen.")
+        )
     else:
+        ok = True
         message = "Änderungswünsche aus der Outbox genommen."
-    return jsonify({"ok": True, "message": message, "text": saved})
+    _publish_fleet_later()
+    return jsonify({"ok": ok, "message": message, "text": saved})
+
+
+def _publish_fleet_later() -> None:
+    """Stand für die Hauptsteuerung, ohne die Seite auf GitHub warten zu lassen."""
+    import threading
+
+    def run() -> None:
+        try:
+            from fleet_berichte import publish_local
+
+            publish_local()
+        except Exception:
+            pass
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+@app.route('/api/fehlerberichte/andere', methods=['GET'])
+def api_fehlerberichte_andere():
+    if not session.get('logged_in'):
+        return jsonify({"ok": False, "message": "Anmeldung fehlt.", "controllers": []}), 401
+    publisher = False
+    try:
+        from public_update import is_publisher
+
+        publisher = bool(is_publisher())
+    except Exception:
+        publisher = False
+    if not publisher:
+        return jsonify({"ok": True, "publisher": False, "controllers": []})
+    try:
+        from fleet_berichte import other_controllers
+
+        controllers = other_controllers()
+    except Exception as exc:
+        return jsonify(
+            {"ok": False, "publisher": True, "message": str(exc) or "Berichtsstand nicht lesbar.", "controllers": []}
+        ), 502
+    return jsonify({"ok": True, "publisher": True, "controllers": controllers})
 
 
 @app.route('/api/fehlerberichte/send', methods=['POST'])
@@ -2343,13 +2494,36 @@ def api_public_update_admin():
     return jsonify({"ok": ok, "message": message, **public_update_status()}), (200 if ok else 409)
 
 
+@app.route('/api/public-update/versions')
+def api_public_update_versions():
+    if not session.get('logged_in'):
+        return jsonify({"ok": False, "message": "Nicht angemeldet"}), 401
+    from public_update import RELEASE_KEEP, fetch_published_versions
+
+    versions = fetch_published_versions(use_cache=True)
+    return jsonify({
+        "ok": versions is not None,
+        "versions": versions or [],
+        "keep": RELEASE_KEEP,
+        "message": "" if versions is not None else "Versionsliste gerade nicht abrufbar.",
+    })
+
+
 @app.route('/api/public-update/download', methods=['POST'])
 def api_public_update_download():
     if not session.get('logged_in'):
         return jsonify({"ok": False, "message": "Nicht angemeldet"}), 401
     from public_update import start_download
 
-    ok, message = start_download()
+    payload = request.get_json(silent=True) or {}
+    raw = payload.get("version")
+    version = None
+    if raw not in (None, "", 0, "0"):
+        try:
+            version = int(raw)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "message": "Unbekannte Version.", **public_update_status()}), 400
+    ok, message = start_download(version)
     return jsonify({"ok": ok, "message": message, **public_update_status()}), (200 if ok else 409)
 
 
@@ -2422,9 +2596,20 @@ def energy_data():
     computed = compute_aktueller_verbrauch_kw(
         os.path.dirname(__file__), bat.get("power_kw")
     )
+    grid = _read_em_file("energy_value.txt")
+    try:
+        from miner_flow_data import direct_role_numbers
+
+        numbers = direct_role_numbers()
+        if numbers and numbers.get("grid_kw") is not None:
+            from miner_flow_data import _format_direct_kw
+
+            grid = _format_direct_kw(numbers["grid_kw"])
+    except Exception:
+        pass
     return jsonify({
         "current": computed or "n/a",
-        "grid": _read_em_file("energy_value.txt"),
+        "grid": grid,
         "avg": _read_em_file("energy_avg.txt"),
     })
 
@@ -2505,8 +2690,7 @@ def _dashboard_monatsspitze():
 
 @app.route('/flow_data')
 def flow_data():
-    # Batterieleistung nicht als zweite Quelle in die Rollensumme geben.
-    # build_flow_response liest SOC, Batterie, PV und Netz aus dem HA-Snapshot.
+    # Kacheln und die vier Rollensummen lesen dieselbe direkte Sensorliste.
     flow = build_flow_response(os.path.dirname(__file__), load_battery_soc, None)
     try:
         from control_algorithm.config import load_config, load_state
@@ -2542,13 +2726,16 @@ def flow_data():
             "pattern_kwh": None,
             "override_active": False,
         }
-    bat = load_battery_data()
-    if bat.get("source") in ("home_assistant", "ha_cache"):
-        if bat.get("soc"):
-            flow["battery_soc"] = bat.get("soc")
-        flow["battery_mode"] = bat.get("mode")
-        flow["battery_display_kw"] = bat.get("display_kw")
-        flow["battery_power_kw"] = bat.get("power_kw")
+    from miner_flow_data import apply_direct_flow_tiles, apply_direct_role_alignment
+
+    apply_direct_flow_tiles(flow)
+    apply_direct_role_alignment(flow)
+    try:
+        from dashboard_config import build_consumer_statistics, load_config as load_dash_config
+
+        flow["consumer_statistics"] = build_consumer_statistics(load_dash_config(), flow)
+    except Exception:
+        pass
     flow["monatsspitze"] = _dashboard_monatsspitze()
     return jsonify(flow)
 

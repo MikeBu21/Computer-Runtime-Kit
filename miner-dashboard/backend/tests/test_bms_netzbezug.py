@@ -6,7 +6,18 @@ import time
 import unittest
 from unittest import mock
 
+import bms_handoff
 import bms_seite
+
+
+def setUpModule() -> None:
+    bms_handoff.testing_allow_register_writes(True)
+
+
+def tearDownModule() -> None:
+    bms_handoff.testing_allow_register_writes(False)
+
+
 from bms_seite import (
     ENERGY_PATTERN_LOAD_FIRST,
     MAX_DISCHARGE_AMPS,
@@ -442,35 +453,58 @@ class ProgramAndReleaseTests(unittest.TestCase):
         self.assertIn("gelesen 1", text)
 
     def test_normalbetrieb_drift_detects_solar_sell_mismatch_and_peak(self):
-        # Elektriker-Soll an: "on" passt, "off" driftet.
+        # Elektriker-Soll an: "on" passt, "off" driftet. Exportgrenze und Entladestrom ebenso.
+        matching = {"solar_sell": "on", "max_export_w": "13180", "max_discharge_a": "240"}
         with mock.patch(
             "bms_seite.read_register_state",
-            return_value={"solar_sell": "off", "peak_w": "12000"},
+            return_value={"solar_sell": "off", "max_export_w": "13180", "max_discharge_a": "240"},
         ):
             self.assertTrue(
-                bms_seite._normalbetrieb_drift({"idle_peak_w": 12000, "install_solar_sell": 1})
+                bms_seite._normalbetrieb_drift({"install_max_sell_w": 13180, "install_max_discharge_a": 240, "install_solar_sell": 1})
             )
-        with mock.patch(
-            "bms_seite.read_register_state",
-            return_value={"solar_sell": "on", "peak_w": "12000"},
-        ):
+        with mock.patch("bms_seite.read_register_state", return_value=matching):
             self.assertFalse(
-                bms_seite._normalbetrieb_drift({"idle_peak_w": 12000, "install_solar_sell": 1})
+                bms_seite._normalbetrieb_drift({"install_max_sell_w": 13180, "install_max_discharge_a": 240, "install_solar_sell": 1})
             )
         with mock.patch(
             "bms_seite.read_register_state",
-            return_value={"solar_sell": "on", "peak_w": "12880"},
+            return_value={"solar_sell": "on", "max_export_w": "12000", "max_discharge_a": "240"},
         ):
             self.assertTrue(
-                bms_seite._normalbetrieb_drift({"idle_peak_w": 12000, "install_solar_sell": 1})
+                bms_seite._normalbetrieb_drift({"install_max_sell_w": 13180, "install_max_discharge_a": 240, "install_solar_sell": 1})
             )
         with mock.patch(
             "bms_seite.read_register_state",
-            return_value={"solar_sell": "off", "peak_w": "12000"},
+            return_value={"solar_sell": "off", "max_export_w": "13180", "max_discharge_a": "240"},
         ):
             self.assertFalse(
-                bms_seite._normalbetrieb_drift({"idle_peak_w": 12000, "install_solar_sell": 0})
+                bms_seite._normalbetrieb_drift({"install_max_sell_w": 13180, "install_max_discharge_a": 240, "install_solar_sell": 0})
             )
+
+    def test_surplus_charge_rows_close_export_and_keep_charge_amps(self):
+        rows = bms_seite.surplus_charge_rows(_item(), {"install_max_charge_a": 240}, 4.2)
+        values = _by_addr(rows)
+        self.assertEqual(values[0x008F], 0)
+        self.assertEqual(values[0x006D], 0)
+        self.assertEqual(values[0x0091], 0)
+        self.assertGreater(values[0x006C], 0)
+        self.assertEqual(values[0x0082], 0)
+
+    def test_read_register_state_uses_direct_cache_not_home_assistant(self):
+        cached = {
+            "max_export_w": "0",
+            "max_discharge_a": "0",
+            "solar_sell": "off",
+            "source": "direct",
+        }
+        with mock.patch.dict(bms_seite._direct_registers, cached, clear=True), mock.patch(
+            "bms_seite._read_register_state_ha",
+            side_effect=AssertionError("Home Assistant darf nicht gefragt werden"),
+        ):
+            got = bms_seite.read_register_state()
+        self.assertEqual(got["max_export_w"], "0")
+        self.assertEqual(got["solar_sell"], "off")
+        self.assertEqual(got["source"], "direct")
 
     def test_saved_soc_below_20_is_kept_and_written_back(self):
         self.assertEqual(bms_seite._idle_tou_soc({"idle_tou_soc": 13}), 13)
@@ -532,11 +566,17 @@ class ProgramAndReleaseTests(unittest.TestCase):
         bms_seite._last_drift_check = 0.0
         bms_seite._release_cooldown_until = 0.0
         bms_seite._release_sent = True
-        settings = {"real_mode": False, "release_pending": False, "idle_peak_w": 12000}
+        settings = {
+            "real_mode": False,
+            "release_pending": False,
+            "install_max_sell_w": 13180,
+            "install_max_discharge_a": 240,
+            "install_solar_sell": 1,
+        }
         fresh = dict(settings)
         with mock.patch(
             "bms_seite.read_register_state",
-            return_value={"solar_sell": "on", "peak_w": "12880"},
+            return_value={"solar_sell": "on", "max_export_w": "12000", "max_discharge_a": "240"},
         ), mock.patch.object(bms_seite, "load_settings", return_value=fresh), mock.patch(
             "bms_seite._persist_settings"
         ) as persist:
@@ -1338,8 +1378,14 @@ class ReleaseLoopAndTrackerTests(unittest.TestCase):
         bms_seite._clear_release_block()
 
     def test_drift_does_not_restart_a_failed_release(self):
-        settings = {"real_mode": False, "release_pending": False, "idle_peak_w": 12000, "install_solar_sell": 0}
-        regs = {"solar_sell": "on", "peak_w": "12880"}
+        settings = {
+            "real_mode": False,
+            "release_pending": False,
+            "install_max_sell_w": 13180,
+            "install_max_discharge_a": 240,
+            "install_solar_sell": 0,
+        }
+        regs = {"solar_sell": "on", "max_export_w": "13180", "max_discharge_a": "240"}
         bms_seite._release_block_key = bms_seite._release_settings_key(settings)
         bms_seite._release_block_gap = bms_seite._observed_gap(regs)
         bms_seite._last_drift_check = 0.0
@@ -1435,9 +1481,11 @@ class ReleaseLoopAndTrackerTests(unittest.TestCase):
             "real_mode": False,
             "release_pending": False,
             "idle_peak_w": 12000,
+            "install_max_sell_w": 13180,
+            "install_max_discharge_a": 240,
             "install_solar_sell": 0,
         }
-        regs = {"solar_sell": "on", "peak_w": "12880"}
+        regs = {"solar_sell": "on", "max_export_w": "13180", "max_discharge_a": "240"}
         bms_seite._release_block_key = bms_seite._release_settings_key(locked)
         bms_seite._release_block_gap = bms_seite._observed_gap(regs)
         changed = dict(locked)
@@ -1557,6 +1605,76 @@ class ReleaseLoopAndTrackerTests(unittest.TestCase):
         self.assertEqual(settings["logger_ip"], "10.0.0.10")
         self.assertEqual(settings["modbus_host"], "10.0.0.10")
         self.assertEqual(settings["tracked_inverters"][0]["ip"], "10.0.0.10")
+
+    def test_refresh_follows_serial_when_mac_and_ip_change(self):
+        settings = bms_seite.default_settings()
+        settings["logger_ip"] = "192.168.1.176"
+        settings["modbus_host"] = "192.168.1.176"
+        settings["logger_mac"] = "74:e9:d8:3a:a0:fc"
+        settings["logger_serial"] = 5
+        settings["tracked_inverters"] = [
+            {
+                "mac": "74:e9:d8:3a:a0:fc",
+                "ip": "192.168.1.176",
+                "serial": 5,
+                "control": True,
+                "tracked_at": "alt",
+            }
+        ]
+        found = {"ip": "10.0.0.10", "mac": "aa:bb:cc:dd:ee:11", "serial": 5}
+        with mock.patch.object(bms_seite, "load_settings", return_value=settings), mock.patch.object(
+            bms_seite, "discover_loggers", return_value=[found]
+        ), mock.patch.object(
+            bms_seite, "sync_logger_to_ha", return_value={"ok": True, "message": "ok"}
+        ) as sync, mock.patch.object(bms_seite, "_persist_settings"):
+            result = bms_seite.refresh_tracked_inverters()
+        self.assertTrue(result["changed_control"])
+        self.assertEqual(settings["logger_ip"], "10.0.0.10")
+        self.assertEqual(settings["logger_mac"], "aa:bb:cc:dd:ee:11")
+        self.assertEqual(settings["logger_serial"], 5)
+        sync.assert_called_once_with("10.0.0.10", "aa:bb:cc:dd:ee:11", 5)
+
+    def test_sync_creates_solarman_entry_and_updates_host_by_serial(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "core.config_entries"
+            devices = Path(folder) / "core.device_registry"
+            with mock.patch.object(bms_seite, "_ha_config_entries_path", return_value=config), mock.patch.object(
+                bms_seite, "_ha_device_registry_path", return_value=devices
+            ), mock.patch.object(bms_seite, "_restart_home_assistant", return_value=True) as restart:
+                created = bms_seite.sync_logger_to_ha("10.0.0.10", "aa:bb:cc:dd:ee:ff", 4242)
+            self.assertTrue(created["ok"])
+            self.assertTrue(created["created"])
+            self.assertTrue(created["ha_restarted"])
+            restart.assert_called_once()
+            raw = json.loads(config.read_text(encoding="utf-8"))
+            entries = raw["data"]["entries"]
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(entry["domain"], "solarman")
+            self.assertEqual(entry["version"], 2)
+            self.assertEqual(entry["data"]["host"], "10.0.0.10")
+            self.assertEqual(entry["data"]["serial"], 4242)
+            self.assertEqual(entry["data"]["port"], 8899)
+            self.assertEqual(entry["options"]["host"], "10.0.0.10")
+            self.assertEqual(entry["options"]["lookup_file"], "deye_hybrid.yaml")
+            self.assertFalse(devices.exists())
+            with mock.patch.object(bms_seite, "_ha_config_entries_path", return_value=config), mock.patch.object(
+                bms_seite, "_ha_device_registry_path", return_value=devices
+            ), mock.patch.object(bms_seite, "_restart_home_assistant", return_value=True):
+                updated = bms_seite.sync_logger_to_ha("10.0.0.20", "aa:bb:cc:dd:ee:ff", 4242)
+            self.assertTrue(updated["ok"])
+            self.assertFalse(updated.get("created"))
+            raw = json.loads(config.read_text(encoding="utf-8"))
+            entries = raw["data"]["entries"]
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["data"]["host"], "10.0.0.20")
+            self.assertEqual(entries[0]["options"]["host"], "10.0.0.20")
+            self.assertEqual(entries[0]["data"]["serial"], 4242)
+            self.assertFalse(devices.exists())
 
     def test_save_keeps_the_old_ip_when_the_mac_is_not_confirmed(self):
         data = bms_seite.default_settings()
@@ -1800,7 +1918,7 @@ class SharedMachineRuleTests(unittest.TestCase):
         }
         with mock.patch("ha_device_control.read_ha_entity_state", side_effect=fake_read), mock.patch(
             "ha_device_control.ha_service"
-        ):
+        ), mock.patch("bms_handoff.state", return_value={"ha_register_writes_enabled": True}):
             bms_seite._sync_ha_release(settings)
         self.assertTrue(seen)
         self.assertTrue(all("10_0_0_10" in entity for entity in seen))
@@ -1815,7 +1933,7 @@ class SharedMachineRuleTests(unittest.TestCase):
         local["modbus_host"] = "192.168.1.176"
         with mock.patch("ha_device_control.read_ha_entity_state", side_effect=fake_read), mock.patch(
             "ha_device_control.ha_service"
-        ):
+        ), mock.patch("bms_handoff.state", return_value={"ha_register_writes_enabled": True}):
             bms_seite._sync_ha_release(local)
         self.assertTrue(seen)
         self.assertTrue(all("192_168_1_176" in entity for entity in seen))
@@ -2018,6 +2136,29 @@ class SharedMachineRuleTests(unittest.TestCase):
         self.assertIn(bms_seite.WRITE_REGISTER_GAP_SEC, sleeps)
         self.assertGreaterEqual(sleeps.count(bms_seite.READBACK_WAIT_SEC), 2)
         self.assertTrue(result["command_sent"])
+
+    def test_program_soc_is_not_done_after_the_first_match(self):
+        """Programm 4: erstes Rücklesen 15, das nächste wieder 100. Freigabe bleibt offen."""
+        bms_seite._confirmed.clear()
+        reads = {"n": 0}
+
+        def fake_read(*args, **_kwargs):
+            reads["n"] += 1
+            if int(args[5]) == 0x00A9 and reads["n"] > 1:
+                return 100
+            return 15
+
+        with mock.patch("bms_seite.socket.create_connection", return_value=mock.Mock()), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ), mock.patch.object(bms_seite, "_write_on_sock"), mock.patch.object(
+            bms_seite, "_read_on_sock", side_effect=fake_read
+        ), mock.patch.object(bms_seite.time, "sleep"):
+            result = bms_seite._send_verified(
+                self._settings(), 5, [(0x00A9, "Program 4 SOC", 15)], 15
+            )
+        self.assertFalse(result["command_sent"])
+        self.assertIn("Abweichung", result["write_text"])
+        self.assertNotEqual(bms_seite._confirmed.get(0x00A9), 15)
 
 
 class CollapsedPurchaseHoldTests(unittest.TestCase):

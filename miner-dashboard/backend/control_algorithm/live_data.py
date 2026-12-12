@@ -23,7 +23,7 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
     base = base_dir or str(BACKEND_DIR)
     try:
         from dashboard_battery import load_battery_data, load_battery_soc
-        from miner_flow_data import build_flow_response, compute_aktueller_verbrauch_kw
+        from miner_flow_data import build_flow_response
 
         bat = load_battery_data()
         flow = build_flow_response(
@@ -37,11 +37,93 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
         role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else {}
         roles = flow.get("flow_point_roles") if isinstance(flow.get("flow_point_roles"), dict) else {}
 
-        pv_raw = _parse_float(flow.get("pv")) or 0.0
-        hydro_raw = _parse_float(flow.get("hydro") or flow.get("wasserkraft")) or 0.0
-        grid_raw = _parse_float(flow.get("grid")) or 0.0
+        pv_raw = _parse_float(flow.get("pv"))
+        hydro_raw = _parse_float(flow.get("hydro") or flow.get("wasserkraft"))
+        grid_raw = _parse_float(flow.get("grid"))
         battery_power = bat.get("power_kw")
         soc = _parse_float(flow.get("battery_soc") or bat.get("soc"))
+        pv_known = pv_raw
+        grid_known = _parse_float(role_sums.get("netz"))
+        if grid_known is None:
+            grid_known = grid_raw
+        try:
+            from bms_handoff import snapshot_is_stale
+
+            snap_stale = snapshot_is_stale()
+        except Exception:
+            snap_stale = True
+        ha_usable = (
+            not snap_stale
+            and soc is not None
+            and pv_known is not None
+            and grid_known is not None
+        )
+
+        # Frische Direktlesung gilt auch dann, wenn die HA-Datei gerade
+        # angefasst wurde. Fehlende Werte bleiben None und werden nicht 0.
+        direct_numbers = None
+        try:
+            from bms_handoff import direct_is_fresh, last_direct
+            from miner_flow_data import direct_role_numbers
+
+            sample = last_direct()
+            if direct_is_fresh(sample):
+                direct_numbers = direct_role_numbers(sample)
+        except Exception:
+            direct_numbers = None
+
+        if direct_numbers is not None:
+            soc = direct_numbers.get("soc_percent")
+            pv_kw = direct_numbers.get("pv_kw")
+            grid_kw = direct_numbers.get("grid_kw")
+            battery_power = direct_numbers.get("battery_kw")
+            house_kw = direct_numbers.get("house_kw")
+            verbrauch = house_kw
+            erzeugung_kw = pv_kw
+            hydro_kw = hydro_raw
+            measurements_usable = (
+                soc is not None and pv_kw is not None and grid_kw is not None
+            )
+            role_sums = dict(role_sums)
+            for role, value in (
+                ("erzeugung", pv_kw),
+                ("netz", grid_kw),
+                ("verbraucher", house_kw),
+                ("speicher", battery_power),
+            ):
+                if value is None:
+                    continue
+                role_sums[role] = round(float(value), 3)
+            if house_kw is None:
+                aktuell = None
+            else:
+                from miner_flow_data import _format_direct_kw
+
+                aktuell = _format_direct_kw(house_kw)
+            snapshot = {
+                "measurements_usable": measurements_usable,
+                "soc_percent": soc,
+                "pv_kw": pv_kw,
+                "grid_kw": grid_kw,
+                "verbrauch_kw": verbrauch,
+                "battery_power_kw": battery_power,
+                "house_kw": house_kw,
+                "wohnhaus_kw": house_kw,
+                "hydro_kw": hydro_kw,
+                "erzeugung_kw": erzeugung_kw,
+                "role_sums": role_sums,
+                "miner_status": _combined_device_status(),
+                "aktueller_verbrauch_kw": aktuell,
+            }
+            return _apply_watchdog(snapshot, ha_usable)
+
+        measurements_usable = ha_usable
+        if pv_raw is None:
+            pv_raw = 0.0
+        if hydro_raw is None:
+            hydro_raw = 0.0
+        if grid_raw is None:
+            grid_raw = 0.0
 
         erzeugung_kw = _parse_float(role_sums.get("erzeugung"))
         if erzeugung_kw is None:
@@ -73,22 +155,78 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
         if bat_role is not None:
             battery_power = bat_role
 
-        return {
+        if not measurements_usable:
+            try:
+                from bms_handoff import direct_is_fresh, last_direct
+
+                direct = last_direct()
+            except Exception:
+                direct = {}
+            if direct_is_fresh(direct):
+                soc = direct.get("soc_percent")
+                pv_known = direct.get("pv_kw")
+                grid_known = direct.get("grid_kw")
+                if direct.get("battery_kw") is not None:
+                    battery_power = direct.get("battery_kw")
+                pv_kw = pv_known
+                grid_kw = grid_known
+                measurements_usable = (
+                    soc is not None and pv_known is not None and grid_known is not None
+                )
+            else:
+                pv_kw = pv_known
+                grid_kw = grid_known
+        snapshot = {
+            "measurements_usable": measurements_usable,
             "soc_percent": soc,
-            "pv_kw": pv_kw or 0.0,
-            "grid_kw": grid_kw or 0.0,  # +Bezug / -Einspeisung
-            "verbrauch_kw": verbrauch or 0.0,
-            "battery_power_kw": battery_power or 0.0,  # +Laden / -Entladen
-            "house_kw": house_kw or 0.0,
-            "wohnhaus_kw": house_kw or 0.0,
-            "hydro_kw": hydro_kw or 0.0,
-            "erzeugung_kw": float(erzeugung_kw or 0.0),
+            "pv_kw": pv_kw if pv_kw is not None else (0.0 if measurements_usable else None),
+            "grid_kw": grid_kw if grid_kw is not None else (0.0 if measurements_usable else None),
+            "verbrauch_kw": verbrauch if verbrauch is not None else (0.0 if measurements_usable else None),
+            "battery_power_kw": battery_power if battery_power is not None else (0.0 if measurements_usable else None),
+            "house_kw": house_kw if house_kw is not None else (0.0 if measurements_usable else None),
+            "wohnhaus_kw": house_kw if house_kw is not None else (0.0 if measurements_usable else None),
+            "hydro_kw": hydro_kw if hydro_kw is not None else (0.0 if measurements_usable else None),
+            "erzeugung_kw": float(erzeugung_kw or 0.0) if measurements_usable else erzeugung_kw,
             "role_sums": role_sums,
             "miner_status": _combined_device_status(),
-            "aktueller_verbrauch_kw": compute_aktueller_verbrauch_kw(base, battery_power),
+            "aktueller_verbrauch_kw": flow.get("verbrauch_gesamt")
+            if flow.get("verbrauch_gesamt") not in (None, "", "n/a")
+            else None,
         }
+        return _apply_watchdog(snapshot, ha_usable)
     except Exception as e:
-        return {"error": str(e), "soc_percent": None, "pv_kw": 0.0, "miner_status": {}}
+        return _apply_watchdog(
+            {
+                "error": str(e),
+                "soc_percent": None,
+                "pv_kw": None,
+                "grid_kw": None,
+                "measurements_usable": False,
+                "miner_status": {},
+            },
+            False,
+        )
+
+
+def _apply_watchdog(payload: Dict[str, Any], ha_usable: bool) -> Dict[str, Any]:
+    """Fehlt der Lese-Thread oder sind die Direktwerte zu alt, ist das ein Verbindungsverlust."""
+    try:
+        from bms_handoff import watchdog_status
+
+        status = watchdog_status()
+    except Exception:
+        status = {
+            "state": "read_thread_dead",
+            "connection_lost": True,
+            "message": "Verbindungsverlust: der Lesezweig ist nicht erreichbar.",
+        }
+    payload["watchdog"] = status.get("state")
+    payload["connection_lost"] = bool(status.get("connection_lost"))
+    payload["watchdog_message"] = str(status.get("message") or "")
+    payload["safe_state"] = bool(payload["connection_lost"] and not ha_usable)
+    if payload["safe_state"]:
+        payload["measurements_usable"] = False
+    return payload
 
 
 def _combined_device_status() -> Dict[str, str]:

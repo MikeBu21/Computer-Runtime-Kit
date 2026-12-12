@@ -15,6 +15,9 @@
   .write-switch .switch-title { font-size:1.1rem; font-weight:700; }
   .write-switch .switch-state { color:var(--muted); font-size:0.85rem; }
   .ceiling { font-size:0.72rem; color:#ffb300; margin-left:0.35rem; }
+  .mode-heading { font-size: 1.85rem; font-weight: 800; margin: 1.5rem 0 0.7rem; letter-spacing: 0.01em; }
+  .sonder-row { display:grid; grid-template-columns: minmax(140px, 1fr) minmax(220px, 2fr) minmax(120px, 1fr) auto; gap: 0.6rem; align-items: end; margin-bottom: 0.75rem; }
+  @media (max-width: 800px) { .sonder-row { grid-template-columns: 1fr; } }
 </style>
 {% endblock %}
 
@@ -132,6 +135,7 @@
     </div>
   </div>
 
+  <h3 class="mode-heading">Normalbetrieb</h3>
   <div class="panel" style="max-width: none;">
     <h5 class="panel-title">Elektriker-Werte (Normalbetrieb)</h5>
     <p style="color: var(--muted); font-size: 0.82rem; margin: 0 0 0.9rem;">So hat der Elektriker den Wechselrichter eingestellt. Fehlt für diese Seriennummer noch ein gültiger Stand, liest die Steuerung ihn einmal automatisch, solange BMS die Register nicht beschreibt. Danach nur noch mit dem Button, oder von Hand in den Feldern. Ausgeschaltet schreibt BMS genau diese Werte zurück. Die mit <span class="ceiling" style="margin:0;">Obergrenze</span> markierten Werte überschreitet die Steuerung nie.</p>
@@ -256,6 +260,19 @@
       <button type="button" class="btn-primary-custom" id="install_read">Vom Wechselrichter neu lesen</button>
     </div>
     <p id="installer_hint" style="color: var(--muted); min-height: 1.2rem;"></p>
+  </div>
+
+  <div class="panel" style="max-width: none;">
+    <h5 class="panel-title">Sonderbetrieb Wechselrichter</h5>
+    <p style="color: var(--muted); font-size: 0.82rem; margin: 0 0 0.9rem;">Jedes Feld bekommt einen eigenen Namen. Der Parameter kommt aus dem gesamten Elektriker-Katalog des Wechselrichters, zum Beispiel die Einspeisung vom Notstromaggregat. Ein Knopf schreibt alle benannten Felder auf einmal.</p>
+    <div id="sonder_rows"></div>
+    <div class="action-row">
+      <button type="button" class="btn-primary-custom" id="sonder_add">Feld hinzufügen</button>
+      <button type="button" class="btn-primary-custom" id="sonder_save">Speichern</button>
+      <button type="button" class="btn-primary-custom" id="sonder_read">Aus dem Wechselrichter lesen</button>
+      <button type="button" class="btn-primary-custom" id="sonder_write">In den Wechselrichter schreiben</button>
+    </div>
+    <p id="sonder_hint" style="color: var(--muted); min-height: 1.2rem;"></p>
   </div>
 {% endblock %}
 
@@ -458,6 +475,165 @@
   paintNote();
   refresh();
   setInterval(refresh, 5000);
+})();
+</script>
+<script>
+(function () {
+  const rowsEl = document.getElementById("sonder_rows");
+  const hint = document.getElementById("sonder_hint");
+  let catalog = [];
+  let fields = [];
+
+  function escapeHtml(text) {
+    return String(text == null ? "" : text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function paintHint(text, ok) {
+    hint.textContent = text || "";
+    hint.style.color = ok ? "var(--accent)" : (text ? "#f44336" : "var(--muted)");
+  }
+
+  function itemByRegister(register) {
+    return catalog.find(function (item) { return Number(item.register) === Number(register); }) || null;
+  }
+
+  function valueControl(item, value) {
+    if (!item) {
+      return '<input class="form-control sonder-value" type="text" value="' + escapeHtml(value) + '">';
+    }
+    if (item.kind === "number") {
+      const step = item.scale && item.scale < 1 ? String(item.scale) : "1";
+      return '<input class="form-control sonder-value" type="number" step="' + step + '" value="' + escapeHtml(value) + '">';
+    }
+    const options = (item.options || []).map(function (option) {
+      const selected = String(option.value) === String(value) ? " selected" : "";
+      return '<option value="' + escapeHtml(option.value) + '"' + selected + '>' + escapeHtml(option.label) + '</option>';
+    }).join("");
+    return '<select class="form-control sonder-value">' + options + '</select>';
+  }
+
+  function parameterSelect(selected) {
+    const groups = {};
+    catalog.forEach(function (item) {
+      const group = item.group || "Parameter";
+      if (!groups[group]) groups[group] = [];
+      groups[group].push(item);
+    });
+    let html = '<option value="">Parameter wählen</option>';
+    Object.keys(groups).forEach(function (group) {
+      html += '<optgroup label="' + escapeHtml(group) + '">';
+      groups[group].forEach(function (item) {
+        const unit = item.unit ? " " + item.unit : "";
+        const addr = "0x" + Number(item.register).toString(16).toUpperCase().padStart(4, "0");
+        const note = item.description ? " – " + item.description : "";
+        const mark = Number(item.register) === Number(selected) ? " selected" : "";
+        html += '<option value="' + item.register + '"' + mark + '>' + escapeHtml(item.name + unit + note + " (" + addr + ")") + '</option>';
+      });
+      html += '</optgroup>';
+    });
+    return html;
+  }
+
+  function collect() {
+    return Array.prototype.map.call(rowsEl.querySelectorAll(".sonder-row"), function (row) {
+      const valueEl = row.querySelector(".sonder-value");
+      return {
+        name: row.querySelector(".sonder-name").value.trim(),
+        register: Number(row.querySelector(".sonder-param").value || 0),
+        value: valueEl ? String(valueEl.value).trim() : ""
+      };
+    });
+  }
+
+  function render() {
+    if (!fields.length) fields = [{ name: "", register: 0, value: "" }];
+    rowsEl.innerHTML = fields.map(function (field) {
+      const item = itemByRegister(field.register);
+      return '<div class="sonder-row">'
+        + '<div><label class="form-label">Name</label><input class="form-control sonder-name" type="text" placeholder="z. B. Notstromaggregat" value="' + escapeHtml(field.name) + '"></div>'
+        + '<div><label class="form-label">Parameter</label><input class="form-control sonder-filter" type="search" placeholder="Suchen" style="margin-bottom:0.35rem;"><select class="form-control sonder-param">' + parameterSelect(field.register) + '</select></div>'
+        + '<div><label class="form-label">Wert</label><div class="sonder-value-slot">' + valueControl(item, field.value) + '</div></div>'
+        + '<button type="button" class="btn-primary-custom sonder-remove">Entfernen</button>'
+        + '</div>';
+    }).join("");
+  }
+
+  function swapValue(row) {
+    const select = row.querySelector(".sonder-param");
+    const item = itemByRegister(select.value);
+    const slot = row.querySelector(".sonder-value-slot");
+    const current = row.querySelector(".sonder-value");
+    const previous = current ? current.value : "";
+    slot.innerHTML = valueControl(item, previous);
+  }
+
+  rowsEl.addEventListener("change", function (event) {
+    if (event.target.classList.contains("sonder-param")) swapValue(event.target.closest(".sonder-row"));
+  });
+  rowsEl.addEventListener("input", function (event) {
+    if (!event.target.classList.contains("sonder-filter")) return;
+    const query = event.target.value.trim().toLowerCase();
+    const select = event.target.parentElement.querySelector(".sonder-param");
+    Array.prototype.forEach.call(select.options, function (option, index) {
+      if (index === 0 || option.selected) {
+        option.hidden = false;
+        return;
+      }
+      option.hidden = query !== "" && option.textContent.toLowerCase().indexOf(query) === -1;
+    });
+  });
+  rowsEl.addEventListener("click", function (event) {
+    if (!event.target.classList.contains("sonder-remove")) return;
+    event.target.closest(".sonder-row").remove();
+    fields = collect();
+    render();
+  });
+
+  document.getElementById("sonder_add").addEventListener("click", function () {
+    fields = collect().concat([{ name: "", register: 0, value: "" }]);
+    render();
+  });
+
+  async function post(url, body) {
+    const response = await fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await response.json();
+    paintHint(data.message || "", !!data.ok);
+    if (Array.isArray(data.fields)) {
+      fields = data.fields;
+      render();
+    }
+    return data;
+  }
+
+  document.getElementById("sonder_save").addEventListener("click", function () {
+    post("/api/bms-netzbezug/sonderbetrieb", { action: "save", fields: collect() });
+  });
+  document.getElementById("sonder_read").addEventListener("click", function () {
+    post("/api/bms-netzbezug/sonderbetrieb", { action: "read", fields: collect() });
+  });
+  document.getElementById("sonder_write").addEventListener("click", function () {
+    post("/api/bms-netzbezug/sonderbetrieb/write", { fields: collect() });
+  });
+
+  fetch("/api/bms-netzbezug/sonderbetrieb", { credentials: "same-origin" })
+    .then(function (response) { return response.json(); })
+    .then(function (data) {
+      catalog = Array.isArray(data.catalog) ? data.catalog : [];
+      fields = Array.isArray(data.fields) && data.fields.length ? data.fields : [{ name: "", register: 0, value: "" }];
+      render();
+    })
+    .catch(function () {
+      paintHint("Katalog konnte nicht geladen werden.", false);
+    });
 })();
 </script>
 {% endblock %}

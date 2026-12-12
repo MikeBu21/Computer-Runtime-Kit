@@ -1,0 +1,145 @@
+# -*- coding: utf-8 -*-
+"""Watchdog des direkten Lesezweigs und die Sensordekodierung."""
+from __future__ import annotations
+
+import json
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import bms_handoff
+from control_algorithm.live_data import load_live_snapshot
+from control_algorithm.service import apply_measurement_guard
+from solarman_sensors import decode_sensors
+
+
+class ReadHealthTests(unittest.TestCase):
+    def test_fresh_values_are_ok(self) -> None:
+        status = bms_handoff.assess_read_health(
+            thread_alive=True, heartbeat_age=2, sample_age=2, limit=30
+        )
+        self.assertEqual(status["state"], "ok")
+        self.assertFalse(status["connection_lost"])
+
+    def test_stale_values_with_a_living_thread_are_a_connection_loss(self) -> None:
+        status = bms_handoff.assess_read_health(
+            thread_alive=True, heartbeat_age=3, sample_age=40, limit=30
+        )
+        self.assertEqual(status["state"], "connection_lost")
+        self.assertIn("Verbindungsverlust", status["message"])
+        self.assertNotIn("Lese-Thread", status["message"])
+
+    def test_dead_thread_is_reported_even_when_the_last_sample_looks_new(self) -> None:
+        status = bms_handoff.assess_read_health(
+            thread_alive=False, heartbeat_age=1, sample_age=1, limit=30
+        )
+        self.assertEqual(status["state"], "read_thread_dead")
+        self.assertTrue(status["read_thread_dead"])
+        self.assertIn("Lese-Thread", status["message"])
+
+    def test_missing_heartbeat_counts_as_a_dead_thread(self) -> None:
+        status = bms_handoff.assess_read_health(
+            thread_alive=None, heartbeat_age=None, sample_age=2, limit=30
+        )
+        self.assertTrue(status["read_thread_dead"])
+
+    def test_the_interval_is_configurable_and_at_least_five_seconds(self) -> None:
+        with bms_handoff._lock:
+            bms_handoff._state["read_watchdog_sec"] = 60
+        self.addCleanup(bms_handoff._state.pop, "read_watchdog_sec", None)
+        self.assertEqual(bms_handoff.read_watchdog_sec(), 60)
+        with bms_handoff._lock:
+            bms_handoff._state["read_watchdog_sec"] = 1
+        self.assertEqual(bms_handoff.read_watchdog_sec(), 5)
+
+
+class LiveDataWatchdogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.path = Path("/tmp/bms-watchdog-shadow.json")
+        self._saved_direct = dict(bms_handoff._last_direct)
+        bms_handoff._last_direct = {}
+        self.shadow = mock.patch.object(bms_handoff, "SHADOW_PATH", self.path)
+        self.shadow.start()
+
+    def tearDown(self) -> None:
+        self.shadow.stop()
+        bms_handoff._last_direct = self._saved_direct
+        self.path.unlink(missing_ok=True)
+
+    def _write(self, heartbeat_age: float, sample_age: float, alive: bool = True) -> None:
+        now = time.time()
+        self.path.write_text(
+            json.dumps(
+                {
+                    "read_heartbeat_at": now - heartbeat_age,
+                    "read_thread_alive": alive,
+                    "direct": {
+                        "soc_percent": 47,
+                        "battery_kw": -1.0,
+                        "grid_kw": 0.1,
+                        "pv_kw": 0.2,
+                        "sampled_at": now - sample_age,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _load(self):
+        with mock.patch("dashboard_battery.load_battery_data", return_value={"soc": None, "power_kw": None}), \
+                mock.patch("miner_flow_data.build_flow_response", return_value={"role_sums": {}, "flow_point_roles": {}}), \
+                mock.patch("miner_flow_data.compute_aktueller_verbrauch_kw", return_value=None), \
+                mock.patch("control_algorithm.live_data._combined_device_status", return_value={}), \
+                mock.patch("bms_handoff.snapshot_is_stale", return_value=True):
+            return load_live_snapshot()
+
+    def test_a_silent_inverter_becomes_a_safe_state(self) -> None:
+        self._write(heartbeat_age=2, sample_age=40)
+        live = self._load()
+        self.assertTrue(live["connection_lost"])
+        self.assertTrue(live["safe_state"])
+        self.assertFalse(live["measurements_usable"])
+        self.assertIn("Verbindungsverlust", live["watchdog_message"])
+        messages, actions = apply_measurement_guard(live, [], [{"ip": "1.2.3.4", "action": "resume"}])
+        self.assertEqual(actions, [])
+        self.assertIn("schaltet nicht", messages[0])
+
+    def test_a_dead_read_thread_blocks_even_a_fresh_sample(self) -> None:
+        self._write(heartbeat_age=1, sample_age=1, alive=False)
+        live = self._load()
+        self.assertEqual(live["watchdog"], "read_thread_dead")
+        self.assertTrue(live["safe_state"])
+        self.assertFalse(live["measurements_usable"])
+
+    def test_a_fresh_direct_read_stays_usable(self) -> None:
+        self._write(heartbeat_age=1, sample_age=1)
+        live = self._load()
+        self.assertFalse(live["connection_lost"])
+        self.assertFalse(live["safe_state"])
+        self.assertTrue(live["measurements_usable"])
+        self.assertEqual(live["soc_percent"], 47)
+
+
+class SensorDecodeTests(unittest.TestCase):
+    def test_profile_sensors_keep_name_unit_and_source(self) -> None:
+        words = {
+            0x024C: 47,
+            0x024E: (-2216) & 0xFFFF,
+            0x02A0: 400,
+            0x02A4: 3250,
+        }
+        rows = {row["name"]: row for row in decode_sensors(words)}
+        self.assertGreater(len(rows), 20)
+        self.assertEqual(rows["Battery SOC"]["value"], 47)
+        self.assertEqual(rows["Battery SOC"]["unit"], "%")
+        self.assertEqual(rows["Battery SOC"]["source"], "Solarman direkt")
+        self.assertEqual(rows["Battery Power"]["value"], -2216)
+        self.assertEqual(rows["Battery Power"]["unit"], "W")
+        self.assertEqual(rows["PV1 Power"]["value"], 400)
+        self.assertEqual(rows["PV1 Voltage"]["value"], 325)
+        self.assertIsNone(rows["Grid Voltage L1"]["value"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -104,6 +104,16 @@ def _field_live_percent(field_key: str, cfg: Dict[str, Any], snapshot: Optional[
     return compute_field_value(entry, meta, snapshot)
 
 
+def _direct_role_numbers() -> Optional[Dict[str, Any]]:
+    """Kachelwerte der direkten Lesung. None, wenn die Sensorliste fehlt."""
+    try:
+        from miner_flow_data import direct_role_numbers
+
+        return direct_role_numbers()
+    except Exception:
+        return None
+
+
 def resolve_source_value(
     source: str,
     *,
@@ -126,6 +136,16 @@ def resolve_source_value(
 
     if src.startswith("field."):
         key = src[6:]
+        numbers = _direct_role_numbers()
+        direct_key = {
+            "pv": "pv_kw",
+            "kelag": "grid_kw",
+            "wohnhaus": "house_kw",
+            "battery_soc": "soc_percent",
+            "battery_power": "battery_kw",
+        }.get(key)
+        if numbers and direct_key and numbers.get(direct_key) is not None:
+            return float(numbers[direct_key])
         meta = __import__("ha_entity_mapping", fromlist=["FIELD_DEFINITIONS"]).FIELD_DEFINITIONS.get(key, {})
         if meta.get("value_type") == "percent":
             return _field_live_percent(key, ha_cfg, snapshot)
@@ -153,6 +173,18 @@ def resolve_source_value(
 
     if src.startswith("flow."):
         key = src[5:]
+        numbers = _direct_role_numbers()
+        if numbers:
+            if key == "battery_soc" and numbers.get("soc_percent") is not None:
+                return float(numbers["soc_percent"])
+            if key == "battery_power" and numbers.get("battery_kw") is not None:
+                return float(numbers["battery_kw"])
+            if key == "pv" and numbers.get("pv_kw") is not None:
+                return float(numbers["pv_kw"])
+            if key in ("grid", "kelag") and numbers.get("grid_kw") is not None:
+                return float(numbers["grid_kw"])
+            if key in ("haus", "wohnhaus", "verbrauch_gesamt") and numbers.get("house_kw") is not None:
+                return float(numbers["house_kw"])
         if key == "battery_soc":
             if battery_soc is not None:
                 return float(battery_soc)
@@ -175,6 +207,9 @@ def resolve_source_value(
         return _parse_kw(raw)
 
     if src == "computed.erzeugung":
+        numbers = _direct_role_numbers()
+        if numbers and numbers.get("pv_kw") is not None:
+            return round(float(numbers["pv_kw"]), 3)
         role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else None
         if role_sums and role_sums.get("erzeugung") is not None:
             try:
@@ -197,6 +232,9 @@ def resolve_source_value(
         return round((pv or 0.0) + (hydro or 0.0), 3)
 
     if src == "computed.grid_bezug":
+        numbers = _direct_role_numbers()
+        if numbers and numbers.get("grid_kw") is not None:
+            return _grid_bezug_kw(numbers["grid_kw"])
         # Eigener Bezug-Sensor hat Vorrang vor signed Kelag-Netto
         bezug = resolve_source_value(
             "field.bezug", flow=flow, ha_cfg=ha_cfg, snapshot=snapshot
@@ -209,6 +247,9 @@ def resolve_source_value(
         return _grid_bezug_kw(grid)
 
     if src == "computed.grid_verkauf":
+        numbers = _direct_role_numbers()
+        if numbers and numbers.get("grid_kw") is not None:
+            return _grid_verkauf_kw(numbers["grid_kw"])
         # Eigene Einspeisung hat Vorrang vor negativem Kelag-Netto
         lieferung = resolve_source_value(
             "field.lieferung", flow=flow, ha_cfg=ha_cfg, snapshot=snapshot
@@ -221,12 +262,18 @@ def resolve_source_value(
         return _grid_verkauf_kw(grid)
 
     if src == "computed.battery_ladung":
+        numbers = _direct_role_numbers()
+        if numbers and numbers.get("battery_kw") is not None:
+            return _battery_ladung_kw(numbers["battery_kw"])
         p = battery_kw
         if p is None:
             p = flow.get("battery_power_kw")
         return _battery_ladung_kw(p)
 
     if src == "computed.battery_entladung":
+        numbers = _direct_role_numbers()
+        if numbers and numbers.get("battery_kw") is not None:
+            return _battery_entladung_kw(numbers["battery_kw"])
         p = battery_kw
         if p is None:
             p = flow.get("battery_power_kw")

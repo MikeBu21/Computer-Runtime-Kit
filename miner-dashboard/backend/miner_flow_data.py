@@ -285,6 +285,9 @@ def compute_aktueller_verbrauch_kw(
     base_dir: str,
     battery_power_kw: Optional[float] = None,
 ) -> Optional[str]:
+    numbers = direct_role_numbers()
+    if numbers and numbers.get("house_kw") is not None:
+        return _format_direct_kw(numbers["house_kw"])
     flow = build_flow_response(
         base_dir, battery_soc_loader=None, battery_power_kw=battery_power_kw
     )
@@ -448,3 +451,247 @@ def build_flow_response(
         "flow_point_roles": flow_point_roles,
         "consumer_statistics": consumer_statistics,
     }
+
+
+_DIRECT_FLOW_SENSOR_NAMES = (
+    "PV1 Power",
+    "PV2 Power",
+    "Battery SOC",
+    "Battery Power",
+    "Total Grid Power",
+    "Total Load Power",
+)
+
+
+def _format_direct_kw(value: Optional[float]) -> str:
+    """kW für die vier Stromfluss-Kacheln, in derselben Genauigkeit wie die Direktlesung."""
+    if value is None:
+        return "n/a"
+    rounded = round(float(value), 3)
+    if rounded == 0:
+        return "0"
+    text = f"{rounded:.3f}".rstrip("0").rstrip(".")
+    if text in ("", "-0"):
+        return "0"
+    return text
+
+
+def _direct_sensor_number(row: Optional[Dict[str, Any]]) -> Optional[float]:
+    if not isinstance(row, dict) or row.get("value") in (None, ""):
+        return None
+    try:
+        return float(row["value"])
+    except (TypeError, ValueError):
+        return None
+
+
+def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """PV, Netz, Wohnhaus und Batterie aus der direkten Sensorliste.
+
+    Dieselbe Liste wie GET /api/energie/datenquelle, Feld sensors.
+    Batterie- und Netzvorzeichen folgen den Steuerkarten: Batterie ist
+    negierte Watt/1000, Netz ist Watt/1000. PV ist PV1+PV2, Wohnhaus ist
+    Total Load Power. Home Assistant und der HA-Cache werden nicht gelesen.
+    """
+    if sample is None:
+        try:
+            from bms_handoff import last_direct
+
+            sample = last_direct()
+        except Exception:
+            return None
+    if not isinstance(sample, dict):
+        return None
+    sensors = sample.get("sensors")
+    if not isinstance(sensors, list) or not sensors:
+        return None
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for row in sensors:
+        if isinstance(row, dict) and row.get("name"):
+            by_name[str(row["name"])] = row
+    if not any(name in by_name for name in _DIRECT_FLOW_SENSOR_NAMES):
+        return None
+
+    source = "Solarman direkt"
+    for name in _DIRECT_FLOW_SENSOR_NAMES:
+        row = by_name.get(name)
+        if isinstance(row, dict) and row.get("source"):
+            source = str(row["source"])
+            break
+
+    pv1 = _direct_sensor_number(by_name.get("PV1 Power"))
+    pv2 = _direct_sensor_number(by_name.get("PV2 Power"))
+    if pv1 is None or pv2 is None:
+        pv_kw = None
+    else:
+        pv_kw = (pv1 + pv2) / 1000.0
+    grid_w = _direct_sensor_number(by_name.get("Total Grid Power"))
+    load_w = _direct_sensor_number(by_name.get("Total Load Power"))
+    soc = _direct_sensor_number(by_name.get("Battery SOC"))
+    battery_w = _direct_sensor_number(by_name.get("Battery Power"))
+    grid_kw = None if grid_w is None else grid_w / 1000.0
+    haus_kw = None if load_w is None else load_w / 1000.0
+    # Steuerkarte Batterie: negierte Watt/1000. Die Kachel zeigte bisher
+    # denselben HA-Wert (relativ zum Register bereits negiert).
+    battery_kw = None if battery_w is None else -battery_w / 1000.0
+    if battery_kw is None or abs(battery_kw) < 0.0005:
+        battery_mode = "idle"
+        battery_display = None if battery_kw is None else 0.0
+    elif battery_kw < 0:
+        battery_mode = "discharging"
+        battery_display = round(battery_kw, 3)
+    else:
+        battery_mode = "charging"
+        battery_display = round(battery_kw, 3)
+
+    return {
+        "source": source,
+        "pv": _format_direct_kw(pv_kw),
+        "grid": _format_direct_kw(grid_kw),
+        "haus": _format_direct_kw(haus_kw),
+        "battery_soc": None if soc is None else _format_soc(soc),
+        "battery_power_kw": None if battery_kw is None else round(battery_kw, 3),
+        "battery_mode": battery_mode,
+        "battery_display_kw": battery_display,
+        "sensors": {
+            "pv": ["PV1 Power", "PV2 Power"],
+            "battery_soc": "Battery SOC",
+            "battery_power": "Battery Power",
+            "grid": "Total Grid Power",
+            "haus": "Total Load Power",
+        },
+    }
+
+
+def _direct_kw_number(text: Any) -> Optional[float]:
+    if text in (None, "", "n/a"):
+        return None
+    try:
+        return float(str(text).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def direct_role_numbers(sample: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Dieselben vier Direktwerte wie die Stromfluss-Kacheln, in kW bzw. Prozent.
+
+    Erzeugung ist PV1+PV2, Netz ist Total Grid Power, Verbraucher ist
+    Total Load Power, Speicher ist die Batterieleistung mit dem Kachelvorzeichen.
+    Ein gewählter Name, der wie eine Home-Assistant-Entität gespeichert ist,
+    wird hier nicht im HA-Snapshot gesucht.
+    """
+    bound = direct_flow_tile_binding(sample)
+    if not bound:
+        return None
+    return {
+        "source": bound.get("source") or "Solarman direkt",
+        "pv_kw": _direct_kw_number(bound.get("pv")),
+        "grid_kw": _direct_kw_number(bound.get("grid")),
+        "house_kw": _direct_kw_number(bound.get("haus")),
+        "battery_kw": bound.get("battery_power_kw"),
+        "soc_percent": _direct_kw_number(bound.get("battery_soc")),
+    }
+
+
+def apply_direct_role_alignment(
+    flow: Dict[str, Any], sample: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Setzt die vier Rollensummen auf die Kachelwerte der direkten Lesung.
+
+    Fehlende Einzelwerte bleiben aus. Sie werden nicht als 0 eingesetzt.
+    """
+    numbers = direct_role_numbers(sample)
+    if not numbers:
+        return flow
+    sums = flow.get("role_sums")
+    if not isinstance(sums, dict):
+        from flow_roles import empty_role_sums
+
+        sums = empty_role_sums()
+    else:
+        sums = dict(sums)
+    role_values = (
+        ("erzeugung", numbers.get("pv_kw")),
+        ("netz", numbers.get("grid_kw")),
+        ("verbraucher", numbers.get("house_kw")),
+        ("speicher", numbers.get("battery_kw")),
+    )
+    for role, value in role_values:
+        if value is None:
+            continue
+        sums[role] = round(float(value), 3)
+    flow["role_sums"] = sums
+
+    point_values = {
+        "pv": numbers.get("pv_kw"),
+        "kelag": numbers.get("grid_kw"),
+        "wohnhaus": numbers.get("house_kw"),
+        "battery": numbers.get("battery_kw"),
+    }
+    details = flow.get("role_details") if isinstance(flow.get("role_details"), list) else []
+    seen = set()
+    updated: List[Dict[str, Any]] = []
+    for item in details:
+        if not isinstance(item, dict):
+            updated.append(item)
+            continue
+        point = item.get("point")
+        if point not in point_values:
+            updated.append(item)
+            continue
+        seen.add(point)
+        value = point_values[point]
+        if value is None:
+            continue
+        replaced = dict(item)
+        replaced["kw"] = round(float(value), 3)
+        updated.append(replaced)
+    defaults = {
+        "pv": "erzeugung",
+        "kelag": "netz",
+        "wohnhaus": "verbraucher",
+        "battery": "speicher",
+    }
+    for point, value in point_values.items():
+        if point in seen or value is None:
+            continue
+        updated.append({"point": point, "role": defaults[point], "kw": round(float(value), 3)})
+    flow["role_details"] = updated
+
+    if numbers.get("pv_kw") is not None:
+        flow["pv"] = _format_direct_kw(numbers["pv_kw"])
+        flow["erzeugung_gesamt"] = _format_direct_kw(numbers["pv_kw"])
+    if numbers.get("grid_kw") is not None:
+        flow["grid"] = _format_direct_kw(numbers["grid_kw"])
+    if numbers.get("house_kw") is not None:
+        flow["haus"] = _format_direct_kw(numbers["house_kw"])
+        flow["verbrauch_gesamt"] = _format_direct_kw(numbers["house_kw"])
+    if numbers.get("soc_percent") is not None:
+        flow["battery_soc"] = _format_soc(numbers["soc_percent"])
+    if numbers.get("battery_kw") is not None:
+        flow["battery_power_kw"] = numbers["battery_kw"]
+    return flow
+
+
+def apply_direct_flow_tiles(flow: Dict[str, Any], sample: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Überschreibt nur die vier Kachelwerte. Rollensummen bleiben unberührt."""
+    bound = direct_flow_tile_binding(sample)
+    if not bound:
+        flow["pv"] = "n/a"
+        flow["grid"] = "n/a"
+        flow["haus"] = "n/a"
+        flow["battery_soc"] = None
+        flow["battery_mode"] = "idle"
+        flow["battery_display_kw"] = None
+        flow["battery_power_kw"] = None
+        flow["node_source"] = None
+        return flow
+    flow["pv"] = bound["pv"]
+    flow["grid"] = bound["grid"]
+    flow["haus"] = bound["haus"]
+    flow["battery_soc"] = bound["battery_soc"]
+    flow["battery_mode"] = bound["battery_mode"]
+    flow["battery_display_kw"] = bound["battery_display_kw"]
+    flow["battery_power_kw"] = bound["battery_power_kw"]
+    flow["node_source"] = bound["source"]
+    return flow

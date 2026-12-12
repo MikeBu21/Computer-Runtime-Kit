@@ -99,7 +99,8 @@ class ControlLoggerReadTests(unittest.TestCase):
             "role_sums": {"verbraucher": 2.4},
         }
         with mock.patch("miner_flow_data.build_flow_response", return_value=flow) as build:
-            self.assertEqual(bms_seite._configured_house_kw(), 2.4)
+            with mock.patch("bms_handoff.direct_is_fresh", return_value=False):
+                self.assertEqual(bms_seite._configured_house_kw(), 2.4)
         build.assert_called_once()
 
     def test_extra_inverter_flow_does_not_read_modbus(self):

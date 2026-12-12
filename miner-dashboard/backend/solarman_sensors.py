@@ -1,0 +1,147 @@
+# -*- coding: utf-8 -*-
+"""Ausgabewerte des Deye-Profils. Dieselben Namen und Register wie die Solarman-Sensoren."""
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import yaml
+
+PROFILE_CANDIDATES = (
+    Path("/home/piminer/homeassistant/config/custom_components/solarman/inverter_definitions/deye_sg04lp3.yaml"),
+    Path(__file__).resolve().parents[2] / "homeassistant/config/custom_components/solarman/inverter_definitions/deye_sg04lp3.yaml",
+)
+
+# Dieselben Blöcke wie im Profil, ohne den Einstellbereich ab 0x0003 in einem Rutsch.
+# Die kurzen Blöcke am Anfang sind nur Seriennummer und Versionsnummern.
+SENSOR_SPANS: Tuple[Tuple[int, int], ...] = (
+    (0x0003, 5),
+    (0x000D, 1),
+    (0x0011, 1),
+    (0x0202, 0x022E - 0x0202 + 1),
+    (0x024A, 0x024F - 0x024A + 1),
+    (0x0256, 0x027C - 0x0256 + 1),
+    (0x0284, 0x028D - 0x0284 + 1),
+    (0x02A0, 0x02A7 - 0x02A0 + 1),
+)
+
+SOURCE = "Solarman direkt"
+
+
+def profile_path() -> Optional[Path]:
+    for path in PROFILE_CANDIDATES:
+        if path.is_file():
+            return path
+    return None
+
+
+@lru_cache(maxsize=1)
+def sensor_catalog() -> Tuple[Dict[str, Any], ...]:
+    path = profile_path()
+    if path is None:
+        return ()
+    profile = yaml.safe_load(path.read_text(encoding="utf-8"))
+    catalog: List[Dict[str, Any]] = []
+    for group in profile.get("parameters") or []:
+        group_name = str(group.get("group") or "")
+        for item in group.get("items") or []:
+            if not isinstance(item, dict) or "registers" not in item:
+                continue
+            registers = tuple(int(reg) for reg in item["registers"])
+            catalog.append(
+                {
+                    "name": str(item.get("name") or ""),
+                    "group": group_name,
+                    "unit": str(item.get("uom") or ""),
+                    "rule": int(item.get("rule") or 0),
+                    "scale": float(item.get("scale") or 1),
+                    "registers": registers,
+                    "validation": item.get("validation") if isinstance(item.get("validation"), dict) else {},
+                }
+            )
+    return tuple(catalog)
+
+
+def _join(words: Dict[int, int], registers: Tuple[int, ...], signed: bool) -> Optional[int]:
+    value = 0
+    shift = 0
+    for register in registers:
+        raw = words.get(register)
+        if raw is None:
+            return None
+        value += (int(raw) & 0xFFFF) << shift
+        shift += 16
+    if not signed:
+        return value
+    bits = 16 * len(registers)
+    if value >= (1 << (bits - 1)):
+        value -= 1 << bits
+    return value
+
+
+def _ascii(words: Dict[int, int], registers: Tuple[int, ...]) -> Optional[str]:
+    text = ""
+    for register in registers:
+        raw = words.get(register)
+        if raw is None:
+            return None
+        word = int(raw) & 0xFFFF
+        text += chr((word >> 8) & 0xFF) + chr(word & 0xFF)
+    return text.strip("\x00 ").strip()
+
+
+def _number(value: float) -> float | int:
+    rounded = round(float(value), 3)
+    if rounded == int(rounded):
+        return int(rounded)
+    return rounded
+
+
+def _within(value: float, validation: Dict[str, Any]) -> bool:
+    low = validation.get("min")
+    high = validation.get("max")
+    if low is not None and value < float(low):
+        return False
+    if high is not None and value > float(high):
+        return False
+    return True
+
+
+def decode_sensors(words: Dict[int, int]) -> List[Dict[str, Any]]:
+    """Jeden Profilsensor mit Zahl, Einheit und Quelle. Fehlende Register bleiben leer."""
+    rows: List[Dict[str, Any]] = []
+    for item in sensor_catalog():
+        registers = item["registers"]
+        rule = item["rule"]
+        value: Any = None
+        if rule in (1, 3):
+            raw = _join(words, registers, signed=False)
+            value = None if raw is None else _number(raw * item["scale"])
+        elif rule in (2, 4):
+            raw = _join(words, registers, signed=True)
+            value = None if raw is None else _number(raw * item["scale"])
+        elif rule == 5:
+            value = _ascii(words, registers)
+        elif rule == 6:
+            parts = []
+            missing = False
+            for register in registers:
+                raw = words.get(register)
+                if raw is None:
+                    missing = True
+                    break
+                parts.append(hex(int(raw) & 0xFFFF))
+            value = None if missing else " ".join(parts)
+        if isinstance(value, (int, float)) and not _within(float(value), item["validation"]):
+            value = None
+        rows.append(
+            {
+                "name": item["name"],
+                "group": item["group"],
+                "value": value,
+                "unit": item["unit"],
+                "source": SOURCE,
+            }
+        )
+    return rows

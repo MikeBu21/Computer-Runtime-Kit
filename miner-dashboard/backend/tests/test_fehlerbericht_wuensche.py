@@ -66,6 +66,15 @@ class WishesOutboxTests(unittest.TestCase):
                 "Schaltfläche größer",
             )
 
+    def test_wishes_telegram_is_its_own_message(self):
+        sender = _sender()
+        text = sender.format_wishes_message("Alm", "abc123", "Schaltfläche größer")
+        self.assertIn("Änderungswunsch an der Steuerung", text)
+        self.assertIn("Steuerungsname: Alm", text)
+        self.assertIn("Seriennummer: abc123", text)
+        self.assertIn("Schaltfläche größer", text)
+        self.assertNotIn("Fehlerbericht", text.splitlines()[0])
+
 
 if __name__ == "__main__":
     unittest.main()

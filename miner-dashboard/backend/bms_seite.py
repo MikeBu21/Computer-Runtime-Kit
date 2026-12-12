@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import secrets
 import socket
 import struct
 import threading
@@ -86,7 +87,7 @@ CONTROL_SAMPLE_SEC = 3
 INVERTER_LIST: List[Dict[str, Any]] = [
     {
         "id": "deye_hybrid",
-        "label": "Deye Hybrid Niedervolt",
+        "label": "DE Hybrid 1,5 Volt Wechselrichter 12 kW",
         "detail": "mein DE",
         "register": 0x00CE,
         "register_name": "Zero Export power",
@@ -261,6 +262,10 @@ INVERTER_LIST: List[Dict[str, Any]] = [
 
 INVERTERS = {item["id"]: item for item in INVERTER_LIST}
 DEFAULT_INVERTER = "deye_hybrid"
+DE_INVERTER_ID = "deye_hybrid"
+DE_INVERTER_LABEL = "DE Hybrid 1,5 Volt Wechselrichter 12 kW"
+DE_LOOKUP_FILE = "deye_hybrid.yaml"
+_ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 _lock = threading.Lock()
 # Eine Solarman-Verbindung zur Zeit. Seite, Schreiber und Neulesen teilen sich
@@ -268,6 +273,8 @@ _lock = threading.Lock()
 _logger_io = threading.RLock()
 _last_write: Dict[str, Any] = {"at": 0.0, "signature": None, "result": None}
 _writer_started = False
+_writer_thread: Optional[threading.Thread] = None
+_read_supervisor_started = False
 # Einmal lösen, nachdem wirklich ein Zukauf geschrieben wurde. Steht in den Einstellungen,
 # damit ein Neustart den offenen Löschvorgang nicht vergisst.
 _needs_release = False
@@ -441,6 +448,12 @@ def inverter_choices(selected: str = "") -> List[Dict[str, Any]]:
     return rows
 
 
+def bms_type_choices(selected: str = "") -> List[Dict[str, Any]]:
+    """Typwahl auf der BMS-Seite. Aktuell nur der DE-Wechselrichter."""
+    del selected
+    return [{"id": DE_INVERTER_ID, "label": DE_INVERTER_LABEL, "selected": True}]
+
+
 def _register_text(item: Dict[str, Any]) -> str:
     register = item.get("register")
     if register is None:
@@ -497,6 +510,8 @@ def default_settings() -> Dict[str, Any]:
         "program_charging": [],
         "program_time": [],
         "soc_stop": False,
+        "surplus_charge_hold": False,
+        "surplus_charge_kw": 0.0,
     }
 
 
@@ -923,6 +938,108 @@ def _atomic_json_write(path: Path, payload: Dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def _new_ha_entry_id() -> str:
+    """ULID, wie Home Assistant Config-Entry-IDs erwartet."""
+    millis = int(time.time() * 1000) & ((1 << 48) - 1)
+    randomness = secrets.randbits(80)
+    chars: List[str] = []
+    for shift in range(45, -1, -5):
+        chars.append(_ULID_ALPHABET[(millis >> shift) & 31])
+    for shift in range(75, -1, -5):
+        chars.append(_ULID_ALPHABET[(randomness >> shift) & 31])
+    return "".join(chars)
+
+
+def _entry_serial(entry: Dict[str, Any]) -> int:
+    blob = _entry_blob(entry)
+    for key in ("serial", "inverter_serial", "sn"):
+        try:
+            number = int(blob.get(key) or 0)
+        except (TypeError, ValueError):
+            number = 0
+        if number:
+            return number
+    return 0
+
+
+def _blank_config_entries() -> Dict[str, Any]:
+    return {
+        "version": 1,
+        "minor_version": 5,
+        "key": "core.config_entries",
+        "data": {"entries": []},
+    }
+
+
+def _ha_entry_ids_for_serial(serial: int) -> List[str]:
+    """Config-Entry-IDs, deren Gerät diese Logger-Seriennummer trägt."""
+    try:
+        serial_num = int(serial or 0)
+    except (TypeError, ValueError):
+        serial_num = 0
+    if not serial_num:
+        return []
+    path = _ha_device_registry_path()
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    devices = raw.get("data", {}).get("devices") if isinstance(raw, dict) else None
+    if not isinstance(devices, list):
+        return []
+    needle = str(serial_num)
+    out: List[str] = []
+    for device in devices:
+        if not isinstance(device, dict):
+            continue
+        identifiers = device.get("identifiers") or []
+        serial_hit = str(device.get("serial_number") or "") == needle or any(
+            isinstance(item, list) and len(item) > 1 and item[0] == "solarman" and str(item[1]) == needle
+            for item in identifiers
+        )
+        if not serial_hit:
+            continue
+        for entry_id in device.get("config_entries") or []:
+            text = str(entry_id or "").strip()
+            if text and text not in out:
+                out.append(text)
+    return out
+
+
+def _solarman_config_entry(host: str, serial: int, lookup_file: str = DE_LOOKUP_FILE) -> Dict[str, Any]:
+    now = datetime.now(ZoneInfo("UTC")).isoformat()
+    return {
+        "created_at": now,
+        "data": {
+            "host": host,
+            "inverter_mb_slaveid": 1,
+            "lookup_file": lookup_file,
+            "port": 8899,
+            "serial": int(serial),
+        },
+        "disabled_by": None,
+        "discovery_keys": {},
+        "domain": "solarman",
+        "entry_id": _new_ha_entry_id(),
+        "minor_version": 0,
+        "modified_at": now,
+        "options": {
+            "host": host,
+            "lookup_file": lookup_file,
+            "port": 8899,
+        },
+        "pref_disable_new_entities": False,
+        "pref_disable_polling": False,
+        "source": "user",
+        "subentries": [],
+        "title": DE_INVERTER_LABEL,
+        "unique_id": None,
+        "version": 2,
+    }
+
+
 def _ha_entry_ids_for_mac(mac: str) -> List[str]:
     """Config-Entry-IDs aus der Geräte-Registry, die zu dieser Logger-MAC gehören."""
     mac_text = _format_mac(mac)
@@ -977,75 +1094,63 @@ def sync_logger_to_ha(ip: str, mac: str, serial: int = 0) -> Dict[str, Any]:
 
     config_path = _ha_config_entries_path()
     device_path = _ha_device_registry_path()
-    mac_entry_ids = set(_ha_entry_ids_for_mac(mac_text))
+    serial_entry_ids = set(_ha_entry_ids_for_serial(serial_num))
     touched_entries: List[str] = []
     matched_entries = 0
+    created_entry = False
 
     if config_path.is_file():
         try:
             raw = json.loads(config_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             raw = None
-        entries = raw.get("data", {}).get("entries") if isinstance(raw, dict) else None
-        if isinstance(entries, list):
-            changed = False
-            for entry in entries:
-                if not isinstance(entry, dict) or entry.get("domain") != "solarman":
-                    continue
-                entry_id = str(entry.get("entry_id") or "")
-                blob = _entry_blob(entry)
-                old_host = _host(blob.get("host") or blob.get("ip") or blob.get("inverter_host") or entry.get("title"))
-                try:
-                    old_serial = int(blob.get("serial") or 0)
-                except (TypeError, ValueError):
-                    old_serial = 0
-                match = (
-                    entry_id in mac_entry_ids
-                    or (old_host and old_host == host)
-                    or (serial_num and old_serial and old_serial == serial_num)
-                )
-                # Fallback: genau ein Solarman-Eintrag mit Host → dem zuordnen
-                if not match and not mac_entry_ids and old_host and not touched_entries:
-                    solarman_with_host = [
-                        item for item in entries
-                        if isinstance(item, dict)
-                        and item.get("domain") == "solarman"
-                        and _host(_entry_blob(item).get("host") or item.get("title"))
-                    ]
-                    if len(solarman_with_host) == 1 and solarman_with_host[0] is entry:
-                        match = True
-                if not match:
-                    continue
-                matched_entries += 1
-                data = entry.setdefault("data", {})
-                options = entry.setdefault("options", {})
-                if not isinstance(data, dict):
-                    entry["data"] = {}
-                    data = entry["data"]
-                if not isinstance(options, dict):
-                    entry["options"] = {}
-                    options = entry["options"]
-                if data.get("host") != host:
-                    data["host"] = host
-                    changed = True
-                if options.get("host") != host:
-                    options["host"] = host
-                    changed = True
-                if entry.get("title") in ("", None, old_host) or str(entry.get("title") or "").startswith("192.168."):
-                    if entry.get("title") != host:
-                        entry["title"] = host
-                        changed = True
-                if serial_num and data.get("serial") != serial_num:
-                    data["serial"] = serial_num
-                    changed = True
-                if data.get("port") in (None, "", 0):
-                    data["port"] = 8899
-                    changed = True
-                touched_entries.append(entry_id)
-            if changed:
-                _atomic_json_write(config_path, raw)
-                result["config_updated"] = True
-            result["matched_entries"] = matched_entries
+    else:
+        raw = _blank_config_entries()
+    entries = raw.get("data", {}).get("entries") if isinstance(raw, dict) else None
+    if isinstance(raw, dict) and isinstance(entries, list):
+        changed = False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("domain") != "solarman":
+                continue
+            entry_id = str(entry.get("entry_id") or "")
+            old_serial = _entry_serial(entry)
+            match = bool(serial_num) and (
+                entry_id in serial_entry_ids or (old_serial and old_serial == serial_num)
+            )
+            if not match:
+                continue
+            matched_entries += 1
+            data = entry.setdefault("data", {})
+            options = entry.setdefault("options", {})
+            if not isinstance(data, dict):
+                entry["data"] = {}
+                data = entry["data"]
+            if not isinstance(options, dict):
+                entry["options"] = {}
+                options = entry["options"]
+            if data.get("host") != host:
+                data["host"] = host
+                changed = True
+            if options.get("host") != host:
+                options["host"] = host
+                changed = True
+            if serial_num and data.get("serial") != serial_num:
+                data["serial"] = serial_num
+                changed = True
+            if data.get("port") in (None, "", 0):
+                data["port"] = 8899
+                changed = True
+            touched_entries.append(entry_id)
+        if matched_entries < 1 and serial_num:
+            entries.append(_solarman_config_entry(host, serial_num))
+            matched_entries = 1
+            created_entry = True
+            changed = True
+        if changed:
+            _atomic_json_write(config_path, raw)
+            result["config_updated"] = True
+        result["matched_entries"] = matched_entries
+        result["created"] = created_entry
 
     if device_path.is_file():
         try:
@@ -1125,11 +1230,13 @@ def sync_logger_to_ha(ip: str, mac: str, serial: int = 0) -> Dict[str, Any]:
     result["matched_entries"] = matched_entries
     if matched_entries < 1:
         result["ok"] = False
-        result["message"] = "Home Assistant: kein passender Solarman-Eintrag für diese IP."
+        result["message"] = "Home Assistant: Seriennummer fehlt, Solarman-Eintrag nicht angelegt."
         return result
     result["ok"] = True
     parts = []
-    if result["config_updated"]:
+    if result.get("created"):
+        parts.append("Eintrag angelegt")
+    elif result["config_updated"]:
         parts.append("HA-Config")
     if result["device_updated"]:
         parts.append("Geräte-Registry")
@@ -1140,6 +1247,141 @@ def sync_logger_to_ha(ip: str, mac: str, serial: int = 0) -> Dict[str, Any]:
         if parts
         else "Home Assistant war schon aktuell."
     )
+    return result
+
+
+def _entry_host(entry: Dict[str, Any]) -> str:
+    blob = _entry_blob(entry)
+    return _host(blob.get("host") or blob.get("ip") or blob.get("inverter_host"))
+
+
+def _replace_device_serial(device: Dict[str, Any], old_serial: int, new_serial: int) -> bool:
+    """Alte Solarman-Seriennummer am Gerät durch die Logger-Nummer ersetzen."""
+    changed = False
+    if str(device.get("serial_number") or "") == str(old_serial):
+        device["serial_number"] = str(new_serial)
+        changed = True
+    identifiers = device.get("identifiers")
+    if not isinstance(identifiers, list):
+        return changed
+    new_id = ["solarman", str(new_serial)]
+    rewritten: List[Any] = []
+    replaced = False
+    for item in identifiers:
+        if (
+            isinstance(item, list)
+            and len(item) > 1
+            and item[0] == "solarman"
+            and str(item[1]) == str(old_serial)
+        ):
+            if new_id not in rewritten:
+                rewritten.append(new_id)
+            replaced = True
+            changed = True
+            continue
+        rewritten.append(item)
+    if replaced:
+        device["identifiers"] = rewritten
+    return changed
+
+
+def adopt_stale_solarman_serials() -> Dict[str, Any]:
+    """Bestehende Solarman-Einträge auf die Seriennummer aus _serial_for_logger setzen.
+
+    Legt keine Einträge an. Home Assistant wird nicht abgeschaltet; nach einer
+    Änderung lädt derselbe Neustart wie beim bisherigen Abgleich die Config neu.
+    """
+    result: Dict[str, Any] = {
+        "done": False,
+        "changed": False,
+        "updated": [],
+        "ha_restarted": False,
+        "message": "",
+    }
+    config_path = _ha_config_entries_path()
+    if not config_path.is_file():
+        result["message"] = "Home-Assistant-Config fehlt."
+        return result
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        result["message"] = f"Home-Assistant-Config nicht lesbar ({exc})."
+        return result
+    entries = raw.get("data", {}).get("entries") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or not isinstance(entries, list):
+        result["message"] = "Home-Assistant-Config ohne Einträge."
+        return result
+
+    settings = load_settings()
+    pending: List[tuple] = []
+    unresolved = False
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("domain") != "solarman":
+            continue
+        old_serial = _entry_serial(entry)
+        if not old_serial:
+            continue
+        host = _entry_host(entry)
+        if not host:
+            unresolved = True
+            continue
+        correct = _serial_for_logger(host, 0, settings, refresh=True)
+        if not correct:
+            unresolved = True
+            continue
+        if int(correct) == int(old_serial):
+            continue
+        pending.append((entry, host, int(old_serial), int(correct)))
+
+    if pending:
+        device_path = _ha_device_registry_path()
+        devices = None
+        device_raw = None
+        if device_path.is_file():
+            try:
+                device_raw = json.loads(device_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                device_raw = None
+            if isinstance(device_raw, dict):
+                devices = device_raw.get("data", {}).get("devices")
+        device_changed = False
+        for entry, host, old_serial, correct in pending:
+            data = entry.get("data")
+            if not isinstance(data, dict):
+                entry["data"] = {}
+                data = entry["data"]
+            data["serial"] = correct
+            options = entry.get("options")
+            if isinstance(options, dict) and "serial" in options:
+                options["serial"] = correct
+            entry_id = str(entry.get("entry_id") or "")
+            if isinstance(devices, list) and entry_id:
+                for device in devices:
+                    if not isinstance(device, dict):
+                        continue
+                    linked = entry_id in [str(item) for item in (device.get("config_entries") or [])]
+                    if linked and _replace_device_serial(device, old_serial, correct):
+                        device_changed = True
+            result["updated"].append(
+                {"entry_id": entry_id, "host": host, "old_serial": old_serial, "serial": correct}
+            )
+        _atomic_json_write(config_path, raw)
+        if device_changed and isinstance(device_raw, dict):
+            _atomic_json_write(device_path, device_raw)
+        result["changed"] = True
+        result["ha_restarted"] = _restart_home_assistant()
+        shown = ", ".join(
+            f"{item['old_serial']} → {item['serial']} ({item['host']})" for item in result["updated"]
+        )
+        result["message"] = f"Solarman-Seriennummer übernommen: {shown}."
+
+    result["done"] = not unresolved
+    if not result["message"]:
+        result["message"] = (
+            "Solarman-Seriennummer noch nicht vom Logger lesbar."
+            if unresolved
+            else "Solarman-Seriennummern stimmen schon."
+        )
     return result
 
 
@@ -1395,6 +1637,105 @@ def scan_inverters() -> Dict[str, Any]:
             f"{len(annotated)} Logger gefunden."
             if annotated
             else "Kein Solarman-Logger im Netz gefunden."
+        ),
+    }
+
+
+def _usable_discovered_loggers(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Discovery-Antworten mit IP, MAC und Seriennummer."""
+    usable: List[Dict[str, Any]] = []
+    for item in items:
+        ip = _host(item.get("ip"))
+        mac = _format_mac(item.get("mac"))
+        try:
+            serial = int(item.get("serial") or 0)
+        except (TypeError, ValueError):
+            serial = 0
+        if ip and mac and serial:
+            usable.append({"ip": ip, "mac": mac, "serial": serial, "port": 8899})
+    return usable
+
+
+def scan_network_for_inverter(inverter_id: str = "") -> Dict[str, Any]:
+    """Netz nach einem DE-Wechselrichter absuchen und IP, MAC und Seriennummer speichern."""
+    chosen = str(inverter_id or DE_INVERTER_ID).strip() or DE_INVERTER_ID
+    if chosen not in INVERTERS or _family(chosen) != "deye":
+        return {
+            "ok": False,
+            "found": [],
+            "message": "Dieser Wechselrichtertyp kann noch nicht gescannt werden.",
+        }
+    try:
+        found = _usable_discovered_loggers(discover_loggers())
+    except OSError as exc:
+        return {"ok": False, "found": [], "message": f"Netzwerksuche fehlgeschlagen ({exc})."}
+    settings = load_settings()
+    try:
+        known_serial = int(settings.get("logger_serial") or 0)
+    except (TypeError, ValueError):
+        known_serial = 0
+    picked: Optional[Dict[str, Any]] = None
+    if len(found) == 1:
+        picked = found[0]
+    elif known_serial:
+        hits = [item for item in found if item["serial"] == known_serial]
+        if len(hits) == 1:
+            picked = hits[0]
+    if picked is None:
+        if not found:
+            return {"ok": False, "found": [], "message": "Kein DE-Wechselrichter im Netz gefunden."}
+        return {
+            "ok": False,
+            "found": found,
+            "message": (
+                f"{len(found)} Wechselrichter gefunden, keine eindeutige Seriennummer. "
+                "Es wurde nichts gespeichert."
+            ),
+        }
+    now = datetime.now(TZ).isoformat(timespec="seconds")
+    settings["inverter"] = DE_INVERTER_ID
+    tracked = list(settings.get("tracked_inverters") or [])
+    if not any(item.get("control") for item in tracked):
+        tracked.append({
+            "id": "control",
+            "name": DE_INVERTER_LABEL,
+            "mac": picked["mac"],
+            "serial": picked["serial"],
+            "ip": picked["ip"],
+            "port": 8899,
+            "unit": 1,
+            "role": "erzeugung",
+            "control": True,
+            "flow_field_id": "",
+            "tracked_at": now,
+            "pv_kw": None,
+        })
+        settings["tracked_inverters"] = tracked
+    _sync_control_logger(settings, picked["ip"], picked["mac"], picked["serial"], now)
+    settings["logger_last_known_ip"] = picked["ip"]
+    if int(settings.get("modbus_port") or 0) in (0, 502):
+        settings["modbus_port"] = 8899
+    try:
+        _persist_settings(settings)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "found": found,
+            "ip": picked["ip"],
+            "mac": picked["mac"],
+            "serial": picked["serial"],
+            "message": f"Wechselrichter gefunden, Speichern fehlgeschlagen ({exc}).",
+        }
+    return {
+        "ok": True,
+        "ip": picked["ip"],
+        "mac": picked["mac"],
+        "serial": picked["serial"],
+        "inverter": DE_INVERTER_ID,
+        "found": found,
+        "message": (
+            f"DE-Wechselrichter gespeichert. "
+            f"IP {picked['ip']} · MAC {picked['mac']} · Seriennummer {picked['serial']}."
         ),
     }
 
@@ -1691,21 +2032,44 @@ def _sync_control_logger(
 
 
 def refresh_tracked_inverters() -> Dict[str, Any]:
-    """Jede gespeicherte MAC neu suchen und die IP nachziehen. Keine neuen HA-Einträge."""
+    """Gespeicherte Seriennummer neu suchen und die IP nachziehen."""
     settings = load_settings()
-    found = {item["mac"]: item for item in discover_loggers(timeout=2.0)}
+    found_by_mac: Dict[str, Dict[str, Any]] = {}
+    found_by_serial: Dict[int, Dict[str, Any]] = {}
+    for raw in discover_loggers(timeout=2.0):
+        mac = _format_mac(raw.get("mac"))
+        if not mac:
+            continue
+        record = dict(raw)
+        record["mac"] = mac
+        found_by_mac[mac] = record
+        try:
+            serial = int(raw.get("serial") or 0)
+        except (TypeError, ValueError):
+            serial = 0
+        if serial:
+            found_by_serial[serial] = record
     changed_control = False
     missing: List[str] = []
     previous_control_ip = ""
     now = datetime.now(TZ).isoformat(timespec="seconds")
     for item in settings.get("tracked_inverters") or []:
-        match = found.get(item["mac"])
+        try:
+            wanted_serial = int(item.get("serial") or 0)
+        except (TypeError, ValueError):
+            wanted_serial = 0
+        match = found_by_serial.get(wanted_serial) if wanted_serial else None
+        if not match:
+            match = found_by_mac.get(_format_mac(item.get("mac")))
         if not match:
             match = discover_logger(item.get("ip") or "", mac=item["mac"], timeout=1.0)
         if not match:
             # Nicht gefunden: alte IP behalten und nicht als frisch getrackt markieren.
             missing.append(str(item.get("mac") or ""))
             continue
+        matched_mac = _format_mac(match.get("mac")) or _format_mac(item.get("mac"))
+        if matched_mac:
+            item["mac"] = matched_mac
         if match["ip"] and match["ip"] != item.get("ip"):
             if item.get("control"):
                 previous_control_ip = str(item.get("ip") or "")
@@ -2057,6 +2421,8 @@ def _persist_settings(data: Dict[str, Any]) -> None:
         "program_charging": list(data.get("program_charging") or []),
         "program_time": list(data.get("program_time") or []),
         "soc_stop": bool(data.get("soc_stop")),
+        "surplus_charge_hold": bool(data.get("surplus_charge_hold")),
+        "surplus_charge_kw": data.get("surplus_charge_kw") or 0.0,
     }
     _write_settings_file(stored)
 
@@ -2133,6 +2499,24 @@ def _auto_peak_kw(data: Dict[str, Any]) -> float:
     return round(_idle_peak_w(data) / 1000.0, 2)
 
 
+def save_logger_serial(raw: Any) -> Dict[str, Any]:
+    """Seriennummer für den Solarman-Rahmen speichern. Ein Logger-Passwort gibt es hier nicht."""
+    try:
+        serial = int(str(raw).strip() or 0)
+    except (TypeError, ValueError):
+        return {"ok": False, "message": "Seriennummer ist keine Zahl."}
+    if serial < 0:
+        return {"ok": False, "message": "Seriennummer ist keine Zahl."}
+    data = load_settings()
+    data["logger_serial"] = serial
+    for item in data.get("tracked_inverters") or []:
+        if item.get("control"):
+            item["serial"] = serial
+            break
+    _persist_settings(data)
+    return {"ok": True, "serial": serial, "message": "Seriennummer gespeichert."}
+
+
 def load_settings() -> Dict[str, Any]:
     data = default_settings()
     data.update(_load_settings_raw())
@@ -2190,6 +2574,8 @@ def load_settings() -> Dict[str, Any]:
     except (TypeError, ValueError):
         data["install_captured_serial"] = 0
     data["soc_stop"] = bool(data.get("soc_stop"))
+    data["surplus_charge_hold"] = bool(data.get("surplus_charge_hold"))
+    data["surplus_charge_kw"] = _kw(data.get("surplus_charge_kw"), 0.0)
     for key, highest in (
         ("program_soc", 100),
         ("program_power", 65535),
@@ -2253,6 +2639,10 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
             _manual_write_hold = False
     if "soc_stop" in updates:
         data["soc_stop"] = bool(updates["soc_stop"])
+    if "surplus_charge_hold" in updates:
+        data["surplus_charge_hold"] = bool(updates["surplus_charge_hold"])
+    if "surplus_charge_kw" in updates:
+        data["surplus_charge_kw"] = _kw(updates.get("surplus_charge_kw"), data.get("surplus_charge_kw") or 0.0)
     if "install_captured" in updates:
         data["install_captured"] = bool(updates["install_captured"])
     if "install_captured_serial" in updates:
@@ -2292,6 +2682,7 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
         data["community_hold"] = False
         data["exchange_hold"] = False
         data["linear_hold"] = False
+        data["surplus_charge_hold"] = False
     if "idle_grid_w" in updates:
         data["idle_grid_w"] = _idle_grid_w({"idle_grid_w": updates["idle_grid_w"]})
     if "idle_work_mode" in updates:
@@ -2392,12 +2783,25 @@ _sampler_started = False
 
 
 def _read_live_now() -> Dict[str, Any]:
-    """Ladestand, Batterie, PV und Netz nur aus den Home-Assistant-Sensoren.
+    """Ladestand, Batterie, PV und Netz.
 
-    Die Hauslast ist „Verbrauch gesamt“: alle Stromfluss-Punkte mit Rolle Verbraucher.
-    Modbus wird dafür nicht gelesen.
+    Liegt eine frische Direktlesung vor und Home Assistant hat keine Werte,
+    gilt die Direktlesung. Ein abweichender Snapshot bleibt der Ersatz.
     """
+    from bms_handoff import direct_is_fresh, last_direct, prefer_direct_measurements
+
     powers = read_control_logger_powers()
+    ha_empty = all(powers.get(key) is None for key in ("soc_percent", "battery_kw", "grid_kw", "pv_kw"))
+    direct = last_direct()
+    if (prefer_direct_measurements() or ha_empty) and direct_is_fresh(direct):
+        return {
+            "soc_percent": direct.get("soc_percent"),
+            "battery_kw": direct.get("battery_kw"),
+            "grid_kw": direct.get("grid_kw"),
+            "pv_kw": direct.get("pv_kw"),
+            "load_kw": _configured_house_kw(),
+            "source": "direct",
+        }
     return {
         "soc_percent": powers.get("soc_percent"),
         "battery_kw": powers.get("battery_kw"),
@@ -2742,8 +3146,17 @@ def _solarman_exchange(
             return _wait(owned)
 
 
+def _refuse_overlapping_write() -> None:
+    """Kein Register-Schreiben, solange nicht genau der eine freigegebene Weg gilt."""
+    from bms_handoff import register_writes_allowed
+
+    if not register_writes_allowed():
+        raise OSError("Register-Schreiben gesperrt. Es schreibt niemand parallel.")
+
+
 def write_solarman_register(host: str, port: int, unit: int, serial: int, address: int, value: int) -> None:
     """Funktionscode 6 über den Solarman-Logger."""
+    _refuse_overlapping_write()
     modbus = struct.pack(">BBHH", int(unit) & 0xFF, 6, int(address) & 0xFFFF, _u16(value))
     modbus += _modbus_crc(modbus)
     _solarman_exchange(host, port, serial, modbus, lambda answer: answer[:6] == modbus[:6])
@@ -2759,6 +3172,7 @@ def write_solarman_multiple(
     sock: Optional[socket.socket] = None,
 ) -> None:
     """Funktionscode 16. Einzelne Schreibbefehle bleiben am SG04LP3 nicht stehen."""
+    _refuse_overlapping_write()
     payload = struct.pack(">H", _u16(value))
     modbus = struct.pack(">BBHHB", int(unit) & 0xFF, 16, int(address) & 0xFFFF, 1, len(payload)) + payload
     modbus += _modbus_crc(modbus)
@@ -2838,6 +3252,10 @@ def read_holding(host: str, port: int, unit: int, serial: int, address: int) -> 
 
 def reapply_dauerzukauf_test() -> None:
     """Testgrenze über 92 % und 1,2 kW Netzbezug halten, bis der Test abgebrochen wird."""
+    from bms_handoff import register_writes_allowed
+
+    if not register_writes_allowed():
+        return
     if not DAUERZUKAUF_TEST_FILE.is_file():
         return
     try:
@@ -2863,6 +3281,7 @@ def reapply_dauerzukauf_test() -> None:
 
 def write_register(host: str, port: int, unit: int, address: int, value: int, serial: int = 0) -> None:
     """Holding-Register schreiben. Port 8899 läuft über das Solarman-Protokoll."""
+    _refuse_overlapping_write()
     if int(port) == 8899 or serial:
         if not serial:
             raise OSError("Solarman-Seriennummer fehlt")
@@ -3077,10 +3496,18 @@ def _choose_import_mode(
 
 
 def _configured_house_kw() -> Optional[float]:
-    """Hauslast oben: derselbe Wert wie „Verbrauch gesamt“ im Dashboard.
+    """Hauslast: Total Load Power der direkten Lesung, sonst die Verbrauchersumme."""
+    try:
+        from bms_handoff import direct_is_fresh, last_direct
+        from miner_flow_data import direct_role_numbers
 
-    Summe aller Stromfluss-Punkte mit Rolle Verbraucher, nicht ein einzelnes Sensorfeld.
-    """
+        sample = last_direct()
+        if direct_is_fresh(sample):
+            numbers = direct_role_numbers(sample)
+            if numbers and numbers.get("house_kw") is not None:
+                return round(float(numbers["house_kw"]), 3)
+    except Exception:
+        pass
     try:
         from miner_flow_data import build_flow_response
 
@@ -3204,7 +3631,17 @@ def _purchase_hold_above_sockel(
 
 
 def _sample_is_stale(live: Optional[Dict[str, Any]]) -> bool:
-    """Probe älter als ein Schreibtakt. Ohne Zeitstempel gilt der übergebene Stand."""
+    """Probe älter als ein Schreibtakt. Ohne Zeitstempel gilt der übergebene Stand.
+
+    Home-Assistant-Proben zusätzlich nach dem Snapshot-Stempel. Ein neu gesetzter
+    lokaler Stempel auf einer stehengebliebenen Datei ist keine frische Messung.
+    """
+    source = str((live or {}).get("source") or "")
+    if source in ("Home Assistant", "home_assistant"):
+        from bms_handoff import snapshot_is_stale
+
+        if snapshot_is_stale():
+            return True
     if not live or "sampled_at" not in live:
         return False
     try:
@@ -3527,14 +3964,21 @@ _last_drift_check = 0.0
 DRIFT_RELEASE_GAP_SEC = 60.0
 
 
+def _register_text_missing(raw: Any) -> bool:
+    return str(raw or "").strip().lower() in ("", "none", "unavailable", "unknown", "n/a")
+
+
 def _registers_readable(regs: Optional[Dict[str, Any]]) -> bool:
-    """Unlesbare Sollwerte dürfen keine Freigabe-Schreibungen auslösen."""
+    """Unlesbare Sollwerte dürfen keine Freigabe-Schreibungen auslösen.
+
+    Geprüft werden die drei Register der direkten Solarman-Lesung:
+    Exportgrenze, Entladestrom, Solar Sell.
+    """
     if not regs:
         return False
-    if regs.get("solar_sell") in (None, ""):
-        return False
-    if regs.get("peak_w") in (None, ""):
-        return False
+    for key in ("solar_sell", "max_export_w", "max_discharge_a"):
+        if _register_text_missing(regs.get(key)):
+            return False
     return True
 
 
@@ -3554,8 +3998,9 @@ def _observed_gap(regs: Optional[Dict[str, Any]]) -> tuple:
     if not _registers_readable(regs):
         return ("unreadable",)
     sell = str((regs or {}).get("solar_sell") or "").strip().lower()
-    peak = str((regs or {}).get("peak_w") or "").strip()
-    return (sell, peak)
+    export_w = str((regs or {}).get("max_export_w") or "").strip()
+    discharge_a = str((regs or {}).get("max_discharge_a") or "").strip()
+    return (sell, export_w, discharge_a)
 
 
 def _clear_release_block() -> None:
@@ -3589,40 +4034,75 @@ def _release_loop_locked(settings: Dict[str, Any], regs: Optional[Dict[str, Any]
     return _observed_gap(regs) == _release_block_gap
 
 
+def _sell_is_on(raw: Any) -> Optional[bool]:
+    text = str(raw or "").strip().lower()
+    if text in ("on", "1", "true"):
+        return True
+    if text in ("off", "0", "false"):
+        return False
+    return None
+
+
+def _register_number(raw: Any) -> Optional[float]:
+    try:
+        return float(str(raw).replace(",", ".").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _expected_register_targets(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Soll für Exportgrenze, Entladestrom und Solar Sell.
+
+    Während eines Lade-Solls sind das 0 W, 0 A und Solar Sell aus.
+    Sonst der gespeicherte Elektrikerstand.
+    """
+    if (settings or {}).get("surplus_charge_hold"):
+        return {"max_export_w": 0, "max_discharge_a": 0, "solar_sell_on": False}
+    return {
+        "max_export_w": _max_sell_w(settings),
+        "max_discharge_a": _max_discharge_a(settings),
+        "solar_sell_on": bool(_install_solar_sell(settings)),
+    }
+
+
+def _registers_match_targets(regs: Dict[str, Any], expected: Dict[str, Any]) -> bool:
+    export_w = _register_number(regs.get("max_export_w"))
+    discharge_a = _register_number(regs.get("max_discharge_a"))
+    sell_on = _sell_is_on(regs.get("solar_sell"))
+    if export_w is None or discharge_a is None or sell_on is None:
+        return False
+    return (
+        abs(export_w - float(expected["max_export_w"])) <= 1.0
+        and abs(discharge_a - float(expected["max_discharge_a"])) <= 0.0
+        and sell_on is bool(expected["solar_sell_on"])
+    )
+
+
 def _normalbetrieb_drift(
     settings: Optional[Dict[str, Any]] = None,
     regs: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """True, wenn bei ausgeschaltetem BMS noch Stellwerte vom Halt am Wechselrichter stehen.
+    """True, wenn Exportgrenze, Entladestrom oder Solar Sell nicht zum Soll passen.
 
-    Typisch nach Prozessneustart: release_pending ist schon false, Solar Sell oder die
-    Spitzenkappung weichen aber noch vom Elektriker-Normalbetrieb ab. Dann muss die Freigabe noch einmal.
+    Der Soll ist das Lade-Soll, solange es gehalten wird, sonst der Elektrikerstand.
+    Die Werte kommen aus der direkten Solarman-Lesung.
     """
     if regs is None:
         regs = read_register_state()
     if not _registers_readable(regs):
         return False
-    sell = str(regs.get("solar_sell") or "").strip().lower()
-    sell_on = sell in ("on", "1", "true")
-    if sell_on != bool(_install_solar_sell(settings)):
-        return True
-    try:
-        peak = float(str(regs.get("peak_w") or "").replace(",", "."))
-    except (TypeError, ValueError):
-        peak = None
-    if peak is None:
-        return False
-    idle = float(_idle_peak_w(settings))
-    return abs(peak - idle) > 50.0
+    return not _registers_match_targets(regs, _expected_register_targets(settings))
 
 
 def _queue_release_if_drift(settings: Dict[str, Any]) -> bool:
-    """Einmalig Freigabe anstoßen, wenn Solar Sell oder Spitze nicht zum Elektriker-Soll passen.
+    """Einmalig Freigabe anstoßen, wenn Exportgrenze, Entladestrom oder Solar Sell nicht zum Soll passen.
 
     Der Hintergrundlauf ruft das nur, solange eine Freigabe offen ist. Nach erfolgreicher
     Verifikation bleibt es still, damit ein späterer Zwangslademodus nicht überschrieben wird.
     """
     global _last_drift_release, _last_drift_check, _release_sent
+    if settings.get("surplus_charge_hold"):
+        return False
     if settings.get("real_mode") or settings.get("release_pending"):
         return False
     now = time.monotonic()
@@ -4356,6 +4836,11 @@ CONFIRM_REFRESH_SEC = 60
 WRITE_REGISTER_GAP_SEC = 0.05
 READBACK_WAIT_SEC = 0.2
 WRITE_ATTEMPTS = 3
+# Programm-Sock% gilt erst nach mehreren gleichen Rücklesungen.
+# Ein einzelnes Lesen direkt nach dem Schreiben ist am SG04LP3 kein Beweis:
+# in einer langen Schreibfolge steht danach wieder der alte Wert (100 statt 15).
+SOC_STABLE_READS = 3
+SOC_STABLE_GAP_SEC = 0.6
 _confirmed: Dict[int, int] = {}
 _confirmed_at = 0.0
 # Letzte gelesene Maske von 0x00B2. Eine fehlende Lesung baut Bit 4 darauf auf.
@@ -4457,6 +4942,28 @@ def _write_on_sock(
         raise OSError("unerwartete Antwort")
 
 
+def _program_soc_register(address: int) -> bool:
+    """True für die sechs Programm-Sock%-Register 0x00A6 bis 0x00AB."""
+    return REG_PROGRAM_SOC <= int(address) < REG_PROGRAM_SOC + PROGRAM_SLOTS
+
+
+def _read_settled(
+    sock: socket.socket,
+    host: str,
+    port: int,
+    unit: int,
+    serial: int,
+    address: int,
+    solarman: bool,
+    wanted: int,
+) -> int:
+    """Ein Rücklesen. Weicht es ab, sofort noch einmal, bevor neu geschrieben wird."""
+    actual = _u16(_read_on_sock(sock, host, port, unit, serial, address, solarman))
+    if actual != wanted:
+        actual = _u16(_read_on_sock(sock, host, port, unit, serial, address, solarman))
+    return actual
+
+
 def _verify_register(
     sock: socket.socket,
     host: str,
@@ -4468,17 +4975,31 @@ def _verify_register(
     value: int,
     solarman: bool,
 ) -> tuple:
-    """Schreiben, 0,2 s warten, lesen. Weicht es ab, noch einmal lesen, erst dann neu schreiben."""
+    """Schreiben und zurücklesen.
+
+    Andere Register: einmal lesen, bei Abweichung sofort ein zweites Mal.
+    Programm-Sock%: mehrere Lesungen im Abstand. Der erste Treffer schließt
+    die Prüfung nicht ab. Weicht eine spätere Lesung ab, wird neu geschrieben.
+    """
     wanted = _u16(value)
     diff = _phrase(address, name, value)
+    samples = SOC_STABLE_READS if _program_soc_register(address) else 1
     for _attempt in range(WRITE_ATTEMPTS):
         try:
             _write_on_sock(sock, host, port, unit, serial, address, wanted, solarman)
             time.sleep(READBACK_WAIT_SEC)
-            actual = _u16(_read_on_sock(sock, host, port, unit, serial, address, solarman))
-            if actual != wanted:
-                actual = _u16(_read_on_sock(sock, host, port, unit, serial, address, solarman))
-            if actual == wanted:
+            actual = wanted
+            stable = True
+            for sample in range(samples):
+                if sample:
+                    time.sleep(SOC_STABLE_GAP_SEC)
+                actual = _read_settled(
+                    sock, host, port, unit, serial, address, solarman, wanted
+                )
+                if actual != wanted:
+                    stable = False
+                    break
+            if stable:
                 _confirmed[int(address)] = actual
                 return True, ""
             diff = readback_diff(address, name, wanted, actual) or diff
@@ -4486,6 +5007,36 @@ def _verify_register(
             diff = _phrase(address, name, value) + ", Rücklesen fehlgeschlagen"
     _confirmed.pop(int(address), None)
     return False, diff
+
+
+def _reread_program_soc(
+    sock: socket.socket,
+    host: str,
+    port: int,
+    unit: int,
+    serial: int,
+    rows: List[tuple],
+    solarman: bool,
+) -> List[str]:
+    """Nach der ganzen Schreibfolge die Programm-Sock% noch einmal lesen.
+
+    Was dazwischen verworfen wurde, ist nicht bestätigt und wird neu geschrieben.
+    """
+    missed: List[str] = []
+    for address, name, value in rows:
+        wanted = _u16(value)
+        try:
+            actual = _u16(_read_on_sock(sock, host, port, unit, serial, int(address), solarman))
+        except OSError:
+            _confirmed.pop(int(address), None)
+            missed.append(_phrase(address, name, value) + ", Rücklesen fehlgeschlagen")
+            continue
+        if actual != wanted:
+            _confirmed.pop(int(address), None)
+            missed.append(readback_diff(address, name, wanted, actual) or _phrase(address, name, value))
+        else:
+            _confirmed[int(address)] = actual
+    return missed
 
 
 def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], raw: Optional[int]) -> Dict[str, Any]:
@@ -4515,6 +5066,39 @@ def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], r
                 done.append(_phrase(address, name, value))
             else:
                 missed.append(diff or _phrase(address, name, value))
+        soc_rows = [row for row in prepared if _program_soc_register(row[0])]
+        if soc_rows and not missed:
+            time.sleep(SOC_STABLE_GAP_SEC)
+            fallen = _reread_program_soc(
+                sock, host, int(port), int(unit), block_serial, soc_rows, solarman
+            )
+            if fallen:
+                # Kurze zweite Folge nur für die Sock%, die der erste Durchgang verloren hat.
+                for address, name, value in soc_rows:
+                    if _confirmed.get(int(address)) == _u16(value):
+                        continue
+                    ok, diff = _verify_register(
+                        sock,
+                        host,
+                        int(port),
+                        int(unit),
+                        block_serial,
+                        int(address),
+                        name,
+                        int(value),
+                        solarman,
+                    )
+                    if ok:
+                        done.append(_phrase(address, name, value))
+                    else:
+                        missed.append(diff or _phrase(address, name, value))
+                if not missed:
+                    time.sleep(SOC_STABLE_GAP_SEC)
+                    missed.extend(
+                        _reread_program_soc(
+                            sock, host, int(port), int(unit), block_serial, soc_rows, solarman
+                        )
+                    )
     finally:
         try:
             sock.close()
@@ -4527,6 +5111,131 @@ def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], r
     return _write_result(True, text, raw)
 
 
+def surplus_charge_rows(
+    item: Dict[str, Any],
+    settings: Dict[str, Any],
+    setpoint_kw: float,
+) -> List[tuple]:
+    """Lade-Soll: Überschuss in den Speicher, nichts ins Netz.
+
+    Exportgrenze 0 W, Entladestrom 0 A, Solar Sell aus. Der Ladestrom folgt dem Soll.
+    Netzladung bleibt aus, damit kein Zukauf dazukommt.
+    """
+    watts = max(0, int(round(float(setpoint_kw) * 1000)))
+    amps = _amps_for(watts, _max_charge_a(settings))
+    rows: List[tuple] = []
+    if item.get("work_mode_register") is not None:
+        rows.append((int(item["work_mode_register"]), "Work Mode", WORK_MODE_ZERO_EXPORT_CT))
+    if item.get("register") is not None:
+        rows.append((int(item["register"]), item.get("register_name") or "Zero Export power", ZERO_EXPORT_IDLE_W))
+    if item.get("energy_pattern_register") is not None:
+        rows.append((int(item["energy_pattern_register"]), "Energy Pattern", ENERGY_PATTERN_LOAD_FIRST))
+    if item.get("solar_sell_register") is not None:
+        rows.append((int(item["solar_sell_register"]), "Solar Sell", SOLAR_SELL_OFF))
+    if item.get("sell_power_register") is not None:
+        rows.append((int(item["sell_power_register"]), "Export Surplus Power", 0))
+    if item.get("max_discharge_register") is not None:
+        rows.append((int(item["max_discharge_register"]), "Battery Max Discharging Current", 0))
+    rows.append((REG_MAX_CHARGE, "Battery Max Charging Current", amps))
+    current = item.get("grid_charge_current_register")
+    enable = item.get("grid_charge_register")
+    if current is not None:
+        rows.append((int(current), "Battery Grid Charging Current", 0))
+    if enable is not None:
+        rows.append((int(enable), "Battery Grid Charging", 0))
+    return rows
+
+
+def _surplus_accepted(regs: Optional[Dict[str, Any]]) -> bool:
+    if not regs:
+        return False
+    return _registers_match_targets(
+        regs,
+        {"max_export_w": 0, "max_discharge_a": 0, "solar_sell_on": False},
+    )
+
+
+def _remember_surplus_readback() -> None:
+    """Rückgelesene Haltewerte in den direkten Registerstand übernehmen."""
+    if (
+        _confirmed.get(REG_SELL_POWER) != 0
+        or _confirmed.get(REG_MAX_DISCHARGE) != 0
+        or _confirmed.get(REG_SOLAR_SELL) != 0
+    ):
+        return
+    current = dict(_direct_registers)
+    current.update(
+        {
+            "max_export_w": "0",
+            "max_discharge_a": "0",
+            "solar_sell": "off",
+            "source": "direct",
+            "sampled_at": time.time(),
+        }
+    )
+    _store_direct_registers(current)
+
+
+def _write_surplus_charge(settings: Dict[str, Any], setpoint_kw: float) -> Dict[str, Any]:
+    """Lade-Soll schreiben und an Exportgrenze, Entladestrom und Solar Sell prüfen."""
+    base = INVERTERS.get(settings.get("inverter"), INVERTERS[DEFAULT_INVERTER])
+    link = resolve_ha_link(str(settings.get("inverter") or ""), settings.get("known_entry_ids") or [])
+    item = _control_item(base, link)
+    rows = surplus_charge_rows(item, settings, setpoint_kw)
+    host = settings.get("modbus_host") or ""
+    serial = int(link.get("serial") or 0) if link else 0
+    if not host or not rows:
+        result = _write_result(False, "Lade-Soll nicht geschrieben. Modbus-Host fehlt.")
+        result["accepted"] = False
+        return result
+    result = _send_verified(settings, serial, rows, 0)
+    _remember_surplus_readback()
+    regs = read_register_state()
+    accepted = _surplus_accepted(regs)
+    text = result.get("write_text") or ""
+    if accepted:
+        text += " Lade-Soll übernommen: Exportgrenze 0 W, Entladestrom 0 A, Solar Sell aus."
+    else:
+        text += " Lade-Soll nicht übernommen: Exportgrenze, Entladestrom oder Solar Sell weichen ab."
+    out = _write_result(bool(result.get("command_sent")), text, result.get("raw"))
+    out["accepted"] = accepted
+    return out
+
+
+def apply_surplus_charge(setpoint_kw: float) -> Dict[str, Any]:
+    """Gemessenes Lade-Soll an den Wechselrichter geben und die Übernahme prüfen."""
+    from bms_handoff import register_writes_allowed
+
+    settings = load_settings()
+    if settings.get("manual_off"):
+        return {"ok": False, "accepted": False, "message": "Manuell aus. Lade-Soll wird nicht geschrieben."}
+    if not register_writes_allowed():
+        return {"ok": False, "accepted": False, "message": "Schreiben nicht freigegeben."}
+    try:
+        kw = round(float(setpoint_kw), 3)
+    except (TypeError, ValueError):
+        return {"ok": False, "accepted": False, "message": "Lade-Soll fehlt."}
+    if kw <= 0.05:
+        return {"ok": False, "accepted": False, "message": "Lade-Soll zu klein."}
+    settings = save_settings({"surplus_charge_hold": True, "surplus_charge_kw": kw})
+    written = _write_surplus_charge(settings, kw)
+    accepted = bool(written.get("accepted"))
+    return {
+        "ok": accepted,
+        "accepted": accepted,
+        "setpoint_kw": kw,
+        "message": written.get("write_text") or "",
+    }
+
+
+def clear_surplus_charge() -> Dict[str, Any]:
+    """Lade-Soll lösen. Nur wenn es gehalten wird, damit kein Tick die Datei umsonst schreibt."""
+    settings = load_settings()
+    if not settings.get("surplus_charge_hold"):
+        return settings
+    return save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
+
+
 def apply_write(
     settings: Dict[str, Any],
     plan: Dict[str, Any],
@@ -4534,6 +5243,12 @@ def apply_write(
 ) -> Dict[str, Any]:
     global _needs_release, _tou_hold_applied, _tou_soc_applied, _release_sent, _release_attempts
     global _release_pause_until, _soc_floor_released, _hold_mode, _force_purchase_charge
+    from bms_handoff import register_writes_allowed
+
+    if not register_writes_allowed():
+        return _write_result(False, "Schreiben aus. Kein zweiter Schreiber, direkter Weg nicht freigegeben.")
+    if settings.get("surplus_charge_hold") and not settings.get("manual_off"):
+        return _write_surplus_charge(settings, float(settings.get("surplus_charge_kw") or 0))
     if _sample_is_stale(live):
         return _write_result(False, "Messwerte älter als ein Schreibtakt. Nichts berechnet oder geschrieben.")
     sock = sock_soc_status(settings)
@@ -4777,10 +5492,17 @@ def _ha_matches(entity: str, expected: str, current: str) -> bool:
 def _sync_ha_release(settings: Optional[Dict[str, Any]] = None, keep_grid_charge: bool = False) -> List[str]:
     """Nach dem Ausschalten HA auf die Standeinstellung setzen und zurücklesen.
 
+    Der Home-Assistant-Schreibweg bleibt aus, solange die Übergabe ihn nicht freigibt.
+    Der Dienst selbst wird dabei nicht gestoppt.
+
     Solar Sell folgt dem Elektriker-Soll. Mikrowechselrichter und Export-Abschaltung aus.
     Weicht der gelesene Zustand ab, kommt die Stelle in der Fehlerliste zurück.
     keep_grid_charge: bestätigtes Modbus-Netzladen nicht per Home Assistant ausknipsen.
     """
+    from bms_handoff import state as handoff_state
+
+    if not handoff_state().get("ha_register_writes_enabled"):
+        return []
     try:
         from ha_device_control import ha_service, read_ha_entity_state
     except Exception as exc:
@@ -5376,16 +6098,22 @@ def _log_logger_resolve(message: str) -> None:
 
 
 def _pick_local_logger(settings: Dict[str, Any], items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Ein Logger im Netz gilt. Bei mehreren nur die gespeicherte MAC."""
+    """Ein Logger im Netz gilt. Bei mehreren nur die gespeicherte Seriennummer."""
     usable = [item for item in items if _host(item.get("ip")) and _format_mac(item.get("mac"))]
+    try:
+        serial = int(settings.get("logger_serial") or 0)
+    except (TypeError, ValueError):
+        serial = 0
+    if serial:
+        for item in usable:
+            try:
+                found_serial = int(item.get("serial") or 0)
+            except (TypeError, ValueError):
+                found_serial = 0
+            if found_serial == serial:
+                return item
     if len(usable) == 1:
         return usable[0]
-    mac = _format_mac(settings.get("logger_mac"))
-    if not mac:
-        return None
-    for item in usable:
-        if _format_mac(item.get("mac")) == mac:
-            return item
     return None
 
 
@@ -5487,7 +6215,7 @@ def resolve_logger_address() -> Dict[str, Any]:
         if not chosen:
             if len(items) > 1:
                 message = (
-                    f"Mehrere Logger im Netz ({len(items)}), keine eindeutige MAC. "
+                    f"Mehrere Logger im Netz ({len(items)}), keine eindeutige Seriennummer. "
                     f"Adresse {fallback or 'keine'} bleibt."
                 )
             else:
@@ -5559,53 +6287,168 @@ def _ensure_mac_tracker() -> None:
     threading.Thread(target=loop, name="bms-mac-tracker", daemon=True).start()
 
 
-def _ensure_writer() -> None:
-    global _writer_started
-    _ensure_mac_tracker()
-    _ensure_logger_resolver()
-    if _writer_started:
+def _shadow_read_measurements(settings: Dict[str, Any]) -> None:
+    """Messregister auf der bestehenden Logger-Sperre lesen und nur vergleichen.
+
+    Ist die Sperre belegt, wird keine weitere Verbindung geöffnet. Schreiben
+    passiert hier nicht. Home Assistant wird nicht gestoppt.
+    """
+    from bms_handoff import fallback_to_ha, ha_must_stay_running, record_shadow
+
+    ha_must_stay_running()
+    if not _logger_io.acquire(blocking=False):
+        record_shadow(None, "Logger belegt, keine weitere Verbindung")
+        return
+    link: Optional[_LoggerRead] = None
+    try:
+        host = _host(settings.get("modbus_host") or settings.get("logger_ip"))
+        if not host:
+            record_shadow(None, "Logger-Adresse fehlt")
+            return
+        try:
+            hinted = int(settings.get("logger_serial") or 0)
+        except (TypeError, ValueError):
+            hinted = 0
+        serial = _serial_for_logger(host, hinted, settings, refresh=False)
+        if not serial:
+            record_shadow(None, "Solarman-Seriennummer fehlt")
+            return
+        link = _LoggerRead.connect(settings, serial)
+        battery = link.read_span(0x024C, 3, attempts=1, timeout=1.5)
+        grid = link.read_span(0x0271, 1, attempts=1, timeout=1.5)
+        pv = link.read_span(0x02A0, 2, attempts=1, timeout=1.5)
+        direct = {
+            "soc_percent": int(battery[0]),
+            "battery_kw": round(-_signed16(battery[2]) / 1000.0, 3),
+            "grid_kw": round(_signed16(grid[0]) / 1000.0, 3),
+            "pv_kw": round((int(pv[0]) + int(pv[1])) / 1000.0, 3),
+            "sampled_at": time.time(),
+            "source": "direct",
+        }
+        words, sensor_error = _read_sensor_words(link)
+        try:
+            from solarman_sensors import decode_sensors
+
+            direct["sensors"] = decode_sensors(words)
+        except Exception as exc:
+            direct["sensors"] = []
+            sensor_error = sensor_error or str(exc)
+        if sensor_error:
+            direct["sensor_error"] = sensor_error
+        try:
+            status_values = _read_status_map(link)
+            if status_values:
+                direct["registers"] = _format_status_map(status_values)
+                _store_direct_registers(direct["registers"])
+        except OSError:
+            pass
+        record_shadow(direct, read_control_logger_powers())
+    except OSError as exc:
+        fallback_to_ha(str(exc))
+    finally:
+        if link is not None:
+            link.close()
+        _logger_io.release()
+
+
+def _read_sensor_words(link: _LoggerRead) -> tuple:
+    """Weitere Ausgangsregister auf derselben Verbindung. Ein Fehlschlag löscht die Steuerwerte nicht."""
+    from solarman_sensors import SENSOR_SPANS
+
+    words: Dict[int, int] = {}
+    errors: List[str] = []
+    for address, count in SENSOR_SPANS:
+        try:
+            got = link.read_span(address, count, attempts=1, timeout=1.5)
+        except OSError as exc:
+            errors.append(f"0x{address:04X}: {exc}")
+            continue
+        for offset, word in enumerate(got):
+            words[int(address) + offset] = int(word) & 0xFFFF
+    return words, "; ".join(errors)
+
+
+def _read_loop() -> None:
+    while True:
+        try:
+            from bms_handoff import ha_must_stay_running, register_writes_allowed, touch_read_heartbeat
+
+            touch_read_heartbeat()
+            ha_must_stay_running()
+            settings = load_settings()
+            _shadow_read_measurements(settings)
+            if not register_writes_allowed():
+                time.sleep(SAMPLE_GAP_SEC)
+                continue
+            live = read_live()
+            if _sample_is_stale(live):
+                time.sleep(SAMPLE_GAP_SEC)
+                continue
+            settings = maybe_autocapture_install(settings)
+            settings = apply_soc_gate(settings, live)
+            settings = apply_community_hold(settings)
+            if not settings.get("community_hold"):
+                settings = apply_exchange_hold(settings)
+            # Planung prüft den Grundverbrauchsrechner bei jedem Tick. Ab 0,2 kW
+            # setzt sie target_grid_kw und schaltet real_mode ein, auch wenn beides
+            # vorher aus war. Ausgeschalteter Schalter „keine Netzspitzen“ gibt frei.
+            if not settings.get("community_hold") and not settings.get("exchange_hold"):
+                settings = apply_planning_hold(settings, live)
+            settings = apply_linear_zukauf(settings, live)
+            if settings.get("real_mode"):
+                reapply_dauerzukauf_test()
+            # Linearer Zukauf steht nur bei angeschaltetem Schalter in target_grid_kw.
+            target_kw = soll_netzbezug_kw(settings, live, _planning_enabled())
+            plan = simulate(
+                live.get("grid_kw"),
+                live.get("battery_kw"),
+                target_kw,
+                settings["peak_cap_kw"],
+            )
+            item = INVERTERS[settings["inverter"]]
+            write = apply_write(settings, plan, live)
+            text = write.get("write_text") or ""
+            if settings.get("real_mode") or write.get("command_sent") or "Abweichung" in text:
+                _remember(live, plan, write, item["label"])
+        except Exception:
+            pass
+        time.sleep(SAMPLE_GAP_SEC)
+
+
+def _start_read_thread() -> None:
+    global _writer_started, _writer_thread
+    if _writer_thread is not None and _writer_thread.is_alive():
         return
     _writer_started = True
+    _writer_thread = threading.Thread(target=_read_loop, name="bms-modbus", daemon=True)
+    _writer_thread.start()
 
-    def loop() -> None:
-        while True:
-            try:
-                settings = load_settings()
-                live = read_live()
-                if _sample_is_stale(live):
-                    time.sleep(SAMPLE_GAP_SEC)
-                    continue
-                settings = maybe_autocapture_install(settings)
-                settings = apply_soc_gate(settings, live)
-                settings = apply_community_hold(settings)
-                if not settings.get("community_hold"):
-                    settings = apply_exchange_hold(settings)
-                # Planung prüft den Grundverbrauchsrechner bei jedem Tick. Ab 0,2 kW
-                # setzt sie target_grid_kw und schaltet real_mode ein, auch wenn beides
-                # vorher aus war. Ausgeschalteter Schalter „keine Netzspitzen“ gibt frei.
-                if not settings.get("community_hold") and not settings.get("exchange_hold"):
-                    settings = apply_planning_hold(settings, live)
-                settings = apply_linear_zukauf(settings, live)
-                if settings.get("real_mode"):
-                    reapply_dauerzukauf_test()
-                # Linearer Zukauf steht nur bei angeschaltetem Schalter in target_grid_kw.
-                target_kw = soll_netzbezug_kw(settings, live, _planning_enabled())
-                plan = simulate(
-                    live.get("grid_kw"),
-                    live.get("battery_kw"),
-                    target_kw,
-                    settings["peak_cap_kw"],
-                )
-                item = INVERTERS[settings["inverter"]]
-                write = apply_write(settings, plan, live)
-                text = write.get("write_text") or ""
-                if settings.get("real_mode") or write.get("command_sent") or "Abweichung" in text:
-                    _remember(live, plan, write, item["label"])
-            except Exception:
-                pass
-            time.sleep(SAMPLE_GAP_SEC)
 
-    threading.Thread(target=loop, name="bms-modbus", daemon=True).start()
+def _supervise_read_thread() -> None:
+    """Lebt der Prozess, der Lese-Thread aber nicht, wird das gemeldet und der Thread neu gestartet."""
+    while True:
+        time.sleep(5)
+        alive = _writer_thread is not None and _writer_thread.is_alive()
+        if alive:
+            continue
+        try:
+            from bms_handoff import note_read_thread_dead
+
+            note_read_thread_dead()
+        except Exception:
+            pass
+        _start_read_thread()
+
+
+def _ensure_writer() -> None:
+    global _read_supervisor_started
+    _ensure_mac_tracker()
+    _ensure_logger_resolver()
+    _start_read_thread()
+    if _read_supervisor_started:
+        return
+    _read_supervisor_started = True
+    threading.Thread(target=_supervise_read_thread, name="bms-read-watchdog", daemon=True).start()
 
 
 def _on_off_label(value: int) -> str:
@@ -5647,14 +6490,47 @@ _STATUS_SPANS = (
     (0x00B0, 1),
     (0x00BF, 1),
 )
+_direct_registers: Dict[str, Any] = {}
+_direct_registers_lock = threading.Lock()
+
+
+def _store_direct_registers(regs: Dict[str, Any]) -> None:
+    global _direct_registers
+    with _direct_registers_lock:
+        _direct_registers = dict(regs)
+
+
+def _read_status_map(link: _LoggerRead) -> Dict[int, int]:
+    """Sollregister auf einer schon offenen Solarman-Verbindung."""
+    values: Dict[int, int] = {}
+    for address, count in _STATUS_SPANS:
+        words = link.read_span(address, count, attempts=1, timeout=1.5)
+        for offset, word in enumerate(words):
+            values[address + offset] = int(word)
+    return values
+
+
+def _format_status_map(values: Dict[int, int]) -> Dict[str, Any]:
+    return {
+        "zero_export_w": str(values[0x0068]),
+        "work_mode": _work_mode_label(values[0x008E]),
+        "energy_pattern": _pattern_label(values[0x008D]),
+        "peak_w": str(values[0x00BF]),
+        "grid_charge": _on_off_label(values[0x0082]),
+        "grid_charge_a": str(values[0x0080]),
+        "max_discharge_a": str(values[0x006D]),
+        "program_soc": str(values[0x00AA]),
+        "program_charging": _program_charge_label(values[0x00B0]),
+        "program_power": str(values[0x009E]),
+        "max_export_w": str(values[0x008F]),
+        "solar_sell": _on_off_label(values[0x0091]),
+        "source": "direct",
+        "sampled_at": time.time(),
+    }
 
 
 def _read_inverter_registers(settings: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Sollwerte direkt vom aktuellen Logger. Unabhängig von alten Home-Assistant-Entity-IDs.
-
-    Läuft das Neulesen gerade, bleibt diese Abfrage weg und die Seite nimmt Home Assistant.
-    Sonst öffnet jeder Seitenabruf eigene Verbindungen und der Logger antwortet niemandem.
-    """
+    """Sollwerte direkt vom Logger, nur wenn die Lese-Verbindung gerade frei ist."""
     host = _host(settings.get("modbus_host") or settings.get("logger_ip"))
     try:
         hinted = int(settings.get("logger_serial") or 0)
@@ -5670,45 +6546,15 @@ def _read_inverter_registers(settings: Dict[str, Any]) -> Optional[Dict[str, Any
         if not serial:
             return None
         link = _LoggerRead.connect(settings, serial)
-        values: Dict[int, int] = {}
-        for address, count in _STATUS_SPANS:
-            words = link.read_span(address, count, attempts=1, timeout=1.5)
-            for offset, word in enumerate(words):
-                values[address + offset] = int(word)
-        raw = {
-            "zero_export_w": values[0x0068],
-            "work_mode": values[0x008E],
-            "energy_pattern": values[0x008D],
-            "peak_w": values[0x00BF],
-            "grid_charge": values[0x0082],
-            "grid_charge_a": values[0x0080],
-            "max_discharge_a": values[0x006D],
-            "program_soc": values[0x00AA],
-            "program_charging": values[0x00B0],
-            "program_power": values[0x009E],
-            "max_export_w": values[0x008F],
-            "solar_sell": values[0x0091],
-        }
+        formatted = _format_status_map(_read_status_map(link))
     except (OSError, KeyError):
         return None
     finally:
         if link is not None:
             link.close()
         _logger_io.release()
-    return {
-        "zero_export_w": str(raw["zero_export_w"]),
-        "work_mode": _work_mode_label(raw["work_mode"]),
-        "energy_pattern": _pattern_label(raw["energy_pattern"]),
-        "peak_w": str(raw["peak_w"]),
-        "grid_charge": _on_off_label(raw["grid_charge"]),
-        "grid_charge_a": str(raw["grid_charge_a"]),
-        "max_discharge_a": str(raw["max_discharge_a"]),
-        "program_soc": str(raw["program_soc"]),
-        "program_charging": _program_charge_label(raw["program_charging"]),
-        "program_power": str(raw["program_power"]),
-        "max_export_w": str(raw["max_export_w"]),
-        "solar_sell": _on_off_label(raw["solar_sell"]),
-    }
+    _store_direct_registers(formatted)
+    return formatted
 
 
 def _read_register_state_ha(settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -5738,13 +6584,26 @@ def _read_register_state_ha(settings: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def read_register_state() -> Dict[str, Any]:
-    """Soll-Register für die Seite und die Driftprüfung.
+    """Soll-Register aus der direkten Solarman-Lesung.
 
-    Nicht direkt vom Logger. Die Seite fragt alle fünf Sekunden, und jede eigene
-    Verbindung liegt neben den zwei von Home Assistant. Der Logger nimmt die
-    Elektriker-Abfrage dann an, schickt aber keine passende Antwort zurück.
+    Dieselbe Verbindung wie Netz, PV und Batterie. Home Assistant wird nicht
+    gefragt. Eine eigene Verbindung vom Seitenabruf gibt es nicht: der letzte
+    Stand der Lese-Schleife reicht für die Driftprüfung.
     """
-    return _read_register_state_ha(load_settings())
+    with _direct_registers_lock:
+        cached = dict(_direct_registers)
+    if cached.get("max_export_w") not in (None, "") and cached.get("solar_sell") not in (None, ""):
+        return cached
+    try:
+        from bms_handoff import last_direct
+
+        direct = last_direct()
+    except Exception:
+        direct = {}
+    regs = direct.get("registers") if isinstance(direct, dict) else None
+    if isinstance(regs, dict) and regs.get("max_export_w") not in (None, ""):
+        return dict(regs)
+    return {}
 
 
 def status(record: bool = True) -> Dict[str, Any]:

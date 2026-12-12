@@ -256,6 +256,20 @@ def record_sample(base_dir: str, force: bool = False) -> None:
     if soc_val is not None:
         flow["battery_soc"] = soc_val
 
+    try:
+        from miner_flow_data import apply_direct_role_alignment, direct_role_numbers
+
+        apply_direct_role_alignment(flow)
+        numbers = direct_role_numbers()
+        if numbers and numbers.get("battery_kw") is not None:
+            battery_kw = float(numbers["battery_kw"])
+            flow["battery_power_kw"] = battery_kw
+        if numbers and numbers.get("soc_percent") is not None:
+            soc_val = float(numbers["soc_percent"])
+            flow["battery_soc"] = soc_val
+    except Exception:
+        pass
+
     from dashboard_config import enabled_line_series, load_config as load_dash_config
     from dashboard_sources import resolve_source_value, _load_ha_snapshot
 
@@ -480,6 +494,76 @@ def _build_timeseries_payload(
     }
 
 
+def _with_live_minute(
+    state: Dict[str, Any], now_m: int, series_cfg: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Setzt nur die aktuelle Minute in der Antwort auf die direkte Lesung.
+
+    Gespeicherte frühere Minuten und Archivtage bleiben unverändert.
+    Die Kopie wird nicht zurück in die Tagesdatei geschrieben.
+    """
+    try:
+        from miner_flow_data import direct_role_numbers
+
+        numbers = direct_role_numbers()
+    except Exception:
+        numbers = None
+    if not numbers:
+        return state
+    samples = [dict(row) for row in (state.get("samples") or []) if isinstance(row, dict)]
+    point: Optional[Dict[str, Any]] = None
+    for row in samples:
+        try:
+            minute = int(float(row.get("m", -1)))
+        except (TypeError, ValueError):
+            continue
+        if minute == int(now_m):
+            point = row
+            break
+    if point is None:
+        point = {"m": int(now_m)}
+        samples.append(point)
+
+    def put(key: str, value: Any, digits: int) -> None:
+        if value is None:
+            return
+        point[key] = round(float(value), digits)
+
+    put("erzeugung", numbers.get("pv_kw"), 2)
+    put("netz", numbers.get("grid_kw"), 2)
+    put("betrieb", numbers.get("house_kw"), 2)
+    put("soc", numbers.get("soc_percent"), 1)
+    put("battery_kw", numbers.get("battery_kw"), 2)
+    for series in series_cfg or []:
+        source = str(series.get("source") or "")
+        series_id = series.get("id")
+        if not series_id:
+            continue
+        if source in ("field.pv", "computed.erzeugung", "flow.pv"):
+            put(str(series_id), numbers.get("pv_kw"), 2)
+        elif source in ("field.kelag", "flow.grid"):
+            put(str(series_id), numbers.get("grid_kw"), 2)
+        elif source in ("field.wohnhaus", "flow.verbrauch_gesamt", "flow.haus"):
+            put(str(series_id), numbers.get("house_kw"), 2)
+        elif source in ("flow.battery_soc", "field.battery_soc"):
+            put(str(series_id), numbers.get("soc_percent"), 1)
+        elif source in ("flow.battery_power", "field.battery_power"):
+            put(str(series_id), numbers.get("battery_kw"), 2)
+        elif source == "computed.grid_bezug" and numbers.get("grid_kw") is not None:
+            put(str(series_id), max(0.0, float(numbers["grid_kw"])), 2)
+        elif source == "computed.grid_verkauf" and numbers.get("grid_kw") is not None:
+            put(str(series_id), max(0.0, -float(numbers["grid_kw"])), 2)
+        elif source == "computed.battery_ladung" and numbers.get("battery_kw") is not None:
+            power = float(numbers["battery_kw"])
+            put(str(series_id), power if power > 0.1 else 0.0, 2)
+        elif source == "computed.battery_entladung" and numbers.get("battery_kw") is not None:
+            power = float(numbers["battery_kw"])
+            put(str(series_id), abs(power) if power < -0.1 else 0.0, 2)
+    copied = dict(state)
+    copied["samples"] = samples
+    return copied
+
+
 def get_timeseries_24h(base_dir: str, day: Optional[str] = None) -> Dict[str, Any]:
     """Liefert Tageskurve (heute live, ältere Tage aus dem Archiv), 1 Punkt/Minute."""
     from dashboard_config import enabled_line_series, load_config as load_dash_config
@@ -501,6 +585,8 @@ def get_timeseries_24h(base_dir: str, day: Optional[str] = None) -> Dict[str, An
 
     if wanted == today or wanted == str(live.get("date") or ""):
         state = live if str(live.get("date") or "") == today else _empty_state(today)
+        if str(state.get("date") or "") == today:
+            state = _with_live_minute(state, now_m, series_cfg)
         end_m = min(now_m, MINUTES_PER_DAY - 1)
         return _build_timeseries_payload(
             state,
@@ -515,6 +601,8 @@ def get_timeseries_24h(base_dir: str, day: Optional[str] = None) -> Dict[str, An
     if archived is None:
         # Unbekanntes Datum: auf heute fallen und Navigation mitliefern.
         state = live if str(live.get("date") or "") == today else _empty_state(today)
+        if str(state.get("date") or "") == today:
+            state = _with_live_minute(state, now_m, series_cfg)
         end_m = min(now_m, MINUTES_PER_DAY - 1)
         payload = _build_timeseries_payload(
             state,

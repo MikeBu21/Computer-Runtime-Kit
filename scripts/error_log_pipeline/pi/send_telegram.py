@@ -277,6 +277,40 @@ def append_wishes(report: str, wishes: str) -> str:
     )
 
 
+def format_wishes_message(name: str, serial: str, wishes: str) -> str:
+    """Eigene Telegram-Nachricht. Der Fehlerbericht bleibt davon getrennt."""
+    text = (wishes or "").strip()
+    if len(text) > 3500:
+        text = text[:3400].rstrip() + "\n…"
+    return (
+        "Änderungswunsch an der Steuerung\n"
+        f"Steuerungsname: {name}\n"
+        f"Seriennummer: {serial}\n\n"
+        + text
+    )
+
+
+def deliver_wishes(cfg: Dict[str, Any]) -> int:
+    """Änderungswunsch an dieselben Empfänger wie die Fehlerberichte.
+
+    Die Datei bleibt in der Outbox und hängt weiterhin am nächsten Bericht.
+    """
+    wishes = read_wishes(Path(cfg["outbox_dir"]))
+    if not wishes:
+        print("no wishes")
+        return 0
+    recipients = resolve_recipients(cfg)
+    if not recipients:
+        print("no recipients configured (token/chat_ids)", file=sys.stderr)
+        return 1
+    name, serial = fault_scan.report_origin()
+    text = format_wishes_message(name, serial, wishes)
+    for r in recipients:
+        send_text(r, text)
+        print(f"wishes sent → {r.chat_id} ({r.kind})")
+    return 0
+
+
 def archive_wishes(outbox: Path, sent_dir: Path) -> None:
     """Nach einem echten Versand aus der Outbox nehmen, damit sie nicht erneut gehen."""
     src = wishes_file(outbox)
@@ -549,6 +583,19 @@ def _run_collect(cfg_path: Path) -> None:
         print(f"collect failed: {exc}", file=sys.stderr)
 
 
+def _publish_fleet_notice() -> None:
+    """Stand für die Hauptsteuerung hochladen. Fehler hier stoppen den Dienst nicht."""
+    backend = HERE.parents[3] / "miner-dashboard" / "backend"
+    if str(backend) not in sys.path:
+        sys.path.insert(0, str(backend))
+    try:
+        import fleet_berichte
+
+        fleet_berichte.publish_local()
+    except Exception as exc:
+        print(f"fleet notice: {exc}", file=sys.stderr, flush=True)
+
+
 def _run_scan(cfg_path: Path) -> None:
     """Incremental capture so RAM logs in /dev/shm are read before a reboot can wipe them."""
     try:
@@ -561,6 +608,8 @@ def _run_scan(cfg_path: Path) -> None:
         )
         if r.returncode != 0:
             print((r.stderr or "").strip() or f"scan exit {r.returncode}", file=sys.stderr, flush=True)
+        else:
+            _publish_fleet_notice()
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"scan failed: {exc}", file=sys.stderr, flush=True)
 
@@ -618,6 +667,7 @@ def run_daemon(cfg_path: Path) -> int:
                 if sent_n:
                     print(f"done sent={sent_n}/{total}", flush=True)
                     state["last_send"] = datetime.now().isoformat(timespec="seconds")
+                    _publish_fleet_notice()
                 state.update(pause_until=0, backoff_sec=0, last_error="")
             except TelegramError as exc:
                 lo = int(cfg.get("pause_min_sec") or 60)
@@ -653,6 +703,7 @@ def main() -> int:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--daemon", action="store_true")
     mode.add_argument("--test", action="store_true")
+    mode.add_argument("--wishes", action="store_true")
     args = ap.parse_args()
     cfg_path = Path(args.config)
 
@@ -663,6 +714,13 @@ def main() -> int:
     if args.test:
         with send_lock(cfg):
             return run_test(cfg)
+    if args.wishes:
+        try:
+            with send_lock(cfg):
+                return deliver_wishes(cfg)
+        except TelegramError as exc:
+            print(f"Telegram-Fehler: {exc}", file=sys.stderr)
+            return 1
 
     if not pending_packages(Path(cfg["outbox_dir"])):
         print("outbox empty")

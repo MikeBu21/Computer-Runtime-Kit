@@ -581,6 +581,21 @@ def _refresh_absorption_and_device_schedule(
     return state
 
 
+def apply_measurement_guard(live, messages, actions):
+    """Verbindungsverlust stoppt Schaltungen. Fehlende Messwerte tun das ebenfalls."""
+    if live.get("safe_state"):
+        note = str(live.get("watchdog_message") or "Verbindungsverlust.")
+        messages.append(note + " Die Steuerung schaltet nicht.")
+        return messages, []
+    if live.get("measurements_usable") is False:
+        messages.append(
+            "Keine Miner- oder Geräteschaltung: Messwerte fehlen oder der "
+            "Home-Assistant-Snapshot ist veraltet."
+        )
+        return messages, []
+    return messages, actions
+
+
 def run_tick(dry_run_override: Optional[bool] = None) -> Dict[str, Any]:
     global _last_action_times, _last_applied_action
 
@@ -1252,6 +1267,7 @@ def run_tick(dry_run_override: Optional[bool] = None) -> Dict[str, Any]:
         return (1, pr, ip)  # höchste Prio (niedrigerer rank) zuerst ein
 
     actions = sorted(actions, key=_apply_sort_key)
+    messages, actions = apply_measurement_guard(live, messages, actions)
     flex_blocked_no_anchor = False
 
     for act in actions:

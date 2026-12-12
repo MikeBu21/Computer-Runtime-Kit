@@ -1027,6 +1027,29 @@
         var(--surface);
     }
     .role-sum-panel .panel-title { margin: 0 0 0.35rem; }
+    .role-sum-toggle {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      width: 100%;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-weight: 700;
+      text-align: left;
+      cursor: pointer;
+    }
+    .role-sum-panel.is-collapsed .role-sum-toggle { margin-bottom: 0; }
+    .role-sum-arrow {
+      display: inline-block;
+      width: 0.85rem;
+      font-size: 0.8rem;
+      line-height: 1;
+      opacity: 0.85;
+    }
     .role-peak-row {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1284,7 +1307,11 @@
   {% endif %}
 
   <div class="panel role-sum-panel" id="role_sum_panel">
-    <h5 class="panel-title">Σ Rollenübersicht</h5>
+    <button type="button" class="panel-title role-sum-toggle" id="role_sum_toggle" aria-expanded="false" aria-controls="role_sum_body">
+      <span class="role-sum-arrow" aria-hidden="true">▸</span>
+      <span>Σ Rollenübersicht</span>
+    </button>
+    <div class="role-sum-body" id="role_sum_body" hidden>
     <div class="role-peak-row">
       <div class="role-sum-card role-monatsspitze" id="monatsspitze_box">
         <div class="role-sum-label">Monatsspitze</div>
@@ -1344,7 +1371,32 @@
         <div class="role-sum-value" id="role_sum_verbrauch">—</div>
       </div>
     </div>
+    </div>
   </div>
+  <script>
+    (function () {
+      var panel = document.getElementById("role_sum_panel");
+      var toggle = document.getElementById("role_sum_toggle");
+      var body = document.getElementById("role_sum_body");
+      var arrow = toggle && toggle.querySelector(".role-sum-arrow");
+      if (!panel || !toggle || !body || !arrow) return;
+      function setOpen(open) {
+        panel.classList.toggle("is-collapsed", !open);
+        body.hidden = !open;
+        toggle.setAttribute("aria-expanded", open ? "true" : "false");
+        arrow.textContent = open ? "▾" : "▸";
+      }
+      setOpen(false);
+      toggle.addEventListener("click", function () {
+        setOpen(body.hidden);
+      });
+      toggle.addEventListener("keydown", function (event) {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        setOpen(body.hidden);
+      });
+    })();
+  </script>
 
   <div class="mehrbedarf-panel" id="mehrbedarf_panel">
     <div class="mehrbedarf-top">
@@ -2423,6 +2475,15 @@
         .catch(() => {});
     }
 
+    function formatSignedFlowKw(n) {
+      const value = Number(n);
+      if (!isFinite(value)) return "n/a";
+      const rounded = Math.round(value * 1000) / 1000;
+      let text = rounded.toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
+      if (text === "-0" || text === "") text = "0";
+      if (rounded > 0) text = "+" + text;
+      return text + " kW";
+    }
     function formatBattery(soc) {
       if (soc === null || soc === undefined || soc === "" || soc === "n/a") return "n/a";
       const n = String(soc).replace("%", "").trim();
@@ -2445,14 +2506,12 @@
       wrap.classList.remove("charging", "discharging", "is-hidden");
       if (mode === "charging" && displayKw !== null && displayKw !== undefined) {
         wrap.classList.add("charging");
-        const n = Number(displayKw);
-        kwEl.textContent = (n > 0 ? "+" : "") + n.toFixed(1) + " kW";
+        kwEl.textContent = formatSignedFlowKw(displayKw);
         arrowEl.textContent = "→";
         arrowEl.title = "Laden (Pfeil zur Batterie)";
       } else if (mode === "discharging" && displayKw !== null && displayKw !== undefined) {
         wrap.classList.add("discharging");
-        const n = Number(displayKw);
-        kwEl.textContent = "+" + Math.abs(n).toFixed(1) + " kW";
+        kwEl.textContent = formatSignedFlowKw(displayKw);
         arrowEl.textContent = "→";
         arrowEl.title = "Entladen";
       } else {
@@ -3596,6 +3655,78 @@
     let flowConfigFieldKeys = [];
     let flowConfigLiveTimer = null;
     let flowConfigDashCfg = null;
+    let flowConfigLoadGen = 0;
+    const FLOW_DIRECT_SENSOR_FIELDS = {
+      pv: true,
+      wohnhaus: true,
+      battery_soc: true,
+      battery_power: true,
+    };
+
+    function flowDialogUsesDirectSensors(fieldKeys) {
+      return fieldKeys.length > 0 && fieldKeys.every(key => FLOW_DIRECT_SENSOR_FIELDS[key]);
+    }
+
+    function escapeFlowOption(text) {
+      return String(text == null ? "" : text)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function mapDirectSensors(rows) {
+      const list = Array.isArray(rows) ? rows : [];
+      const counts = {};
+      list.forEach(row => {
+        const name = String((row && row.name) || "").trim();
+        if (!name) return;
+        counts[name] = (counts[name] || 0) + 1;
+      });
+      return list.map(row => {
+        const name = String((row && row.name) || "").trim();
+        if (!name) return null;
+        const group = String(row.group || "").trim();
+        const value = row.value;
+        const missing = value === null || value === undefined || value === "";
+        const source = String(row.source || "Solarman direkt");
+        return {
+          entity_id: counts[name] > 1 && group ? (group + " · " + name) : name,
+          name: name,
+          group: group,
+          device: source,
+          state: missing ? "–" : String(value),
+          unit: String(row.unit || ""),
+          source: source,
+          available: true,
+          direct: true,
+        };
+      }).filter(Boolean);
+    }
+
+    function formatDirectSensorLabel(ent) {
+      const shown = (ent.state === null || ent.state === undefined || ent.state === "") ? "–" : ent.state;
+      const unit = ent.unit ? (" " + ent.unit) : "";
+      return ent.name + " · " + shown + unit + " · " + (ent.source || "Solarman direkt");
+    }
+
+    function loadFlowPickerEntities(useDirect) {
+      if (useDirect) {
+        return fetch("/api/energie/datenquelle").then(r => r.json()).then(data => {
+          const entities = mapDirectSensors(data && data.sensors);
+          return {
+            entities: entities,
+            message: entities.length
+              ? ""
+              : "Keine Wechselrichter-Sensoren. Die direkte Lesung hat noch keine Sensorliste.",
+          };
+        });
+      }
+      return fetch("/api/ha/entities").then(r => r.json()).then(data => ({
+        entities: (data && data.entities) || [],
+        message: (data && data.message) || "",
+      }));
+    }
 
     function formatFlowLiveValue(key, value) {
       if (value === null || value === undefined) return "n/a";
@@ -3606,12 +3737,14 @@
     function buildEntityOptions(selectedId) {
       let html = '<option value="">— Sensor wählen —</option>';
       flowConfigEntities.forEach(ent => {
-        const label = ent.device + " · " + ent.name + " (" + ent.state + (ent.unit ? " " + ent.unit : "") + ")";
+        const label = ent.direct
+          ? formatDirectSensorLabel(ent)
+          : (ent.device + " · " + ent.name + " (" + ent.state + (ent.unit ? " " + ent.unit : "") + ")");
         const sel = ent.entity_id === selectedId ? " selected" : "";
-        html += '<option value="' + ent.entity_id + '"' + sel + '>' + label + '</option>';
+        html += '<option value="' + escapeFlowOption(ent.entity_id) + '"' + sel + '>' + escapeFlowOption(label) + '</option>';
       });
       if (selectedId && !flowConfigEntities.some(e => e.entity_id === selectedId)) {
-        html += '<option value="' + selectedId + '" selected>' + selectedId + '</option>';
+        html += '<option value="' + escapeFlowOption(selectedId) + '" selected>' + escapeFlowOption(selectedId) + '</option>';
       }
       return html;
     }
@@ -3810,7 +3943,9 @@
             const v = parseEntityPreviewValue(s.entity_id, fieldKey);
             const short = s.entity_id.split(".").pop();
             const valTxt = v === null ? "?" : formatFlowLiveValue(fieldKey, v);
-            return (s.sign === "-" ? "−" : "+") + " " + short + " (" + valTxt + ")";
+            const known = flowConfigEntities.find(e => e.entity_id === s.entity_id);
+            const shortLabel = known && known.direct ? known.name : short;
+            return (s.sign === "-" ? "−" : "+") + " " + shortLabel + " (" + valTxt + ")";
           })
           .join(" · ");
         el.textContent = "Summe: " + formatFlowLiveValue(fieldKey, sum) + " · " + parts;
@@ -3818,6 +3953,8 @@
     }
 
     function openFlowConfigModal(fieldKeys, title) {
+      const loadGen = ++flowConfigLoadGen;
+      const useDirectSensors = flowDialogUsesDirectSensors(fieldKeys);
       flowConfigFieldKeys = fieldKeys;
       const overlay = document.getElementById("flow_config_overlay");
       const titleEl = document.getElementById("flow_config_title");
@@ -3836,19 +3973,25 @@
       Promise.all([
         fetch("/api/ha/mapping").then(r => r.json()),
         fetch("/api/dashboard/config").then(r => r.json()),
-        fetch("/api/ha/entities").then(r => r.json()),
+        loadFlowPickerEntities(useDirectSensors),
       ])
         .then(([mappingData, dashData, entitiesData]) => {
+          if (loadGen !== flowConfigLoadGen) return;
           flowConfigEntities = entitiesData.entities || [];
           flowConfigDashCfg = dashData.config || {};
           if (!flowConfigEntities.length && statusEl) {
-            statusEl.textContent = entitiesData.message || "Keine Home-Assistant-Sensoren geliefert.";
+            statusEl.textContent = entitiesData.message || (useDirectSensors
+              ? "Keine Wechselrichter-Sensoren. Die direkte Lesung hat noch keine Sensorliste."
+              : "Keine Home-Assistant-Sensoren geliefert.");
             statusEl.className = "flow-config-status err";
           }
           function reloadEntities() {
-            fetch("/api/ha/entities")
-              .then(r => r.json())
-              .then(d => { flowConfigEntities = d.entities || []; refreshFlowConfigLive(); })
+            loadFlowPickerEntities(useDirectSensors)
+              .then(d => {
+                if (loadGen !== flowConfigLoadGen) return;
+                flowConfigEntities = d.entities || [];
+                refreshFlowConfigLive();
+              })
               .catch(() => {});
           }
           if (flowConfigLiveTimer) clearInterval(flowConfigLiveTimer);
@@ -3884,8 +4027,12 @@
             let sensors = (entry.sensors && entry.sensors.length)
               ? entry.sensors.map(s => ({ entity_id: s.entity_id || "", sign: s.sign || "+" }))
               : (entry.entity_id ? [{ entity_id: entry.entity_id, sign: "+" }] : []);
-            // Unavailable Alt-Sensoren aus der Zuordnungszeile entfernen
-            sensors = sensors.filter(s => !s.entity_id || availableIds.has(s.entity_id));
+            // HA-Dialoge: nicht mehr lieferbare Entity-IDs aus der Zeile nehmen.
+            // PV, Batterie, Wohnhaus behalten die gespeicherte Wahl, die Liste selbst
+            // kommt aus der direkten Solarman-Lesung.
+            if (!useDirectSensors) {
+              sensors = sensors.filter(s => !s.entity_id || availableIds.has(s.entity_id));
+            }
             if (key === "battery_soc" && sensors.length > 1) {
               sensors = [sensors[sensors.length - 1]];
             }
@@ -3911,6 +4058,7 @@
           overlay.setAttribute("aria-hidden", "false");
         })
         .catch(() => {
+          if (loadGen !== flowConfigLoadGen) return;
           if (statusEl) {
             statusEl.textContent = "Konfiguration konnte nicht geladen werden.";
             statusEl.className = "flow-config-status err";
@@ -3919,6 +4067,7 @@
     }
 
     function closeFlowConfigModal() {
+      flowConfigLoadGen++;
       const overlay = document.getElementById("flow_config_overlay");
       if (overlay) {
         overlay.classList.remove("open");

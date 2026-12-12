@@ -361,6 +361,18 @@ def run_test() -> Dict[str, Any]:
     return {"ok": False, "message": "Testnachricht fehlgeschlagen (siehe Detail).", "detail": text}
 
 
+def send_wishes_now() -> Dict[str, Any]:
+    """Änderungswunsch als eigene Telegram-Nachricht. Der Fehlerbericht bleibt unverändert."""
+    code, text = _run_sender("--wishes")
+    if code == 0:
+        return {"ok": True, "message": "Änderungswunsch per Telegram gesendet.", "detail": text}
+    return {
+        "ok": False,
+        "message": "Gespeichert. Telegram-Versand des Änderungswunsches ist fehlgeschlagen.",
+        "detail": text or f"exit {code}",
+    }
+
+
 def run_send_now() -> Dict[str, Any]:
     """Send pending outbox packages; with an empty outbox send a test message instead."""
     code, text = _run_sender()
