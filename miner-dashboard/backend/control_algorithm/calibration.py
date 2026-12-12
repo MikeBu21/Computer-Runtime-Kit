@@ -170,6 +170,24 @@ def run_evening_calibration(
     actual_hours = get_actual_pv_kwh_by_hours_today(base_dir)
 
     if float(predicted_total) < min_predicted_kwh or actual_total < min_actual_kwh:
+        # Niedriger Ist-Ertrag bleibt Lernabbruch (PR, Pace). Der Tag kommt
+        # trotzdem in die Historie, ausgeschlossen, als Vergleich für die Musterschätzung.
+        if actual_total < min_actual_kwh:
+            history: List[Dict[str, Any]] = list(state.get("yield_history") or [])
+            history.append(
+                {
+                    "date": today,
+                    "predicted": round(float(predicted_total), 2),
+                    "actual": round(float(actual_total), 2),
+                    "predicted_slots": predicted_slots,
+                    "actual_slots": actual_slots,
+                    "predicted_hours": predicted_hours,
+                    "actual_hours": actual_hours,
+                    "excluded": True,
+                    "skipped_low_values": True,
+                }
+            )
+            state["yield_history"] = history[-14:]
         state["last_calibration"] = datetime.now().isoformat()
         state["last_calibration_note"] = "skipped_low_values"
         return state

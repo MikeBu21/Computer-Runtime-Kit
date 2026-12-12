@@ -5236,6 +5236,36 @@ def clear_surplus_charge() -> Dict[str, Any]:
     return save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
 
 
+def _export_must_charge(settings: Dict[str, Any], live: Optional[Dict[str, Any]]) -> bool:
+    """Einspeisung bei nicht vollem Akku muss in den Speicher, nicht ins Netz."""
+    soc = _live_soc(live)
+    if soc is not None and float(soc) >= SOC_FULL:
+        return False
+    if settings.get("surplus_charge_hold"):
+        return True
+    if soc is None or not live:
+        return False
+    try:
+        grid = live.get("grid_kw")
+        return grid is not None and float(grid) < -0.05
+    except (TypeError, ValueError):
+        return False
+
+
+def _surplus_kw_for_export(settings: Dict[str, Any], live: Optional[Dict[str, Any]]) -> float:
+    try:
+        kw = float(settings.get("surplus_charge_kw") or 0)
+    except (TypeError, ValueError):
+        kw = 0.0
+    if kw > 0.05:
+        return round(kw, 3)
+    try:
+        grid = 0.0 if not live else float(live.get("grid_kw") or 0)
+    except (TypeError, ValueError):
+        grid = 0.0
+    return round(max(0.0, -grid), 3)
+
+
 def apply_write(
     settings: Dict[str, Any],
     plan: Dict[str, Any],
@@ -5247,8 +5277,14 @@ def apply_write(
 
     if not register_writes_allowed():
         return _write_result(False, "Schreiben aus. Kein zweiter Schreiber, direkter Weg nicht freigegeben.")
-    if settings.get("surplus_charge_hold") and not settings.get("manual_off"):
-        return _write_surplus_charge(settings, float(settings.get("surplus_charge_kw") or 0))
+    if settings.get("surplus_charge_hold") and _live_soc(live) is not None and float(_live_soc(live)) >= SOC_FULL:
+        settings = save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
+    if not settings.get("manual_off") and _export_must_charge(settings, live):
+        kw = _surplus_kw_for_export(settings, live)
+        if kw > 0.05:
+            if not settings.get("surplus_charge_hold"):
+                settings = save_settings({"surplus_charge_hold": True, "surplus_charge_kw": kw})
+            return _write_surplus_charge(settings, kw)
     if _sample_is_stale(live):
         return _write_result(False, "Messwerte älter als ein Schreibtakt. Nichts berechnet oder geschrieben.")
     sock = sock_soc_status(settings)

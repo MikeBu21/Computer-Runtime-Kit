@@ -25,7 +25,19 @@ _PROFILE_CANDIDATES = (
     Path("/home/piminer/homeassistant/config/custom_components/solarman/inverter_definitions/deye_hybrid.yaml"),
     BACKEND_DIR.parents[2] / "homeassistant/config/custom_components/solarman/inverter_definitions/deye_hybrid.yaml",
 )
-_WRITABLE = {"number", "switch", "select"}
+_WRITABLE = {"number", "switch", "select", "time"}
+# Seitenleiste wie in der DA Cloud. Control ist die Selbstprüfung und der
+# Geräte-Ein/Aus-Schalter; die kommen nicht in den Sonderbetrieb.
+# Menüs aus dem Handbuch SUN-5/12K-SG04LP3, Kapitel 5.5 bis 5.10.
+# Control (Selbstprüfung, Geräte-Ein/Aus) und die Ladeeffizienz sind dort keine Einstellfelder.
+_SKIP_NAMES = {"battery charging efficiency"}
+_SIDEBAR_ORDER = (
+    "Battery Setting",
+    "System Work Mode",
+    "Grid Setting",
+    "Generator Port",
+    "Advanced Function",
+)
 _SWITCH_ON = {"1", "an", "ein", "on", "true", "yes", "ja"}
 
 
@@ -64,6 +76,69 @@ def _lookup_options(item: Dict[str, Any]) -> List[Dict[str, str]]:
     return options
 
 
+def _optional_number(raw: Any) -> Optional[float]:
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _bounds(item: Dict[str, Any], kind: str, scale: float) -> tuple:
+    """Anzeige-Grenzen. configurable ist schon in der Einheit, range steht im Rohwert."""
+    if kind in ("switch", "select"):
+        return None, None, None
+    configurable = item.get("configurable") if isinstance(item.get("configurable"), dict) else {}
+    minimum = _optional_number(configurable.get("min"))
+    maximum = _optional_number(configurable.get("max"))
+    step = _optional_number(configurable.get("step"))
+    if minimum is None and maximum is None:
+        span = item.get("range") if isinstance(item.get("range"), dict) else {}
+        raw_min = _optional_number(span.get("min"))
+        raw_max = _optional_number(span.get("max"))
+        if kind == "time":
+            minimum, maximum = raw_min, raw_max
+        else:
+            if raw_min is not None:
+                minimum = raw_min * scale
+            if raw_max is not None:
+                maximum = raw_max * scale
+    if kind == "number" and step is None:
+        step = scale if scale < 1 else 1.0
+    return minimum, maximum, step
+
+
+def _sidebar_group(source: str, name: str) -> Optional[str]:
+    """Menü wie im Handbuch des SUN-12K-SG04LP3. None bleibt aus der Seitenleiste."""
+    if source.strip().lower() == "control":
+        return None
+    text = name.strip().lower()
+    if text in _SKIP_NAMES:
+        return None
+    if text in {
+        "work mode",
+        "energy pattern",
+        "pv power",
+        "off grid",
+        "time of use",
+        "zero export power",
+        "export surplus",
+        "export surplus power",
+        "grid peak shaving",
+    } or text.startswith("program "):
+        return "System Work Mode"
+    if text.startswith("grid"):
+        return "Grid Setting"
+    if text.startswith("smartload") or text in {"io mode", "generator min pv power", "generator grid side"} or "microinverter" in text:
+        return "Generator Port"
+    if text in {"generator peak shaving", "meter"}:
+        return "Advanced Function"
+    if text.startswith("generator") or text == "charging signal" or text.startswith("battery"):
+        return "Battery Setting"
+    return None
+
+
 def _catalog_row(group: str, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     platform = str(item.get("platform") or "").strip().lower()
     if platform not in _WRITABLE:
@@ -75,24 +150,43 @@ def _catalog_row(group: str, item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         register = int(registers[0]) & 0xFFFF
     except (TypeError, ValueError):
         return None
+    kind = platform
     name = str(item.get("name") or "").strip()
+    if not name and kind == "switch":
+        name = "Ein/Aus"
     if not name:
         return None
-    kind = platform
+    sidebar = _sidebar_group(group, name)
+    if sidebar is None:
+        return None
     options = _lookup_options(item) if kind == "select" else []
     if kind == "switch":
-        options = [{"value": "0", "label": "Aus"}, {"value": "1", "label": "An"}]
+        value_map = item.get("value") if isinstance(item.get("value"), dict) else {}
+        try:
+            on_value = int(value_map.get("on", value_map.get(True, 1))) & 0xFFFF
+            off_value = int(value_map.get("off", value_map.get(False, 0))) & 0xFFFF
+        except (TypeError, ValueError):
+            on_value, off_value = 1, 0
+        options = [
+            {"value": str(off_value), "label": "Aus"},
+            {"value": str(on_value), "label": "An"},
+        ]
+    scale = _scale(item.get("scale", 1))
+    minimum, maximum, step = _bounds(item, kind, scale)
     return {
         "id": f"{register:04X}",
         "name": name,
-        "group": group,
+        "group": sidebar,
         "register": register,
         "kind": kind,
         "unit": str(item.get("uom") or ""),
-        "scale": _scale(item.get("scale", 1)),
+        "scale": scale,
         "signed": int(item.get("rule") or 0) == 2,
         "description": str(item.get("description") or ""),
         "options": options,
+        "minimum": minimum,
+        "maximum": maximum,
+        "step": step,
     }
 
 
@@ -116,6 +210,8 @@ def catalog() -> tuple:
                 continue
             seen.add(row["register"])
             rows.append(row)
+    order = {name: index for index, name in enumerate(_SIDEBAR_ORDER)}
+    rows.sort(key=lambda row: order.get(row["group"], len(order)))
     return tuple(rows)
 
 
@@ -135,59 +231,129 @@ def steuerung_blocks() -> bool:
     )
 
 
-def _load_raw() -> List[Dict[str, Any]]:
+def _public_values(values: Dict[int, str]) -> Dict[str, str]:
+    return {str(register): text for register, text in sorted(values.items())}
+
+
+def _register_of(raw: Any) -> Optional[int]:
+    try:
+        return int(raw) & 0xFFFF
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_payload() -> Dict[str, Any]:
     if not STORE_FILE.is_file():
-        return []
+        return {}
     try:
         payload = json.loads(STORE_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return []
-    fields = payload.get("fields") if isinstance(payload, dict) else None
-    if not isinstance(fields, list):
-        return []
-    return _normalize(fields)
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
-def _normalize(fields: Any) -> List[Dict[str, Any]]:
-    known = catalog_by_register()
-    out: List[Dict[str, Any]] = []
-    if not isinstance(fields, list):
-        return out
-    for row in fields:
+def _display_value(register: int, value: str) -> str:
+    item = catalog_by_register().get(register)
+    if item is None or item["kind"] != "time" or not value or ":" in value:
+        return value
+    try:
+        return from_raw(item, int(round(float(value.replace(",", ".")))))
+    except (TypeError, ValueError):
+        return value
+
+
+def _remember(out: Dict[int, str], register: Optional[int], value: Any) -> None:
+    if register is None or register not in catalog_by_register():
+        return
+    text = "" if value is None else str(value).strip()
+    if text == "":
+        return
+    out[register] = _display_value(register, text)
+
+
+def _load_values() -> Dict[int, str]:
+    """Wert je Register. Neue Datei unter values, ältere benannte Zeilen unter fields."""
+    payload = _load_payload()
+    out: Dict[int, str] = {}
+    values = payload.get("values")
+    if isinstance(values, dict):
+        for key, value in values.items():
+            _remember(out, _register_of(key), value)
+    for row in payload.get("fields") or []:
         if not isinstance(row, dict):
             continue
-        try:
-            register = int(row.get("register")) & 0xFFFF
-        except (TypeError, ValueError):
+        register = _register_of(row.get("register"))
+        if register in out:
             continue
-        if register not in known:
-            continue
-        value = "" if row.get("value") is None else str(row.get("value")).strip()
-        out.append(
-            {
-                "name": str(row.get("name") or "").strip(),
-                "register": register,
-                "value": value,
-            }
-        )
+        _remember(out, register, row.get("value"))
     return out
 
 
-def _store(fields: List[Dict[str, Any]]) -> None:
+def _parse_submission(fields: Any) -> Dict[int, str]:
+    out: Dict[int, str] = {}
+    if isinstance(fields, dict):
+        rows = [{"register": key, "value": value} for key, value in fields.items()]
+    elif isinstance(fields, list):
+        rows = fields
+    else:
+        return out
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        register = _register_of(row.get("register"))
+        if register is None or register not in catalog_by_register():
+            continue
+        text = "" if row.get("value") is None else str(row.get("value")).strip()
+        out[register] = _display_value(register, text) if text else ""
+    return out
+
+
+def _load_name() -> str:
+    return str(_load_payload().get("name") or "").strip()
+
+
+def _store(values: Dict[int, str], name: Optional[str] = None) -> None:
+    kept = {register: text for register, text in values.items() if str(text).strip() != ""}
+    label = _load_name() if name is None else str(name).strip()
     STORE_FILE.write_text(
-        json.dumps({"fields": fields}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps({"name": label, "values": _public_values(kept)}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
 
 def load_view() -> Dict[str, Any]:
-    return {"ok": True, "catalog": list(catalog()), "fields": _load_raw()}
+    return {
+        "ok": True,
+        "catalog": list(catalog()),
+        "values": _public_values(_load_values()),
+        "name": _load_name(),
+    }
 
 
-def save_fields(fields: Any) -> Dict[str, Any]:
-    stored = _normalize(fields)
-    _store(stored)
-    return {"ok": True, "message": "Gespeichert.", "fields": stored}
+def save_fields(fields: Any, name: Any = None) -> Dict[str, Any]:
+    stored = {register: value for register, value in _parse_submission(fields).items() if value != ""}
+    label = _load_name() if name is None else str(name or "").strip()
+    _store(stored, name=label)
+    return {"ok": True, "message": "Gespeichert.", "values": _public_values(stored), "name": label}
+
+
+def _time_raw(text: str) -> int:
+    cleaned = text.strip().replace(".", ":")
+    if ":" in cleaned:
+        hour_text, minute_text = cleaned.split(":", 1)
+        hour = int(hour_text or 0)
+        minute = int(minute_text or 0)
+    else:
+        digits = "".join(ch for ch in cleaned if ch.isdigit())
+        if not digits:
+            raise ValueError("Uhrzeit ungültig")
+        if len(digits) <= 2:
+            hour, minute = int(digits), 0
+        else:
+            hour, minute = int(digits[:-2] or 0), int(digits[-2:])
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        raise ValueError("Uhrzeit ungültig")
+    return hour * 100 + minute
 
 
 def to_raw(item: Dict[str, Any], value: str) -> int:
@@ -195,7 +361,12 @@ def to_raw(item: Dict[str, Any], value: str) -> int:
     if text == "":
         raise ValueError("Wert fehlt")
     kind = item["kind"]
+    if kind == "time":
+        return _time_raw(text)
     if kind == "switch":
+        for option in item.get("options") or []:
+            if text == str(option.get("value")) or text.lower() == str(option.get("label") or "").lower():
+                return int(option["value"]) & 0xFFFF
         return 1 if text.lower() in _SWITCH_ON else 0
     if kind == "select":
         for option in item.get("options") or []:
@@ -216,8 +387,13 @@ def to_raw(item: Dict[str, Any], value: str) -> int:
 
 def from_raw(item: Dict[str, Any], raw: int) -> str:
     word = int(raw) & 0xFFFF
+    if item["kind"] == "time":
+        hour, minute = divmod(word, 100)
+        if hour > 23 or minute > 59:
+            return f"{word:04d}"
+        return f"{hour:02d}:{minute:02d}"
     if item["kind"] == "switch":
-        return "1" if word else "0"
+        return str(word) if word else "0"
     if item["kind"] == "select":
         return str(word)
     signed = word - 0x10000 if item.get("signed") and word >= 0x8000 else word
@@ -252,66 +428,72 @@ def _send_register(host: str, port: int, unit: int, serial: int, address: int, r
     write_register(host, port, unit, address, raw, serial)
 
 
-def _rows(fields: Any) -> List[Dict[str, Any]]:
-    return _normalize(fields) if fields is not None else _load_raw()
+def _filled(fields: Any) -> List[Dict[str, Any]]:
+    """Nur gesetzte Werte. fields is None nimmt den gespeicherten Stand."""
+    source = _load_values() if fields is None else _parse_submission(fields)
+    known = catalog_by_register()
+    rows: List[Dict[str, Any]] = []
+    for register, value in sorted(source.items()):
+        if value == "" or register not in known:
+            continue
+        rows.append({"register": register, "value": value, "name": known[register]["name"]})
+    return rows
 
 
-def _named(rows: List[Dict[str, Any]]) -> Optional[str]:
-    if not rows:
-        return "Keine Felder zum Schreiben."
-    missing = [row for row in rows if not row["name"]]
-    if missing:
-        return "Jedes Feld braucht einen eigenen Namen."
-    empty = [row["name"] for row in rows if row["value"] == ""]
-    if empty:
-        return "Wert fehlt bei " + empty[0] + "."
-    return None
+def _answer_values(fields: Any) -> Dict[str, str]:
+    source = _load_values() if fields is None else _parse_submission(fields)
+    return _public_values({register: value for register, value in source.items() if value != ""})
 
 
 def read_fields(fields: Any = None) -> Dict[str, Any]:
+    """Jedes Katalog-Register lesen. fields wird nicht ausgewertet."""
+    del fields
     from bms_seite import read_holding
 
-    rows = _rows(fields)
-    if not rows:
-        return {"ok": False, "message": "Keine Felder zum Lesen.", "fields": []}
-    unnamed = [row for row in rows if not row["name"]]
-    if unnamed:
-        return {"ok": False, "message": "Jedes Feld braucht einen eigenen Namen.", "fields": rows}
-    known = catalog_by_register()
+    items = list(catalog())
+    if not items:
+        return {"ok": False, "message": "Keine Felder zum Lesen.", "values": {}}
     try:
         host, port, unit, serial = _connection()
     except OSError as exc:
-        return {"ok": False, "message": str(exc), "fields": rows}
-    updated: List[Dict[str, Any]] = []
-    for row in rows:
-        item = known[row["register"]]
+        return {"ok": False, "message": str(exc), "values": _public_values(_load_values())}
+    updated: Dict[int, str] = {}
+    for item in items:
         try:
-            raw = read_holding(host, port, unit, serial, row["register"])
+            raw = read_holding(host, port, unit, serial, item["register"])
         except OSError as exc:
-            return {"ok": False, "message": f"{row['name']}: {exc}", "fields": rows}
-        updated.append({**row, "value": from_raw(item, raw)})
+            return {
+                "ok": False,
+                "message": f"{item['name']}: {exc}",
+                "values": _public_values(_load_values()),
+            }
+        updated[item["register"]] = from_raw(item, raw)
     _store(updated)
-    return {"ok": True, "message": "Vom Wechselrichter gelesen.", "fields": updated}
+    return {"ok": True, "message": "Vom Wechselrichter gelesen.", "values": _public_values(updated)}
 
 
 def write_fields(fields: Any = None) -> Dict[str, Any]:
     if steuerung_blocks():
-        return {"ok": False, "blocked": True, "message": WRITE_BLOCKED_MESSAGE, "fields": _rows(fields)}
-    rows = _rows(fields)
-    problem = _named(rows)
-    if problem:
-        return {"ok": False, "message": problem, "fields": rows}
+        return {
+            "ok": False,
+            "blocked": True,
+            "message": WRITE_BLOCKED_MESSAGE,
+            "values": _answer_values(fields),
+        }
+    rows = _filled(fields)
+    if not rows:
+        return {"ok": False, "message": "Keine Felder zum Schreiben.", "values": _answer_values(fields)}
     known = catalog_by_register()
     try:
         host, port, unit, serial = _connection()
     except OSError as exc:
-        return {"ok": False, "message": str(exc), "fields": rows}
+        return {"ok": False, "message": str(exc), "values": _answer_values(fields)}
     for row in rows:
         item = known[row["register"]]
         try:
             raw = to_raw(item, row["value"])
             _send_register(host, port, unit, serial, row["register"], raw)
         except (OSError, ValueError) as exc:
-            return {"ok": False, "message": f"{row['name']}: {exc}", "fields": rows}
-    _store(rows)
-    return {"ok": True, "message": SUCCESS_MESSAGE, "fields": rows}
+            return {"ok": False, "message": f"{row['name']}: {exc}", "values": _answer_values(fields)}
+    _store({row["register"]: row["value"] for row in rows})
+    return {"ok": True, "message": SUCCESS_MESSAGE, "values": _answer_values(fields)}

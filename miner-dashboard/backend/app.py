@@ -828,13 +828,13 @@ def api_bms_sonderbetrieb():
         return jsonify(load_view())
     payload = request.get_json(silent=True) or {}
     action = str(payload.get("action") or request.form.get("action") or "save")
-    fields = payload.get("fields")
+    incoming = payload.get("values", payload.get("fields"))
     if action == "read":
-        result = read_fields(fields)
-    elif fields is None:
+        result = read_fields()
+    elif incoming is None:
         result = {"ok": False, "message": "Felder fehlen."}
     else:
-        result = save_fields(fields)
+        result = save_fields(incoming, name=payload.get("name"))
     code = 200 if result.get("ok") else 400
     return jsonify(result), code
 
@@ -844,7 +844,7 @@ def api_bms_sonderbetrieb_write():
     from sonderbetrieb import write_fields
 
     payload = request.get_json(silent=True) or {}
-    result = write_fields(payload.get("fields"))
+    result = write_fields(payload.get("values", payload.get("fields")))
     code = 200 if result.get("ok") else 409
     return jsonify(result), code
 

@@ -177,6 +177,53 @@ class FeedHoldTests(unittest.TestCase):
 
 
 class ProgramAndReleaseTests(unittest.TestCase):
+    def test_covers_export_writes_charge_setpoint_not_electrician_limits(self):
+        """Nicht voller Akku und Einspeisung: Lade-Soll, nie 13180 W / 240 A / Solar Sell an."""
+        captured = {}
+
+        def send(_settings, _serial, writes, _raw):
+            captured["writes"] = list(writes)
+            for address, _name, value in writes:
+                bms_seite._confirmed[int(address)] = int(value)
+            return {"command_sent": True, "write_text": "Geschrieben und zurückgelesen: ok."}
+
+        settings = {
+            "inverter": "deye_hybrid",
+            "real_mode": False,
+            "manual_off": False,
+            "surplus_charge_hold": False,
+            "surplus_charge_kw": 0.0,
+            "modbus_host": "192.168.1.176",
+            "modbus_port": 8899,
+            "modbus_unit": 1,
+            "known_entry_ids": [],
+            "install_max_charge_a": 240,
+            "install_max_discharge_a": 240,
+            "install_max_sell_w": 13180,
+            "install_solar_sell": 1,
+        }
+        live = {"soc_percent": 50.0, "grid_kw": -4.2, "battery_kw": 1.0, "sampled_at": time.time()}
+        link = {"lookup": "sg04lp3", "model": "SUN-12K-SG04LP3", "serial": 5}
+        bms_seite._confirmed.clear()
+        with mock.patch.object(bms_seite, "resolve_ha_link", return_value=link), mock.patch.object(
+            bms_seite, "_send_verified", side_effect=send
+        ), mock.patch.object(bms_seite, "save_settings", side_effect=lambda updates: {**settings, **updates}), mock.patch.object(
+            bms_seite, "_release_writes", side_effect=AssertionError("Elektrikerwerte dürfen nicht darüber geschrieben werden")
+        ):
+            result = bms_seite.apply_write(settings, {"target_grid_kw": 0}, live)
+        values = _by_addr(captured["writes"])
+        self.assertNotIn(13180, values.values())
+        self.assertEqual(values[0x008F], 0)
+        self.assertEqual(values[0x006D], 0)
+        self.assertEqual(values[0x0091], 0)
+        self.assertGreater(values[0x006C], 0)
+        self.assertTrue(result["accepted"])
+        self.assertTrue(
+            bms_seite._surplus_accepted(
+                {"max_export_w": "0", "max_discharge_a": "0", "solar_sell": "off"}
+            )
+        )
+
     def test_tou_program_rows(self):
         values = _by_addr(_tou_program_writes(_item(), 100, 1, with_power=True))
         self.assertEqual(values[0x00A6], 100)
