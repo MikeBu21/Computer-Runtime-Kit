@@ -490,7 +490,7 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
 
     Dieselbe Liste wie GET /api/energie/datenquelle, Feld sensors.
     Batterie- und Netzvorzeichen folgen den Steuerkarten: Batterie ist
-    negierte Watt/1000, Netz ist Watt/1000. PV ist PV1+PV2, Wohnhaus ist
+    negierte Watt/1000, Netz ist Watt/1000. PV ist PV1+PV2 plus Microinverter Power, Wohnhaus ist
     Total Load Power. Home Assistant und der HA-Cache werden nicht gelesen.
     """
     if sample is None:
@@ -521,10 +521,13 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
 
     pv1 = _direct_sensor_number(by_name.get("PV1 Power"))
     pv2 = _direct_sensor_number(by_name.get("PV2 Power"))
+    micro = _direct_sensor_number(by_name.get("Microinverter Power"))
     if pv1 is None or pv2 is None:
         pv_kw = None
     else:
         pv_kw = (pv1 + pv2) / 1000.0
+        if micro is not None:
+            pv_kw += micro / 1000.0
     grid_w = _direct_sensor_number(by_name.get("Total Grid Power"))
     load_w = _direct_sensor_number(by_name.get("Total Load Power"))
     soc = _direct_sensor_number(by_name.get("Battery SOC"))
@@ -554,7 +557,7 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
         "battery_mode": battery_mode,
         "battery_display_kw": battery_display,
         "sensors": {
-            "pv": ["PV1 Power", "PV2 Power"],
+            "pv": ["PV1 Power", "PV2 Power"] + (["Microinverter Power"] if micro is not None else []),
             "battery_soc": "Battery SOC",
             "battery_power": "Battery Power",
             "grid": "Total Grid Power",
@@ -575,7 +578,7 @@ def _direct_kw_number(text: Any) -> Optional[float]:
 def direct_role_numbers(sample: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Dieselben vier Direktwerte wie die Stromfluss-Kacheln, in kW bzw. Prozent.
 
-    Erzeugung ist PV1+PV2, Netz ist Total Grid Power, Verbraucher ist
+    Erzeugung ist PV1+PV2 plus Microinverter Power, Netz ist Total Grid Power, Verbraucher ist
     Total Load Power, Speicher ist die Batterieleistung mit dem Kachelvorzeichen.
     Ein gewählter Name, der wie eine Home-Assistant-Entität gespeichert ist,
     wird hier nicht im HA-Snapshot gesucht.

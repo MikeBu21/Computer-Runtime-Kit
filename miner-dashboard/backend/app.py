@@ -2638,12 +2638,63 @@ def _schedule_pi_reboot() -> str | None:
 def reboot():
     if not session.get('logged_in'):
         return redirect(url_for('login'))
+    try:
+        from pi_auto_reboot import mark_rebooted
+        from pi_auto_reboot import status as auto_reboot_status
+
+        auto_reboot = auto_reboot_status()
+    except Exception:
+        mark_rebooted = None
+        auto_reboot = {
+            "enabled": False,
+            "interval_days": 30,
+            "interval_label": "einmal pro Monat",
+            "next_due_at": None,
+        }
+
     error = None
     scheduled = False
     if request.method == 'POST':
         error = _schedule_pi_reboot()
         scheduled = error is None
-    return render_template('reboot.html', error=error, scheduled=scheduled)
+        if scheduled and mark_rebooted is not None:
+            try:
+                mark_rebooted()
+            except Exception:
+                pass
+    return render_template(
+        'reboot.html',
+        error=error,
+        scheduled=scheduled,
+        auto_reboot=auto_reboot,
+    )
+
+
+@app.route('/api/reboot/auto', methods=['GET', 'POST'])
+def api_reboot_auto():
+    if not session.get('logged_in'):
+        return jsonify({"ok": False, "message": "Nicht angemeldet."}), 401
+    from pi_auto_reboot import save_settings as save_auto_reboot
+    from pi_auto_reboot import status as auto_reboot_status
+
+    if request.method == 'GET':
+        return jsonify({"ok": True, **auto_reboot_status()})
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        payload = {}
+    if not payload and request.form:
+        payload = {
+            "enabled": request.form.get("enabled") in ("1", "true", "on"),
+            "interval_days": request.form.get("interval_days"),
+        }
+    updates = {}
+    if "enabled" in payload:
+        updates["enabled"] = bool(payload.get("enabled"))
+    if "interval_days" in payload and payload.get("interval_days") not in (None, ""):
+        updates["interval_days"] = payload.get("interval_days")
+    if updates:
+        save_auto_reboot(updates)
+    return jsonify({"ok": True, "message": "Auto-Neustart gespeichert.", **auto_reboot_status()})
 
 
 
@@ -3086,6 +3137,25 @@ def _maybe_tick_grundverbrauch(base: str) -> None:
         pass
 
 
+_auto_reboot_tick_at = 0.0
+AUTO_REBOOT_CHECK_SEC = 60.0
+
+
+def _maybe_tick_auto_reboot() -> None:
+    """Fälligen Auto-Neustart einmal pro Minute prüfen."""
+    global _auto_reboot_tick_at
+    now = time.time()
+    if now - _auto_reboot_tick_at < AUTO_REBOOT_CHECK_SEC:
+        return
+    _auto_reboot_tick_at = now
+    try:
+        from pi_auto_reboot import maybe_fire_reboot
+
+        maybe_fire_reboot(_schedule_pi_reboot)
+    except Exception:
+        pass
+
+
 def _energy_stats_loop():
     base = os.path.dirname(__file__)
     while True:
@@ -3093,6 +3163,7 @@ def _energy_stats_loop():
             update_monthly_peak(base)
             maybe_record_sample(base)
             _maybe_tick_grundverbrauch(base)
+            _maybe_tick_auto_reboot()
         except Exception:
             pass
         time.sleep(5)

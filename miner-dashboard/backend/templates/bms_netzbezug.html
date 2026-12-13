@@ -17,19 +17,32 @@
   .ceiling { font-size:0.72rem; color:#ffb300; margin-left:0.35rem; }
   .mode-heading { font-size: 1.85rem; font-weight: 800; margin: 1.5rem 0 0.7rem; letter-spacing: 0.01em; }
   .sonder-name { max-width: 36rem; margin-bottom: 0.85rem; }
-  .sonder-shell { display: grid; grid-template-columns: 220px 1fr; min-height: 24rem; border: 1px solid var(--border); border-radius: 12px; background: #0e141c; overflow: hidden; }
-  .sonder-nav { border-right: 1px solid var(--border); background: #0b1016; padding: 0.35rem 0; }
-  .sonder-nav button { display: block; width: 100%; text-align: left; background: transparent; color: var(--muted); border: 0; border-left: 3px solid transparent; padding: 0.72rem 0.9rem; cursor: pointer; }
+  .sonder-shell { display: grid; grid-template-columns: 250px 1fr; min-height: 28rem; border: 1px solid var(--border); border-radius: 12px; background: #0e141c; overflow: hidden; }
+  .sonder-nav { border-right: 1px solid var(--border); background: #0b1016; padding: 0.4rem 0; max-height: 40rem; overflow-y: auto; }
+  .sonder-nav button { display: block; width: 100%; text-align: left; background: transparent; color: var(--muted); border: 0; border-left: 3px solid transparent; padding: 0.58rem 0.85rem; cursor: pointer; font-size: 0.8rem; line-height: 1.3; }
   .sonder-nav button.is-active { color: #fff; background: #172033; border-left-color: var(--accent, #00e676); }
-  .sonder-nav small { display: block; color: var(--muted); font-size: 0.72rem; margin-top: 0.15rem; }
-  .sonder-main { padding: 0.95rem 1rem 1.1rem; }
-  .sonder-group-title { font-size: 1.05rem; font-weight: 700; margin: 0 0 0.35rem; }
+  .sonder-main { padding: 1rem 1.15rem 1.2rem; overflow-x: auto; }
+  .sonder-group-title { font-size: 1.1rem; font-weight: 700; margin: 0 0 0.25rem; }
   .sonder-note { color: var(--muted); font-size: 0.78rem; margin: 0 0 0.85rem; }
   .sonder-note:empty { display: none; }
-  .sonder-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.85rem 1rem; }
-  .sonder-field .sonder-note { margin-top: 0.3rem; margin-bottom: 0; }
-  @media (max-width: 1100px) { .sonder-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 800px) { .sonder-shell { grid-template-columns: 1fr; } .sonder-grid { grid-template-columns: 1fr; } }
+  #sonder_rows { display: block; width: 100%; }
+  .sonder-section { margin: 0 0 1.25rem; }
+  .sonder-section:last-child { margin-bottom: 0; }
+  .sonder-section-title { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 0 0 0.65rem; padding-bottom: 0.35rem; border-bottom: 1px solid var(--border); }
+  .sonder-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 1rem 1.1rem; align-items: start; }
+  .sonder-field { display: flex; flex-direction: column; gap: 0.35rem; min-width: 0; }
+  .sonder-field .form-label { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; margin: 0; font-size: 0.8rem; font-weight: 600; line-height: 1.35; color: #d7dee8; white-space: normal; word-break: break-word; }
+  .sonder-unit { flex: 0 0 auto; font-size: 0.72rem; font-weight: 600; color: var(--muted); background: #151c27; border: 1px solid var(--border); border-radius: 999px; padding: 0.1rem 0.45rem; }
+  .sonder-field .form-control { width: 100%; max-width: 100%; min-height: 2.35rem; font-size: 1rem; font-variant-numeric: tabular-nums; font-weight: 600; letter-spacing: 0.01em; }
+  .sonder-field .sonder-note { margin: 0; font-size: 0.72rem; line-height: 1.3; }
+  .sonder-tou-wrap { overflow-x: auto; margin-top: 0.35rem; }
+  .sonder-tou { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 0.82rem; }
+  .sonder-tou th, .sonder-tou td { padding: 0.55rem 0.45rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  .sonder-tou th { color: var(--muted); font-weight: 600; text-align: left; white-space: nowrap; }
+  .sonder-tou td:first-child { font-weight: 600; white-space: nowrap; color: #d7dee8; }
+  .sonder-tou .form-control { min-width: 5.5rem; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .sonder-empty { color: var(--muted); font-size: 0.82rem; margin: 0.4rem 0; }
+  @media (max-width: 800px) { .sonder-shell { grid-template-columns: 1fr; } }
 </style>
 {% endblock %}
 
@@ -284,7 +297,7 @@
       <div class="sonder-main">
         <h6 class="sonder-group-title" id="sonder_active_title"></h6>
         <p class="sonder-note" id="sonder_active_note"></p>
-        <div id="sonder_rows" class="sonder-grid"></div>
+        <div id="sonder_rows"></div>
       </div>
     </div>
     <div class="action-row">
@@ -505,8 +518,38 @@
   const titleEl = document.getElementById("sonder_active_title");
   const noteEl = document.getElementById("sonder_active_note");
   const nameEl = document.getElementById("sonder_name");
-  const groupNotes = {};
+  const DEWEZ_GROUPS = [
+    "Battery Setting",
+    "System Work Mode-1",
+    "System Work Mode-2",
+    "Grid Code Selection",
+    "Grid Setting-Connect",
+    "Grid Setting-IP Protection",
+    "Grid Setting-F(W)",
+    "Grid Setting-V(W)V(Q)",
+    "Grid Setting-P(Q)P(F)",
+    "H/LVRT",
+    "SmartLoad-Einrichtung",
+    "Basic Setting",
+    "Advanced Function-1",
+    "Advanced Function-2",
+    "EV_Charge_Mode",
+    "Fan Function"
+  ];
+  const groupNotes = {
+    "Battery Setting": "Lithium/%: Prozent-Schwellen. Blei/Volt: Spannungsfelder.",
+    "System Work Mode-2": "Zeit der Verwendung: sechs Zeilen, Ende = Start der nächsten.",
+    "SmartLoad-Einrichtung": "Generator Input, Smart Load Output oder Mikroinverter Input.",
+    "Grid Setting-IP Protection": "Schutzkurven — Felder erscheinen, sobald im Katalog vorhanden.",
+    "Grid Setting-P(Q)P(F)": "Kurvenparameter folgen dem lokalen Netzcode.",
+    "Basic Setting": "Bits: Zeitsync 0-1, Beep 2-3, AM/PM 4-5, Auto-Dim 6-7 (10=Aus, 11=An).",
+    "Advanced Function-1": "Peak-Shaving, ARC, Backup, Asymmetrie.",
+    "Advanced Function-2": "Parallel, CT, Meter, MPPT Scan.",
+    "EV_Charge_Mode": "EV-Modus und Max. Ladeleistung.",
+    "Fan Function": "Lüfter-Konfiguration (kein Factory-Testregister)."
+  };
   let catalog = [];
+  let groupOrder = [];
   let stored = {};
   let activeGroup = "";
 
@@ -526,6 +569,30 @@
   function storedValue(register) {
     const text = stored[String(register)];
     return text == null ? "" : String(text);
+  }
+
+  function asInt(register, fallback) {
+    const text = storedValue(register);
+    if (text === "") return fallback;
+    const n = Number(String(text).replace(",", "."));
+    return Number.isFinite(n) ? Math.round(n) : fallback;
+  }
+
+  function itemVisible(item) {
+    const rule = item.visibility || "always";
+    if (rule === "always") return true;
+    const control = asInt(0x62, 1);
+    const operation = asInt(0x6F, 1);
+    const lithium = control === 1;
+    const percent = operation === 1 || lithium;
+    const voltage = operation === 0 && !lithium;
+    const smartload = asInt(0x85, 0) === 1;
+    if (rule === "percent_mode") return percent;
+    if (rule === "voltage_mode") return voltage;
+    if (rule === "lead_stages") return voltage && !lithium;
+    if (rule === "smartload_percent") return smartload && percent;
+    if (rule === "smartload_voltage") return smartload && voltage;
+    return true;
   }
 
   function choiceControl(item, value) {
@@ -557,21 +624,162 @@
     return choiceControl(item, value);
   }
 
+  function splitNameUnit(item) {
+    let name = String(item.name || "");
+    let unit = String(item.unit || "").trim();
+    const match = name.match(/^(.*?)(?:\s*\(([^)]+)\))\s*$/);
+    if (match) {
+      name = match[1].trim();
+      if (!unit) unit = match[2].trim();
+    }
+    return { name: name, unit: unit };
+  }
+
   function fieldHtml(item) {
     const value = storedValue(item.register);
-    const unit = item.unit ? " (" + item.unit + ")" : "";
-    const note = item.description
-      ? '<div class="sonder-note">' + escapeHtml(item.description) + '</div>'
+    const parts = splitNameUnit(item);
+    const unitHtml = parts.unit
+      ? '<span class="sonder-unit">' + escapeHtml(parts.unit) + "</span>"
       : "";
-    const hay = (item.name + " " + item.unit + " " + item.description + " " + (item.group || "")).toLowerCase();
-    return '<div class="sonder-field" data-search="' + escapeHtml(hay) + '">'
-      + '<label class="form-label">' + escapeHtml(item.name + unit) + '</label>'
+    const note = item.description
+      ? '<div class="sonder-note">' + escapeHtml(item.description) + "</div>"
+      : "";
+    return '<div class="sonder-field">'
+      + '<label class="form-label"><span>' + escapeHtml(parts.name) + "</span>" + unitHtml + "</label>"
       + valueControl(item, value)
       + note
-      + '</div>';
+      + "</div>";
+  }
+
+  function sectionKey(item) {
+    const hay = (item.name + " " + (item.unit || "") + " " + (item.visibility || "")).toLowerCase();
+    const group = item.group || "";
+    if (group === "Battery Setting") {
+      if (/akku-typ|betrieb|lithium-modus|aktivieren|control mode|operation mode|wake|bms type/.test(hay)) return "Typ & Freigabe";
+      if (/kapazität|capacity|max a|laden|entladen|widerstand|effizienz|resistance|efficiency/.test(hay)) return "Kapazität & Strom";
+      if (/%|soc|abschaltung|neustart|niedrig|shutdown|restart|low/.test(hay) && !/v\b|volt/.test(hay)) return "Prozent-Schwellen";
+      if (/equalization|absorption|float|empty|volt|\bv\b/.test(hay)) return "Volt-Schwellen";
+      if (/gen|netz|signal|force|grid|generator/.test(hay)) return "Laden & Generator";
+      return "Weitere";
+    }
+    if (group === "System Work Mode-1") {
+      if (/arbeits|energie|solarverkauf|work mode|energy|export surplus|sell/.test(hay)) return "Modus";
+      if (/solar|verkauf|export|import|zero|null/.test(hay)) return "Leistungsgrenzen";
+      return "Weitere";
+    }
+    if (group.indexOf("SmartLoad") === 0) {
+      if (/einricht|io mode|ac couple|gen an das/.test(hay)) return "Anschluss";
+      return "Schwellen & Leistung";
+    }
+    if (group.indexOf("Advanced Function-1") === 0) {
+      if (/peak|spitze|arc/.test(hay)) return "Spitzen & ARC";
+      return "Weitere Funktionen";
+    }
+    if (group.indexOf("Advanced Function-2") === 0) {
+      if (/parallel|gerät/.test(hay)) return "Parallel";
+      if (/ct|meter|messuhr|stromwandler/.test(hay)) return "CT & Meter";
+      return "Weitere";
+    }
+    if (group.indexOf("H/LVRT") === 0) {
+      if (/enable|lhvrt/.test(hay)) return "Freigabe";
+      if (/-t\b|ms/.test(hay)) return "Zeiten";
+      return "Schwellen";
+    }
+    if (group.indexOf("Grid") === 0) return "Parameter";
+    if (group === "Basic Setting") return "Anzeige & System";
+    if (group === "EV_Charge_Mode") return "EV-Laden";
+    if (group === "Fan Function") return "Lüfter";
+    return "Parameter";
+  }
+
+  function sectionsHtml(items) {
+    const order = [];
+    const buckets = {};
+    items.forEach(function (item) {
+      const key = sectionKey(item);
+      if (!buckets[key]) {
+        buckets[key] = [];
+        order.push(key);
+      }
+      buckets[key].push(item);
+    });
+    return order.map(function (key) {
+      return '<section class="sonder-section">'
+        + '<h6 class="sonder-section-title">' + escapeHtml(key) + "</h6>"
+        + '<div class="sonder-grid">' + buckets[key].map(fieldHtml).join("") + "</div>"
+        + "</section>";
+    }).join("");
+  }
+
+  function byReg(items, register) {
+    for (let i = 0; i < items.length; i++) {
+      if (Number(items[i].register) === register) return items[i];
+    }
+    return null;
+  }
+
+  function touTableHtml(items) {
+    const visible = items.filter(itemVisible);
+    const tou = byReg(visible, 0x92);
+    let html = "";
+    if (tou) {
+      html += '<section class="sonder-section"><h6 class="sonder-section-title">Schalter</h6>'
+        + '<div class="sonder-grid">' + fieldHtml(tou) + "</div></section>";
+    }
+    html += '<section class="sonder-section"><h6 class="sonder-section-title">Zeitfenster</h6><div class="sonder-tou-wrap">';
+    html += '<table class="sonder-tou"><thead><tr>'
+      + "<th></th><th>Grid</th><th>Gen</th><th>Sell</th><th>Start</th><th>Power</th><th>Batt</th>"
+      + "</tr></thead><tbody>";
+    for (let n = 0; n < 6; n++) {
+      const charge = byReg(visible, 0xAC + n);
+      const time = byReg(visible, 0x94 + n);
+      const power = byReg(visible, 0x9A + n);
+      const soc = byReg(visible, 0xA6 + n);
+      const volt = byReg(visible, 0xA0 + n);
+      const batt = soc || volt;
+      if (!charge && !time && !power && !batt) continue;
+      const raw = Number(storedValue(0xAC + n) || 0);
+      const gridOn = (raw & 1) ? " checked" : "";
+      const genOn = (raw & 2) ? " checked" : "";
+      const sellOn = (raw & 32) ? " checked" : "";
+      html += "<tr><td>Time " + (n + 1) + "</td>";
+      html += '<td><input type="checkbox" data-tou-bit="' + n + '" data-bit="1"' + gridOn + "></td>";
+      html += '<td><input type="checkbox" data-tou-bit="' + n + '" data-bit="2"' + genOn + "></td>";
+      html += '<td><input type="checkbox" data-tou-bit="' + n + '" data-bit="32"' + sellOn + "></td>";
+      html += "<td>" + (time ? valueControl(time, storedValue(time.register)) : "–") + "</td>";
+      html += "<td>" + (power ? valueControl(power, storedValue(power.register)) : "–") + "</td>";
+      html += "<td>" + (batt ? valueControl(batt, storedValue(batt.register)) : "–") + "</td></tr>";
+      if (charge) {
+        html += '<tr style="display:none"><td colspan="7">'
+          + '<input type="hidden" data-register="' + charge.register + '" data-tou-charge="' + n + '" value="' + escapeHtml(storedValue(charge.register)) + '">'
+          + "</td></tr>";
+      }
+    }
+    html += "</tbody></table></div></section>";
+    const rest = visible.filter(function (item) {
+      const r = Number(item.register);
+      if (r === 0x92) return false;
+      if (r >= 0x94 && r <= 0xB1) return false;
+      return true;
+    });
+    if (rest.length) html += sectionsHtml(rest);
+    return html;
+  }
+
+  function syncTouBits() {
+    for (let n = 0; n < 6; n++) {
+      const hidden = rowsEl.querySelector('[data-tou-charge="' + n + '"]');
+      if (!hidden) continue;
+      let value = 0;
+      rowsEl.querySelectorAll('[data-tou-bit="' + n + '"]').forEach(function (box) {
+        if (box.checked) value |= Number(box.getAttribute("data-bit") || 0);
+      });
+      hidden.value = String(value);
+    }
   }
 
   function collect() {
+    syncTouBits();
     const values = Object.assign({}, stored);
     rowsEl.querySelectorAll("[data-register]").forEach(function (el) {
       const text = String(el.value).trim();
@@ -582,17 +790,34 @@
   }
 
   function groupsOf() {
-    const groups = [];
-    let current = null;
+    const names = [];
+    const seen = {};
+    const preferred = groupOrder.length ? groupOrder : DEWEZ_GROUPS;
+    preferred.forEach(function (name) {
+      if (!seen[name]) {
+        seen[name] = true;
+        names.push(name);
+      }
+    });
+    DEWEZ_GROUPS.forEach(function (name) {
+      if (!seen[name]) {
+        seen[name] = true;
+        names.push(name);
+      }
+    });
+    const byName = {};
+    names.forEach(function (name) { byName[name] = []; });
     catalog.forEach(function (item) {
       const name = item.group || "Parameter";
-      if (!current || current.name !== name) {
-        current = { name: name, items: [] };
-        groups.push(current);
+      if (!byName[name]) {
+        byName[name] = [];
+        names.push(name);
       }
-      current.items.push(item);
+      byName[name].push(item);
     });
-    return groups;
+    return names.map(function (name) {
+      return { name: name, items: byName[name] || [] };
+    });
   }
 
   function render() {
@@ -601,7 +826,7 @@
       navEl.innerHTML = "";
       titleEl.textContent = "";
       noteEl.textContent = "";
-      rowsEl.innerHTML = '<p class="sonder-note">Keine einstellbaren Parameter gefunden.</p>';
+      rowsEl.innerHTML = '<p class="sonder-empty">Keine einstellbaren Parameter gefunden.</p>';
       return;
     }
     if (!groups.some(function (group) { return group.name === activeGroup; })) {
@@ -615,7 +840,16 @@
     const group = groups.filter(function (item) { return item.name === activeGroup; })[0];
     titleEl.textContent = group.name;
     noteEl.textContent = groupNotes[group.name] || "";
-    rowsEl.innerHTML = group.items.map(fieldHtml).join("");
+    const visible = group.items.filter(itemVisible);
+    if (!visible.length) {
+      rowsEl.innerHTML = '<p class="sonder-empty">Keine Felder in dieser Gruppe (oder durch Batteriemodus ausgeblendet). Seite neu laden nach Dienst-Neustart, falls die DEWEZ-Abschnitte fehlen.</p>';
+      return;
+    }
+    if (group.name === "System Work Mode-2") {
+      rowsEl.innerHTML = touTableHtml(group.items);
+    } else {
+      rowsEl.innerHTML = sectionsHtml(visible);
+    }
   }
 
   navEl.addEventListener("click", function (event) {
@@ -626,27 +860,44 @@
     render();
   });
 
+  rowsEl.addEventListener("change", function (event) {
+    const el = event.target.closest("[data-register]");
+    if (!el) return;
+    const reg = Number(el.getAttribute("data-register"));
+    stored[String(reg)] = String(el.value).trim();
+    if (reg === 0x62 || reg === 0x6F || reg === 0x85) render();
+  });
+
   async function post(url, body) {
-    const response = await fetch(url, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    const data = await response.json();
-    paintHint(data.message || "", !!data.ok);
-    if (typeof data.name === "string") nameEl.value = data.name;
-    if (data.values && typeof data.values === "object") {
-      stored = data.values;
-      render();
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const data = await response.json();
+      paintHint(data.message || "", !!data.ok);
+      if (typeof data.name === "string") nameEl.value = data.name;
+      if (Array.isArray(data.catalog)) catalog = data.catalog;
+      if (Array.isArray(data.groups)) groupOrder = data.groups;
+      if (data.values && typeof data.values === "object") {
+        stored = data.values;
+        render();
+      }
+      return data;
+    } catch (err) {
+      const msg = (err && err.message) ? String(err.message) : "Anfrage fehlgeschlagen.";
+      paintHint(msg, false);
+      return null;
     }
-    return data;
   }
 
   document.getElementById("sonder_save").addEventListener("click", function () {
     post("/api/bms-netzbezug/sonderbetrieb", { action: "save", name: nameEl.value.trim(), values: collect() });
   });
   document.getElementById("sonder_read").addEventListener("click", function () {
+    paintHint("Wird gelesen…", true);
     post("/api/bms-netzbezug/sonderbetrieb", { action: "read" });
   });
   document.getElementById("sonder_write").addEventListener("click", function () {
@@ -657,6 +908,7 @@
     .then(function (response) { return response.json(); })
     .then(function (data) {
       catalog = Array.isArray(data.catalog) ? data.catalog : [];
+      groupOrder = Array.isArray(data.groups) ? data.groups : [];
       stored = data.values && typeof data.values === "object" ? data.values : {};
       if (typeof data.name === "string") nameEl.value = data.name;
       render();

@@ -3,6 +3,44 @@
 {% block title %}Updates{% endblock %}
 
 {% block content %}
+  <style>
+    #public_version_select {
+      min-width: 14rem;
+      padding: 0.5rem 0.7rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0f141b;
+      color: var(--text);
+      color-scheme: dark;
+      appearance: auto;
+    }
+    #public_version_select:focus {
+      outline: none;
+      border-color: rgba(0, 230, 118, 0.45);
+      box-shadow: 0 0 0 0.2rem rgba(0, 230, 118, 0.12);
+    }
+    #public_version_select:disabled {
+      opacity: 0.55;
+    }
+    #public_version_select option {
+      background: #0f141b;
+      color: var(--muted);
+    }
+    #public_version_select option.version-exists {
+      color: #00c853;
+      font-weight: 600;
+      background: #0f141b;
+    }
+    #public_version_select option.version-missing {
+      color: #5f6f84;
+      font-weight: 400;
+      background: #0f141b;
+    }
+    #public_version_select option:checked,
+    #public_version_select option:focus {
+      background: #1b2430;
+    }
+  </style>
   <div class="page-header">
     <h2>Updates</h2>
     <p>Öffentliche Programmversion herunterladen oder veröffentlichen</p>
@@ -37,7 +75,7 @@
     <div style="display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center;">
       <label for="public_version_select" style="display:flex; flex-direction:column; gap:0.25rem; color: var(--muted); font-size: 0.8rem;">
         Version
-        <select id="public_version_select" style="min-width: 14rem; padding: 0.45rem 0.6rem;">
+        <select id="public_version_select" class="form-select" aria-label="Programmversion">
           <option value="">Neueste</option>
         </select>
       </label>
@@ -348,10 +386,20 @@
         if (tokenEl) tokenEl.value = "";
       }
 
+      function versionExists(item) {
+        // Liste kommt von GitHub-Releases: Eintrag vorhanden = Version existiert.
+        // Fehlende/Platzhalter (exists:false) bleiben dezent.
+        if (!item || item.version == null) return false;
+        if (item.exists === false || item.available === false) return false;
+        return true;
+      }
+
       function renderVersionChoices(versions) {
         if (!versionSelect) return;
         const current = versionSelect.value;
-        const key = (versions || []).map(function (item) { return item.version; }).join(",");
+        const key = (versions || []).map(function (item) {
+          return String(item.version) + ":" + (versionExists(item) ? "1" : "0");
+        }).join(",");
         if (versionSelect.dataset.key === key) return;
         versionSelect.dataset.key = key;
         versionSelect.innerHTML = "";
@@ -364,7 +412,10 @@
           option.value = String(item.version);
           const rank = Number(item.rank) || 0;
           const label = item.display || formatVersion(item.version);
+          const exists = versionExists(item);
+          option.className = exists ? "version-exists" : "version-missing";
           option.textContent = rank > 1 ? (label + " · " + rank + ". neueste") : label;
+          option.title = exists ? "Vorhanden" : "Noch nicht vorhanden";
           versionSelect.appendChild(option);
         });
         if (current && Array.prototype.some.call(versionSelect.options, function (option) { return option.value === current; })) {

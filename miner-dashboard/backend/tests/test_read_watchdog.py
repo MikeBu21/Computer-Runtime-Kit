@@ -139,6 +139,35 @@ class SensorDecodeTests(unittest.TestCase):
         self.assertEqual(rows["PV1 Power"]["value"], 400)
         self.assertEqual(rows["PV1 Voltage"]["value"], 325)
         self.assertIsNone(rows["Grid Voltage L1"]["value"])
+        self.assertEqual(rows["Generator Power"]["group"], "Generator/SmartLoad/Microinverter")
+        self.assertIsNone(rows["Generator Power"]["value"])
+
+    def test_microinverter_power_is_named_and_added_to_pv(self) -> None:
+        from miner_flow_data import direct_flow_tile_binding
+
+        words = {
+            0x0085: 2,
+            0x029B: 500,
+            0x029F: 0,
+        }
+        rows = {row["name"]: row for row in decode_sensors(words)}
+        self.assertEqual(rows["Microinverter Power"]["value"], 500)
+        self.assertEqual(rows["Microinverter Power"]["unit"], "W")
+        self.assertNotIn("Generator Power", rows)
+        sample = {
+            "sensors": [
+                {"name": "PV1 Power", "value": 400, "unit": "W"},
+                {"name": "PV2 Power", "value": 100, "unit": "W"},
+                {"name": "Microinverter Power", "value": 500, "unit": "W"},
+                {"name": "Battery SOC", "value": 50, "unit": "%"},
+                {"name": "Battery Power", "value": 0, "unit": "W"},
+                {"name": "Total Grid Power", "value": 0, "unit": "W"},
+                {"name": "Total Load Power", "value": 0, "unit": "W"},
+            ]
+        }
+        bound = direct_flow_tile_binding(sample)
+        self.assertEqual(bound["pv"], "1")
+        self.assertIn("Microinverter Power", bound["sensors"]["pv"])
 
 
 if __name__ == "__main__":

@@ -512,6 +512,7 @@ def default_settings() -> Dict[str, Any]:
         "soc_stop": False,
         "surplus_charge_hold": False,
         "surplus_charge_kw": 0.0,
+        "electrician_restore_done": False,
         "discharge_throttle_via_tou": True,
     }
 
@@ -2424,6 +2425,7 @@ def _persist_settings(data: Dict[str, Any]) -> None:
         "soc_stop": bool(data.get("soc_stop")),
         "surplus_charge_hold": bool(data.get("surplus_charge_hold")),
         "surplus_charge_kw": data.get("surplus_charge_kw") or 0.0,
+        "electrician_restore_done": bool(data.get("electrician_restore_done")),
     }
     _write_settings_file(stored)
 
@@ -2613,17 +2615,15 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
     if "real_mode" in updates:
         wanted = bool(updates["real_mode"])
         if data["real_mode"] and not wanted:
-            if _floor_release_holds(data):
-                # Dieses Sockmin ist schon bestätigt zurückgeschrieben. Nicht noch einmal.
-                _needs_release = False
-            else:
-                _soc_floor_released = False
-                data["release_pending"] = True
-                _release_sent = False
-                _release_attempts = 0
-                _release_pause_until = 0.0
-                _release_cooldown_until = 0.0
-                _clear_release_block()
+            # Ausschalten schreibt die Elektrikerwerte immer zurück, auch nach einem Sockmin.
+            _soc_floor_released = False
+            _needs_release = True
+            data["release_pending"] = True
+            _release_sent = False
+            _release_attempts = 0
+            _release_pause_until = 0.0
+            _release_cooldown_until = 0.0
+            _clear_release_block()
         if wanted and not data["real_mode"] and data.get("soc_stop"):
             # Nur über dem einheitlichen Sock% freigeben. Fehlende oder
             # widersprüchliche Sock%-Werte halten den Stopp und verhindern Schreiben.
@@ -2635,6 +2635,9 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
             elif not sock.get("ok"):
                 wanted = False
         data["real_mode"] = wanted
+        if wanted:
+            # Nächstes Ausschalten darf wieder einmal prüfen. Dazwischen nicht.
+            data["electrician_restore_done"] = False
         if wanted and not data.get("manual_off") and not _planning_enabled():
             _manual_write_hold = True
         else:
@@ -2645,6 +2648,8 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
         data["surplus_charge_hold"] = bool(updates["surplus_charge_hold"])
     if "surplus_charge_kw" in updates:
         data["surplus_charge_kw"] = _kw(updates.get("surplus_charge_kw"), data.get("surplus_charge_kw") or 0.0)
+    if "electrician_restore_done" in updates:
+        data["electrician_restore_done"] = bool(updates.get("electrician_restore_done"))
     if "install_captured" in updates:
         data["install_captured"] = bool(updates["install_captured"])
     if "install_captured_serial" in updates:
@@ -5487,7 +5492,12 @@ def apply_write(
         and float(_live_soc(live)) >= SOC_FULL
     ):
         settings = save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
-    if not commanded_export and not settings.get("manual_off") and _export_must_charge(settings, live):
+    if (
+        settings.get("real_mode")
+        and not commanded_export
+        and not settings.get("manual_off")
+        and _export_must_charge(settings, live)
+    ):
         kw = _surplus_kw_for_export(settings, live)
         if kw > 0.05:
             if not settings.get("surplus_charge_hold"):
@@ -6290,9 +6300,16 @@ def runner_write(settings: Dict[str, Any], plan: Dict[str, Any], live: Optional[
     """Register für Zukauf und Einspeisung nur, wenn eine der drei Planungen an ist
     oder der Nutzer auf der BMS-Seite selbst „Ins Register schreiben“ eingeschaltet hat.
 
-    Sonst bleibt der letzte Stand im Wechselrichter, auch ein von Hand geschriebener.
+    Beim Ausschalten prüft der Sonderbetrieb einmal die Elektrikerwerte.
+    Ein späterer manueller Befehl wird nicht wieder überschrieben.
     """
-    if not _runner_enabled() and not settings.get("real_mode"):
+    if not settings.get("real_mode") and not settings.get("electrician_restore_done"):
+        from sonderbetrieb import restore_electrician_if_idle
+
+        restored = restore_electrician_if_idle(settings)
+        if restored.get("wrote"):
+            return _write_result(bool(restored.get("ok")), restored.get("message") or "")
+    if not _runner_enabled() and not settings.get("real_mode") and not _release_due(settings):
         return _write_result(
             False,
             "Planung, Energiegemeinschaft und Börse aus. Zukauf und Einspeisung bleiben stehen.",
@@ -6586,11 +6603,12 @@ def _shadow_read_measurements(settings: Dict[str, Any]) -> None:
         battery = link.read_span(0x024C, 3, attempts=1, timeout=1.5)
         grid = link.read_span(0x0271, 1, attempts=1, timeout=1.5)
         pv = link.read_span(0x02A0, 2, attempts=1, timeout=1.5)
+        pv_w = int(pv[0]) + int(pv[1])
         direct = {
             "soc_percent": int(battery[0]),
             "battery_kw": round(-_signed16(battery[2]) / 1000.0, 3),
             "grid_kw": round(_signed16(grid[0]) / 1000.0, 3),
-            "pv_kw": round((int(pv[0]) + int(pv[1])) / 1000.0, 3),
+            "pv_kw": round(pv_w / 1000.0, 3),
             "sampled_at": time.time(),
             "source": "direct",
         }
@@ -6602,6 +6620,13 @@ def _shadow_read_measurements(settings: Dict[str, Any]) -> None:
         except Exception as exc:
             direct["sensors"] = []
             sensor_error = sensor_error or str(exc)
+        for row in direct["sensors"]:
+            if row.get("name") != "Microinverter Power":
+                continue
+            value = row.get("value")
+            if isinstance(value, (int, float)):
+                direct["pv_kw"] = round((pv_w + float(value)) / 1000.0, 3)
+            break
         if sensor_error:
             direct["sensor_error"] = sensor_error
         try:

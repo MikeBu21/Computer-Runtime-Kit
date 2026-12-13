@@ -19,11 +19,27 @@ SENSOR_SPANS: Tuple[Tuple[int, int], ...] = (
     (0x0003, 5),
     (0x000D, 1),
     (0x0011, 1),
+    (0x0085, 1),
     (0x0202, 0x022E - 0x0202 + 1),
     (0x024A, 0x024F - 0x024A + 1),
     (0x0256, 0x027C - 0x0256 + 1),
     (0x0284, 0x028D - 0x0284 + 1),
+    (0x0295, 0x029F - 0x0295 + 1),
     (0x02A0, 0x02A7 - 0x02A0 + 1),
+)
+
+# Anschluss Generator / Smart Load / Mikroinverter, Register wie im Deye-P3-Profil.
+IO_MODE_REGISTER = 0x0085
+_PORT_PREFIX = {0: "Generator", 1: "SmartLoad", 2: "Microinverter"}
+_PORT_GROUP = "Generator/SmartLoad/Microinverter"
+_PORT_SENSORS: Tuple[Tuple[str, str, float, bool, Tuple[int, ...]], ...] = (
+    ("L1 Voltage", "V", 0.1, False, (0x0295,)),
+    ("L2 Voltage", "V", 0.1, False, (0x0296,)),
+    ("L3 Voltage", "V", 0.1, False, (0x0297,)),
+    ("L1 Power", "W", 1.0, True, (0x0298, 0x029C)),
+    ("L2 Power", "W", 1.0, True, (0x0299, 0x029D)),
+    ("L3 Power", "W", 1.0, True, (0x029A, 0x029E)),
+    ("Power", "W", 1.0, True, (0x029B, 0x029F)),
 )
 
 SOURCE = "Solarman direkt"
@@ -108,6 +124,32 @@ def _within(value: float, validation: Dict[str, Any]) -> bool:
     return True
 
 
+def port_prefix(words: Dict[int, int]) -> str:
+    """Name des Zusatzanschlusses aus Register 0x0085. Sonst Generator."""
+    raw = words.get(IO_MODE_REGISTER)
+    if raw is None:
+        return _PORT_PREFIX[0]
+    return _PORT_PREFIX.get(int(raw) & 0xFFFF, _PORT_PREFIX[0])
+
+
+def _port_rows(words: Dict[int, int]) -> List[Dict[str, Any]]:
+    prefix = port_prefix(words)
+    rows: List[Dict[str, Any]] = []
+    for suffix, unit, scale, signed, registers in _PORT_SENSORS:
+        raw = _join(words, registers, signed=signed)
+        value = None if raw is None else _number(raw * scale)
+        rows.append(
+            {
+                "name": f"{prefix} {suffix}",
+                "group": _PORT_GROUP,
+                "value": value,
+                "unit": unit,
+                "source": SOURCE,
+            }
+        )
+    return rows
+
+
 def decode_sensors(words: Dict[int, int]) -> List[Dict[str, Any]]:
     """Jeden Profilsensor mit Zahl, Einheit und Quelle. Fehlende Register bleiben leer."""
     rows: List[Dict[str, Any]] = []
@@ -144,4 +186,5 @@ def decode_sensors(words: Dict[int, int]) -> List[Dict[str, Any]]:
                 "source": SOURCE,
             }
         )
+    rows.extend(_port_rows(words))
     return rows

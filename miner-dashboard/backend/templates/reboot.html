@@ -3,6 +3,36 @@
 {% block title %}🔁 Neustart{% endblock %}
 
 {% block content %}
+  {% set auto = auto_reboot if auto_reboot is defined and auto_reboot else {
+    "enabled": false,
+    "interval_days": 30,
+    "interval_label": "einmal pro Monat",
+    "next_due_at": none
+  } %}
+  <style>
+    .write-switch { display:inline-flex; align-items:center; gap:0.8rem; padding:0.35rem 0; cursor:pointer; user-select:none; }
+    .write-switch input { position:absolute; opacity:0; width:0; height:0; }
+    .write-switch .track { position:relative; flex:0 0 auto; width:64px; height:32px; border-radius:16px; background:#555; transition:background 0.2s; }
+    .write-switch .knob { position:absolute; top:3px; left:3px; width:26px; height:26px; border-radius:50%; background:#fff; box-shadow:0 2px 6px rgba(0,0,0,0.4); transition:left 0.2s; }
+    .write-switch input:checked + .track { background:var(--accent, #00e676); }
+    .write-switch input:checked + .track .knob { left:35px; }
+    .write-switch input:focus-visible + .track { outline:2px solid #fff; outline-offset:2px; }
+    .write-switch .switch-title { font-size:1.05rem; font-weight:700; color:#fff; }
+    .write-switch .switch-state { color:var(--muted); font-size:0.85rem; }
+    .auto-reboot-grid {
+      display:grid;
+      gap:0.9rem;
+      margin-top:1rem;
+    }
+    .auto-reboot-grid label.field {
+      display:flex;
+      flex-direction:column;
+      gap:0.35rem;
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+  </style>
+
   <div class="page-header">
     <h2>🔁 Raspberry Pi Neustart</h2>
     <p>Startet den Raspberry Pi neu – alle Dienste werden kurz unterbrochen</p>
@@ -13,7 +43,7 @@
       ⚠️ Der Neustart kann etwa 1–2 Minuten dauern. Das Dashboard ist danach wieder erreichbar.
     </p>
     {% if error %}
-    <p style="color: #b42318; margin-bottom: 1.25rem;">{{ error }}</p>
+    <p style="color: #ff8a80; margin-bottom: 1.25rem;">{{ error }}</p>
     {% endif %}
     {% if scheduled %}
     <p style="margin-bottom: 1.25rem;">
@@ -29,4 +59,104 @@
     </form>
     {% endif %}
   </div>
+
+  <div class="panel" id="auto_reboot_panel" style="max-width: 560px; margin-top: 1rem;">
+    <h5 class="panel-title">Auto-Neustart</h5>
+    <p style="color: var(--muted); font-size: 0.85rem; margin-bottom: 1rem;">
+      Bei aktivem Auto-Neustart startet der Raspberry Pi selbst nach dem eingestellten Intervall neu.
+      Standard ist einmal pro Monat (30 Tage). Der Knopf oben bleibt unverändert.
+    </p>
+    <label class="write-switch" for="auto_reboot_enabled">
+      <input id="auto_reboot_enabled" type="checkbox" role="switch"
+             {% if auto.enabled %}checked{% endif %}>
+      <span class="track"><span class="knob"></span></span>
+      <span>
+        <span class="switch-title">Auto-Neustart aktivieren</span><br>
+        <span id="auto_reboot_state" class="switch-state">
+          {% if auto.enabled %}Ein: Neustart nach dem Intervall.{% else %}Aus: kein automatischer Neustart.{% endif %}
+        </span>
+      </span>
+    </label>
+    <div class="auto-reboot-grid">
+      <label class="field" for="auto_reboot_days">
+        Intervall (Tage)
+        <input class="form-control" id="auto_reboot_days" type="number" min="1" max="365" step="1"
+               value="{{ auto.interval_days or 30 }}">
+        <span style="color: var(--muted); font-size: 0.78rem;">30 Tage = einmal pro Monat</span>
+      </label>
+      <div style="color: var(--muted); font-size: 0.85rem;">
+        <div>Intervall: <strong id="auto_reboot_label" style="color:#fff;">{{ auto.interval_label }}</strong></div>
+        <div style="margin-top:0.25rem;">
+          Nächster Termin:
+          <strong id="auto_reboot_next" style="color:#fff;">
+            {% if auto.next_due_at %}{{ auto.next_due_at }}{% else %}—{% endif %}
+          </strong>
+        </div>
+      </div>
+      <div class="action-row">
+        <button type="button" class="btn-primary-custom" id="auto_reboot_save">Speichern</button>
+      </div>
+      <p id="auto_reboot_message" style="color: var(--muted); font-size: 0.85rem; margin: 0;"></p>
+    </div>
+  </div>
+{% endblock %}
+
+{% block extra_scripts %}
+  <script>
+    (function () {
+      const enabledEl = document.getElementById("auto_reboot_enabled");
+      const daysEl = document.getElementById("auto_reboot_days");
+      const stateEl = document.getElementById("auto_reboot_state");
+      const labelEl = document.getElementById("auto_reboot_label");
+      const nextEl = document.getElementById("auto_reboot_next");
+      const messageEl = document.getElementById("auto_reboot_message");
+      const saveBtn = document.getElementById("auto_reboot_save");
+
+      function paint(data) {
+        if (!data) return;
+        if (enabledEl) enabledEl.checked = Boolean(data.enabled);
+        if (daysEl && data.interval_days != null) daysEl.value = String(data.interval_days);
+        if (stateEl) {
+          stateEl.textContent = data.enabled
+            ? "Ein: Neustart nach dem Intervall."
+            : "Aus: kein automatischer Neustart.";
+        }
+        if (labelEl) labelEl.textContent = data.interval_label || "";
+        if (nextEl) nextEl.textContent = data.next_due_at || "—";
+        if (messageEl && data.message) messageEl.textContent = data.message;
+      }
+
+      async function saveAuto() {
+        const body = {
+          enabled: Boolean(enabledEl && enabledEl.checked),
+          interval_days: daysEl ? Number(daysEl.value || 30) : 30,
+        };
+        try {
+          const response = await fetch("/api/reboot/auto", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Accept": "application/json", "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          const data = await response.json();
+          paint(data);
+          if (messageEl) messageEl.textContent = data.message || (data.ok ? "Gespeichert." : "Speichern fehlgeschlagen.");
+          if (window.showAppToast) window.showAppToast(messageEl.textContent, data.ok ? "ok" : "error");
+        } catch (err) {
+          if (messageEl) messageEl.textContent = "Speichern fehlgeschlagen: " + (err.message || err);
+        }
+      }
+
+      if (enabledEl) {
+        enabledEl.addEventListener("change", function () {
+          if (stateEl) {
+            stateEl.textContent = enabledEl.checked
+              ? "Ein: Neustart nach dem Intervall."
+              : "Aus: kein automatischer Neustart.";
+          }
+        });
+      }
+      if (saveBtn) saveBtn.addEventListener("click", saveAuto);
+    })();
+  </script>
 {% endblock %}
