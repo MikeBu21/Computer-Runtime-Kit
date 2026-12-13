@@ -1617,10 +1617,13 @@ def steuerungsalgorithmus():
 
     ctx = get_page_context()
     devices = ctx.get('devices') or []
+    from control_service_restart_schedule import load_schedule
+
     return render_template(
         'steuerungsalgorithmus.html',
         config=ctx['config'],
         devices=devices,
+        service_restart_schedule=load_schedule(),
         # Abwärtskompatibel: ältere Templates erwarten miner/ha-Listen
         miner_devices=ctx.get('miner_devices', devices),
         ha_algo_devices=ctx.get('ha_algo_devices', []),
@@ -1647,6 +1650,27 @@ def update_steuerungsalgorithmus():
         return redirect('/steuerungsalgorithmus?message=' + quote(msg))
     err = result.get('error') or 'Update fehlgeschlagen.'
     return redirect('/steuerungsalgorithmus?error=' + quote(err))
+
+
+@app.route('/restart_steuerungsdienste', methods=['POST'])
+def restart_steuerungsdienste():
+    """Startet die Python-Dienste neu und merkt den periodischen Neustart.
+
+    Das Intervall bleibt „alle drei, oder jedes Monat“ und wird nicht festgelegt.
+    """
+    from urllib.parse import quote
+
+    from control_service_restart_schedule import INTERVAL_UNRESOLVED, record_periodic_restart
+    from public_update import restart_control_services_soon
+
+    record_periodic_restart()
+    restart_control_services_soon()
+    msg = (
+        "Python-Dienste werden neu gestartet (kein Anlagen-Neustart). "
+        f"Periodischer Neustart gemerkt: {INTERVAL_UNRESOLVED}. "
+        "Intervall nicht festgelegt, deshalb kein Timer."
+    )
+    return redirect('/steuerungsalgorithmus?message=' + quote(msg))
 
 
 @app.route('/verbrauchsdaten-zuordnen', methods=['GET'])
@@ -2176,6 +2200,48 @@ def steuerungsreset():
     return jsonify({"ok": True, "message": result["message"], "mode": mode})
 
 
+def _load_other_fleet():
+    from fleet_berichte import other_controllers
+    from fernsteuerung import enrich
+
+    return enrich(other_controllers())
+
+
+def _main_controller() -> bool:
+    try:
+        from public_update import is_publisher
+
+        return bool(is_publisher())
+    except Exception:
+        return False
+
+
+def _fern_auth():
+    if not session.get("logged_in"):
+        return jsonify({"ok": False, "message": "Anmeldung fehlt."}), 401
+    if not _main_controller():
+        return jsonify({"ok": False, "message": "Nur auf der Hauptsteuerung."}), 403
+    return None
+
+
+def _fern_fleet():
+    denied = _fern_auth()
+    if denied:
+        return None, denied
+    try:
+        return _load_other_fleet(), None
+    except Exception as exc:
+        return None, (jsonify({"ok": False, "message": str(exc) or "Berichtsstand nicht lesbar."}), 502)
+
+
+def _fleet_row(rows, device_id):
+    wanted = str(device_id or "").strip()
+    for row in rows:
+        if str(row.get("id") or "") == wanted:
+            return row
+    return None
+
+
 @app.route('/fehlerberichte', methods=['GET'])
 def fehlerberichte():
     if not session.get('logged_in'):
@@ -2193,9 +2259,7 @@ def fehlerberichte():
         publisher = False
     if publisher:
         try:
-            from fleet_berichte import other_controllers
-
-            fleet = other_controllers()
+            fleet = _load_other_fleet()
         except Exception:
             fleet = []
             fleet_error = "Meldungen der anderen Steuerungen sind gerade nicht lesbar."
@@ -2271,14 +2335,187 @@ def api_fehlerberichte_andere():
     if not publisher:
         return jsonify({"ok": True, "publisher": False, "controllers": []})
     try:
-        from fleet_berichte import other_controllers
-
-        controllers = other_controllers()
+        controllers = _load_other_fleet()
     except Exception as exc:
         return jsonify(
             {"ok": False, "publisher": True, "message": str(exc) or "Berichtsstand nicht lesbar.", "controllers": []}
         ), 502
     return jsonify({"ok": True, "publisher": True, "controllers": controllers})
+
+
+def _fern_body():
+    return request.get_json(silent=True) or {}
+
+
+def _fern_fail(exc):
+    return jsonify({"ok": False, "message": str(exc) or "Fernsteuerung fehlgeschlagen."}), 400
+
+
+def _device_view(row):
+    return {
+        "id": row.get("id") or "",
+        "name": row.get("name") or "",
+        "ip": row.get("ip") or "",
+        "ip_source": row.get("ip_source") or "",
+        "online": row.get("online"),
+        "ssh_user": row.get("ssh_user") or "piminer",
+        "vnc_port": row.get("vnc_port") or 5900,
+    }
+
+
+@app.route('/api/fehlerberichte/fern/adresse', methods=['POST'])
+def api_fern_adresse():
+    rows, error = _fern_fleet()
+    if error:
+        return error
+    body = _fern_body()
+    row = _fleet_row(rows, body.get("id"))
+    if row is None:
+        return jsonify({"ok": False, "message": "Unbekannte Steuerung."}), 404
+    from fernsteuerung import FernError, current_peers, load_store, resolve_row, save_override
+
+    try:
+        save_override(row["id"], body.get("ip") or "", body.get("ssh_user") or "", body.get("vnc_port"))
+    except FernError as exc:
+        return _fern_fail(exc)
+    fresh = resolve_row(row, current_peers(), load_store())
+    return jsonify({"ok": True, "message": "Adresse gespeichert.", "device": _device_view(fresh)})
+
+
+@app.route('/api/fehlerberichte/fern/sessions', methods=['GET'])
+def api_fern_sessions():
+    denied = _fern_auth()
+    if denied:
+        return denied
+    from fernsteuerung import list_sessions
+
+    return jsonify({"ok": True, "sessions": list_sessions()})
+
+
+@app.route('/api/fehlerberichte/fern/session', methods=['DELETE'])
+def api_fern_session_close():
+    denied = _fern_auth()
+    if denied:
+        return denied
+    from fernsteuerung import FernError, close_session
+
+    try:
+        close_session(str(_fern_body().get("alias") or ""))
+    except FernError as exc:
+        return _fern_fail(exc)
+    return jsonify({"ok": True, "message": "Verbindung geschlossen."})
+
+
+@app.route('/api/fehlerberichte/fern/ssh', methods=['POST'])
+def api_fern_ssh():
+    rows, error = _fern_fleet()
+    if error:
+        return error
+    body = _fern_body()
+    row = _fleet_row(rows, body.get("id"))
+    if row is None:
+        return jsonify({"ok": False, "message": "Unbekannte Steuerung."}), 404
+    from fernsteuerung import FernError, launch_local_terminal, open_ssh
+
+    try:
+        opened = open_ssh(row, str(body.get("via_alias") or ""), rows)
+        if body.get("local"):
+            launch_local_terminal(opened)
+    except FernError as exc:
+        return _fern_fail(exc)
+    message = "Terminal auf diesem Pi geöffnet." if body.get("local") else "SSH verbunden."
+    return jsonify({"ok": True, "message": message, "session": opened})
+
+
+@app.route('/api/fehlerberichte/fern/vnc', methods=['POST'])
+def api_fern_vnc():
+    rows, error = _fern_fleet()
+    if error:
+        return error
+    row = _fleet_row(rows, _fern_body().get("id"))
+    if row is None:
+        return jsonify({"ok": False, "message": "Unbekannte Steuerung."}), 404
+    from fernsteuerung import FernError, launch_vnc
+
+    try:
+        opened = launch_vnc(row)
+    except FernError as exc:
+        return _fern_fail(exc)
+    return jsonify({"ok": True, "message": "RealVNC gestartet.", "session": opened})
+
+
+@app.route('/api/fehlerberichte/fern/terminal', methods=['POST'])
+def api_fern_terminal():
+    denied = _fern_auth()
+    if denied:
+        return denied
+    from fernsteuerung import FernError, open_terminal
+
+    try:
+        term_id = open_terminal(str(_fern_body().get("alias") or ""))
+    except FernError as exc:
+        return _fern_fail(exc)
+    return jsonify({"ok": True, "term_id": term_id})
+
+
+@app.route('/api/fehlerberichte/fern/terminal/<term_id>/stream', methods=['GET'])
+def api_fern_terminal_stream(term_id):
+    denied = _fern_auth()
+    if denied:
+        return denied
+    from flask import Response, stream_with_context
+    from fernsteuerung import iter_terminal, terminal_for
+
+    if terminal_for(term_id) is None:
+        return jsonify({"ok": False, "message": "Terminal ist nicht offen."}), 404
+    return Response(
+        stream_with_context(iter_terminal(term_id)),
+        mimetype="application/octet-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.route('/api/fehlerberichte/fern/terminal/<term_id>/input', methods=['POST'])
+def api_fern_terminal_input(term_id):
+    denied = _fern_auth()
+    if denied:
+        return denied
+    from fernsteuerung import FernError, write_terminal
+
+    data = _fern_body().get("data")
+    if not isinstance(data, str):
+        return jsonify({"ok": False, "message": "Eingabe fehlt."}), 400
+    try:
+        write_terminal(term_id, data)
+    except FernError as exc:
+        return _fern_fail(exc)
+    return jsonify({"ok": True})
+
+
+@app.route('/api/fehlerberichte/fern/terminal/<term_id>/size', methods=['POST'])
+def api_fern_terminal_size(term_id):
+    denied = _fern_auth()
+    if denied:
+        return denied
+    from fernsteuerung import FernError, resize_terminal
+
+    body = _fern_body()
+    try:
+        resize_terminal(term_id, body.get("cols"), body.get("rows"))
+    except FernError as exc:
+        return _fern_fail(exc)
+    return jsonify({"ok": True})
+
+
+@app.route('/api/fehlerberichte/fern/terminal/<term_id>', methods=['DELETE'])
+def api_fern_terminal_close(term_id):
+    denied = _fern_auth()
+    if denied:
+        return denied
+    from fernsteuerung import close_terminal
+
+    close_terminal(term_id)
+    return jsonify({"ok": True})
 
 
 @app.route('/api/fehlerberichte/send', methods=['POST'])

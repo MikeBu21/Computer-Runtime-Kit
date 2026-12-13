@@ -170,6 +170,7 @@ SKIP_FILE_NAMES = {
     "daten.json",
     "anlagen_backup_auto.json",
     "anlagen_backup_schedule.json",
+    "fernsteuerung.json",
     "github_publish_auth.json",
     # Nur auf diesem Pi: Einmal-Klon-Endpunkt nicht an andere Pis verteilen.
     "einmal_clone.py",

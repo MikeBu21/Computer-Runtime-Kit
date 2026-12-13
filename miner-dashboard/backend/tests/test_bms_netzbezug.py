@@ -118,8 +118,42 @@ class ImportHoldTests(unittest.TestCase):
         self.assertEqual(bms_seite._hold_mode, "discharge")
         self.assertEqual(soc, TOU_HOLD_SOC)
         self.assertEqual(values[0x0080], 0)
+        # Drosselung über die Programmleistung, 0x006D bleibt für den Notstrom offen.
+        self.assertEqual(values[0x006D], MAX_DISCHARGE_AMPS)
+        self.assertEqual(bms_seite._tou_throttle_w, 2000)
+
+    def test_throttle_reaches_program_power_rows(self):
+        live = {"grid_kw": 3.0, "battery_kw": -0.5, "soc_percent": 80.0}
+        _import_writes(_item(), 1000, live, 16)
+        power = bms_seite._tou_throttle_w
+        self.assertEqual(power, 2500)
+        values = _by_addr(_tou_program_writes(_item(), 20, 0, with_power=True, power_w=power))
+        for index in range(6):
+            self.assertEqual(values[0x009A + index], 2500)
+
+    def test_small_throttle_changes_do_not_rewrite_program_power(self):
+        _import_writes(_item(), 1000, {"grid_kw": 3.0, "battery_kw": 0.0, "soc_percent": 80.0}, 16)
+        self.assertEqual(bms_seite._tou_throttle_w, 2000)
+        _import_writes(_item(), 1000, {"grid_kw": 3.03, "battery_kw": 0.0, "soc_percent": 80.0}, 16)
+        self.assertEqual(bms_seite._tou_throttle_w, 2000)
+        _import_writes(_item(), 1000, {"grid_kw": 3.08, "battery_kw": 0.0, "soc_percent": 80.0}, 16)
+        self.assertEqual(bms_seite._tou_throttle_w, 2080)
+
+    def test_legacy_switch_limits_discharge_via_0x006d(self):
+        live = {"grid_kw": 3.0, "battery_kw": 0.0, "soc_percent": 80.0}
+        settings = {"discharge_throttle_via_tou": False}
+        rows, _soc, _charging = _import_writes(_item(), 1000, live, 16, settings=settings)
+        values = _by_addr(rows)
         self.assertLess(values[0x006D], MAX_DISCHARGE_AMPS)
         self.assertGreater(values[0x006D], 0)
+        self.assertIsNone(bms_seite._tou_throttle_w)
+
+    def test_charge_mode_clears_program_throttle(self):
+        _import_writes(_item(), 1000, {"grid_kw": 3.0, "battery_kw": 0.0, "soc_percent": 80.0}, 16)
+        self.assertIsNotNone(bms_seite._tou_throttle_w)
+        _import_writes(_item(), 1000, {"grid_kw": 0.0, "battery_kw": -0.4, "soc_percent": 80.0}, 16)
+        self.assertEqual(bms_seite._hold_mode, "charge")
+        self.assertIsNone(bms_seite._tou_throttle_w)
 
     def test_discharge_mode_returns_to_charge_when_house_drops(self):
         _import_writes(_item(), 1000, {"grid_kw": 3.0, "battery_kw": 0.0, "soc_percent": 80.0}, 16)
@@ -159,6 +193,7 @@ class FeedHoldTests(unittest.TestCase):
         self.assertEqual(values[0x008E], WORK_MODE_EXPORT_FIRST)
         self.assertEqual(values[0x0091], 1)
         self.assertEqual(values[0x008F], 2000)
+        self.assertEqual(values[0x006C], 240)
         self.assertEqual(values[0x0080], 0)
         self.assertEqual(values[0x0082], 0)
         self.assertGreaterEqual(values[0x006D] * bms_seite.PACK_VOLT, 2500)
@@ -173,7 +208,129 @@ class FeedHoldTests(unittest.TestCase):
 
     def test_empty_battery_stops_feed_discharge(self):
         rows, _soc, _charging = _feed_writes(_item(), 2000, {"grid_kw": 0.0, "battery_kw": 0.0, "soc_percent": 9.0}, {})
+        self.assertEqual(_by_addr(rows)[0x006D], MAX_DISCHARGE_AMPS)
+        self.assertEqual(bms_seite._tou_throttle_w, 0)
+
+    def test_negative_setpoint_is_kept_for_export(self):
+        """Eingetragene Einspeisung bleibt negativ. Positiver Zukauf bleibt positiv."""
+        exporting = {
+            "real_mode": True,
+            "target_grid_kw": -2.0,
+            "planning_hold": False,
+            "community_hold": False,
+            "exchange_hold": False,
+        }
+        buying = dict(exporting, target_grid_kw=10.0)
+        self.assertEqual(bms_seite.soll_netzbezug_kw(exporting, planning_on=False), -2.0)
+        self.assertEqual(bms_seite.soll_netzbezug_kw(buying, planning_on=False), 10.0)
+        quiet = dict(exporting, real_mode=False)
+        self.assertEqual(bms_seite.soll_netzbezug_kw(quiet, planning_on=False), 0.0)
+
+    def test_commanded_export_is_not_rewritten_as_charge(self):
+        """Zähler schon negativ und Soll −2 kW: Exportgrenze 2000 W, kein Lade-Soll."""
+        captured = {}
+
+        def send(_settings, _serial, writes, _raw):
+            captured["writes"] = list(writes)
+            for address, _name, value in writes:
+                bms_seite._confirmed[int(address)] = int(value)
+            return {"command_sent": True, "write_text": "Geschrieben und zurückgelesen: ok."}
+
+        settings = {
+            "inverter": "deye_hybrid",
+            "real_mode": True,
+            "manual_off": False,
+            "surplus_charge_hold": True,
+            "surplus_charge_kw": 0.4,
+            "program_soc": [15] * 6,
+            "modbus_host": "192.168.1.176",
+            "modbus_port": 8899,
+            "modbus_unit": 1,
+            "known_entry_ids": [],
+            "install_max_discharge_a": 240,
+            "install_max_sell_w": 13180,
+            "install_solar_sell": 1,
+        }
+        live = {
+            "soc_percent": 60.0,
+            "grid_kw": -0.4,
+            "battery_kw": -1.0,
+            "load_kw": 1.0,
+            "sampled_at": time.time(),
+        }
+        link = {"lookup": "sg04lp3", "model": "SUN-12K-SG04LP3", "serial": 5}
+
+        def remember(updates):
+            settings.update(updates)
+            return dict(settings)
+
+        bms_seite._confirmed.clear()
+        with mock.patch("bms_handoff.register_writes_allowed", return_value=True), mock.patch.object(
+            bms_seite, "resolve_ha_link", return_value=link
+        ), mock.patch.object(bms_seite, "_read_peak_flags", return_value=0), mock.patch.object(
+            bms_seite, "read_holding", return_value=0
+        ), mock.patch.object(bms_seite, "_send_verified", side_effect=send), mock.patch.object(
+            bms_seite, "save_settings", side_effect=remember
+        ), mock.patch.object(bms_seite, "_persist_release_flag"):
+            result = bms_seite.apply_write(settings, {"target_grid_kw": -2.0}, live)
+        values = _by_addr(captured["writes"])
+        self.assertEqual(values[0x008F], 2000)
+        self.assertEqual(values[0x008E], WORK_MODE_EXPORT_FIRST)
+        self.assertEqual(values[0x0091], 1)
+        self.assertEqual(values[0x00AC], bms_seite.TOU_SELL_BIT)
+        self.assertFalse(settings.get("surplus_charge_hold"))
+        self.assertTrue(result["command_sent"])
+
+    def test_off_target_export_forgets_a_stale_confirm(self):
+        """Zähler auf Bezug, Register noch Lade-Soll: der Merker wird gelöscht."""
+        bms_seite._confirmed.clear()
+        bms_seite._confirmed[0x008F] = 3000
+        bms_seite._confirmed[0x006C] = 240
+        writes = [
+            (0x006C, "Battery Max Charging Current", 240),
+            (0x008E, "Work Mode", 0),
+            (0x008F, "Export Surplus Power", 3000),
+        ]
+        settings = {"modbus_host": "10.0.0.8", "modbus_port": 8899, "modbus_unit": 1}
+
+        def read(_host, _port, _unit, _serial, address):
+            return {0x006C: 57, 0x008E: 2, 0x008F: 0}.get(int(address), 0)
+
+        with mock.patch.object(bms_seite, "read_holding", side_effect=read):
+            bms_seite._drop_stale_export_confirm(settings, 5, writes, {"grid_kw": 0.8}, -3000)
+        self.assertEqual(bms_seite._confirmed, {})
+
+    def test_export_on_target_keeps_the_confirm(self):
+        bms_seite._confirmed.clear()
+        bms_seite._confirmed[0x008F] = 3000
+        with mock.patch.object(bms_seite, "read_holding", side_effect=AssertionError("kein Lesen")):
+            bms_seite._drop_stale_export_confirm(
+                {"modbus_host": "10.0.0.8", "modbus_port": 8899, "modbus_unit": 1},
+                5,
+                [(0x008F, "Export Surplus Power", 3000)],
+                {"grid_kw": -3.0},
+                -3000,
+            )
+        self.assertEqual(bms_seite._confirmed[0x008F], 3000)
+
+    def test_surplus_charge_stays_off_during_commanded_export(self):
+        settings = {"real_mode": True, "manual_off": False, "target_grid_kw": -3.0}
+        with mock.patch.object(bms_seite, "load_settings", return_value=settings), mock.patch.object(
+            bms_seite, "_write_surplus_charge", side_effect=AssertionError("Lade-Soll darf den Verkauf nicht überschreiben")
+        ):
+            result = bms_seite.apply_surplus_charge(3.0)
+        self.assertFalse(result["accepted"])
+        self.assertIn("Einspeise-Soll", result["message"])
+
+    def test_empty_battery_legacy_switch_writes_zero_amps(self):
+        rows, _soc, _charging = _feed_writes(
+            _item(),
+            2000,
+            {"grid_kw": 0.0, "battery_kw": 0.0, "soc_percent": 9.0},
+            {"discharge_throttle_via_tou": False},
+        )
         self.assertEqual(_by_addr(rows)[0x006D], 0)
+        self.assertIsNone(bms_seite._tou_throttle_w)
 
 
 class ProgramAndReleaseTests(unittest.TestCase):
@@ -214,13 +371,20 @@ class ProgramAndReleaseTests(unittest.TestCase):
         values = _by_addr(captured["writes"])
         self.assertNotIn(13180, values.values())
         self.assertEqual(values[0x008F], 0)
-        self.assertEqual(values[0x006D], 0)
+        self.assertEqual(values[0x006D], 240)
+        self.assertEqual(values[0x009A], 0)
         self.assertEqual(values[0x0091], 0)
         self.assertGreater(values[0x006C], 0)
         self.assertTrue(result["accepted"])
         self.assertTrue(
             bms_seite._surplus_accepted(
-                {"max_export_w": "0", "max_discharge_a": "0", "solar_sell": "off"}
+                {"max_export_w": "0", "max_discharge_a": "240", "solar_sell": "off"}, settings
+            )
+        )
+        self.assertTrue(
+            bms_seite._surplus_accepted(
+                {"max_export_w": "0", "max_discharge_a": "0", "solar_sell": "off"},
+                {"discharge_throttle_via_tou": False},
             )
         )
 
@@ -532,10 +696,18 @@ class ProgramAndReleaseTests(unittest.TestCase):
         rows = bms_seite.surplus_charge_rows(_item(), {"install_max_charge_a": 240}, 4.2)
         values = _by_addr(rows)
         self.assertEqual(values[0x008F], 0)
-        self.assertEqual(values[0x006D], 0)
+        self.assertEqual(values[0x006D], 240)
+        for index in range(6):
+            self.assertEqual(values[0x009A + index], 0)
         self.assertEqual(values[0x0091], 0)
         self.assertGreater(values[0x006C], 0)
         self.assertEqual(values[0x0082], 0)
+
+    def test_surplus_charge_rows_legacy_switch_holds_with_zero_amps(self):
+        settings = {"install_max_charge_a": 240, "discharge_throttle_via_tou": False}
+        values = _by_addr(bms_seite.surplus_charge_rows(_item(), settings, 4.2))
+        self.assertEqual(values[0x006D], 0)
+        self.assertNotIn(0x009A, values)
 
     def test_read_register_state_uses_direct_cache_not_home_assistant(self):
         cached = {
@@ -583,6 +755,60 @@ class ProgramAndReleaseTests(unittest.TestCase):
             result = bms_seite.apply_planning_hold(settings)
         save.assert_called_once_with({"real_mode": False, "planning_hold": False})
         self.assertFalse(result["real_mode"])
+
+    def test_runner_stays_quiet_until_one_planner_is_on(self):
+        """Alle drei aus und Schreiben aus: kein Schreiben, der Handwert im Aufruf bleibt unberührt."""
+        settings = {"real_mode": False, "target_grid_kw": 3.0, "manual_off": False}
+        plan = {"target_grid_kw": 3.0}
+        live = {"grid_kw": 1.0, "battery_kw": 0.0, "soc_percent": 70.0}
+        off = {
+            "algorithmische_planung": False,
+            "gemeinschaft_nutzen": False,
+            "boersentarif_nutzen": False,
+        }
+        with mock.patch("energie_steuerung.load_settings", return_value=off), mock.patch.object(
+            bms_seite, "apply_write", side_effect=AssertionError("Register dürfen nicht beschrieben werden")
+        ):
+            result = bms_seite.runner_write(settings, plan, live)
+        self.assertFalse(result["command_sent"])
+        self.assertIn("bleiben stehen", result["write_text"])
+        self.assertEqual(settings["target_grid_kw"], 3.0)
+        for flag in ("algorithmische_planung", "gemeinschaft_nutzen", "boersentarif_nutzen"):
+            with self.subTest(flag=flag):
+                data = dict(off)
+                data[flag] = True
+                with mock.patch("energie_steuerung.load_settings", return_value=data), mock.patch.object(
+                    bms_seite, "apply_write", return_value={"command_sent": True, "write_text": "geschrieben"}
+                ) as write:
+                    result = bms_seite.runner_write(settings, plan, live)
+                write.assert_called_once_with(settings, plan, live)
+                self.assertTrue(result["command_sent"])
+
+    def test_manual_bms_target_is_written_with_all_planners_off(self):
+        """Ins Register schreiben von Hand an: der eingetragene Zukauf geht ins Register."""
+        settings = {"real_mode": True, "target_grid_kw": 10.0, "manual_off": False}
+        plan = {"target_grid_kw": 10.0}
+        off = {
+            "algorithmische_planung": False,
+            "gemeinschaft_nutzen": False,
+            "boersentarif_nutzen": False,
+        }
+        with mock.patch("energie_steuerung.load_settings", return_value=off), mock.patch.object(
+            bms_seite, "apply_write", return_value={"command_sent": True, "write_text": "geschrieben"}
+        ) as write:
+            result = bms_seite.runner_write(settings, plan, live=None)
+        write.assert_called_once()
+        self.assertTrue(result["command_sent"])
+
+    def test_purchase_restores_max_charge_and_lets_import_reach_install_cap(self):
+        live = {"grid_kw": 3.0, "battery_kw": -3.2, "soc_percent": 69.0}
+        settings = {"install_max_charge_a": 240, "install_max_import_w": 12000}
+        rows, _soc, _charging = _import_writes(_item(), 10000, live, 16, settings=settings)
+        values = _by_addr(rows)
+        self.assertEqual(values[0x006C], 240)
+        self.assertEqual(values[0x00BF], 10000)
+        self.assertGreater(values[0x00E9], 800)
+        self.assertLessEqual(values[0x00E9], 1200)
 
     def test_release_restores_saved_solar_sell(self):
         values = _by_addr(_release_writes(_item(), {"install_solar_sell": 1}))
@@ -1324,6 +1550,42 @@ class SocImportRampTests(unittest.TestCase):
         self.assertTrue(started["planning_hold"])
         self.assertEqual(started["target_grid_kw"], 1.5)
 
+    def test_planning_clears_manual_off_so_grundverbrauch_can_write(self):
+        """Planung an und Manuell aus: der Grundverbrauchszukauf darf nicht still stehen bleiben."""
+        settings = {
+            "real_mode": False,
+            "planning_hold": False,
+            "community_hold": False,
+            "exchange_hold": False,
+            "manual_off": True,
+            "soc_stop": False,
+            "target_grid_kw": 0.0,
+        }
+
+        def remember(updates):
+            merged = dict(settings)
+            merged.update(updates)
+            if merged.get("manual_off"):
+                merged["real_mode"] = False
+                merged["planning_hold"] = False
+            settings.update(merged)
+            return merged
+
+        with mock.patch(
+            "energie_steuerung.load_settings", return_value={"algorithmische_planung": True}
+        ), mock.patch(
+            "grundverbrauch_rechner.recommended_import_kw", return_value=0.44
+        ), mock.patch.object(bms_seite, "save_settings", side_effect=remember) as save:
+            started = bms_seite.apply_planning_hold(settings, {"soc_percent": 50})
+        self.assertFalse(started["manual_off"])
+        self.assertTrue(started["real_mode"])
+        self.assertTrue(started["planning_hold"])
+        self.assertEqual(started["target_grid_kw"], 0.44)
+        self.assertEqual(
+            save.call_args_list[0].args[0],
+            {"manual_off": False},
+        )
+
     def _remember(self, settings):
         def remember(updates):
             merged = dict(settings)
@@ -1923,6 +2185,7 @@ class SharedMachineRuleTests(unittest.TestCase):
         bms_seite._announce_block_until.clear()
         bms_seite._logger_serial_cache.clear()
         bms_seite._discharge_amps = 0
+        bms_seite._discharge_link_lost = False
 
     def test_discharge_amps_one_step_under_installer_ceiling(self):
         settings = {"install_max_discharge_a": 340}
@@ -2205,6 +2468,64 @@ class SharedMachineRuleTests(unittest.TestCase):
             )
         self.assertFalse(result["command_sent"])
         self.assertIn("Abweichung", result["write_text"])
+
+    def test_max_discharge_stays_off_the_wire_when_readback_matches(self):
+        bms_seite._confirmed[0x006D] = 240
+        with mock.patch.object(bms_seite, "read_holding", return_value=240), mock.patch(
+            "bms_seite.socket.create_connection"
+        ) as connect:
+            result = bms_seite._send_verified(
+                self._settings(), 5, [(0x006D, "Battery Max Discharging Current", 240)], 20
+            )
+        connect.assert_not_called()
+        self.assertIn("nichts neu geschrieben", result["write_text"])
+
+    def test_max_discharge_is_rewritten_when_readback_differs(self):
+        bms_seite._confirmed[0x006D] = 240
+        with mock.patch("bms_seite.socket.create_connection", return_value=mock.Mock()), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ), mock.patch.object(bms_seite, "read_holding", return_value=10), mock.patch.object(
+            bms_seite, "_write_on_sock"
+        ) as write, mock.patch.object(
+            bms_seite, "_read_on_sock", return_value=240
+        ), mock.patch.object(bms_seite.time, "sleep"):
+            result = bms_seite._send_verified(
+                self._settings(), 5, [(0x006D, "Battery Max Discharging Current", 240)], 20
+            )
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual(bms_seite._confirmed[0x006D], 240)
+        self.assertTrue(result["command_sent"])
+
+    def test_max_discharge_is_rewritten_once_when_the_read_fails(self):
+        bms_seite._confirmed[0x006D] = 240
+        with mock.patch.object(bms_seite, "read_holding", side_effect=OSError("getrennt")), mock.patch(
+            "bms_seite.socket.create_connection", return_value=mock.Mock()
+        ), mock.patch.object(bms_seite, "_serial_for_logger", return_value=5), mock.patch.object(
+            bms_seite, "_write_on_sock"
+        ) as write, mock.patch.object(
+            bms_seite, "_read_on_sock", return_value=240
+        ), mock.patch.object(bms_seite.time, "sleep"):
+            first = bms_seite._send_verified(
+                self._settings(), 5, [(0x006D, "Battery Max Discharging Current", 240)], 20
+            )
+            bms_seite._confirmed[0x006D] = 240
+            second = bms_seite._send_verified(
+                self._settings(), 5, [(0x006D, "Battery Max Discharging Current", 240)], 20
+            )
+        self.assertTrue(first["command_sent"])
+        self.assertEqual(write.call_count, 1)
+        self.assertIn("nichts neu geschrieben", second["write_text"])
+        with mock.patch.object(bms_seite, "read_holding", return_value=0), mock.patch(
+            "bms_seite.socket.create_connection", return_value=mock.Mock()
+        ), mock.patch.object(bms_seite, "_serial_for_logger", return_value=5), mock.patch.object(
+            bms_seite, "_write_on_sock"
+        ) as again, mock.patch.object(
+            bms_seite, "_read_on_sock", return_value=240
+        ), mock.patch.object(bms_seite.time, "sleep"):
+            bms_seite._send_verified(
+                self._settings(), 5, [(0x006D, "Battery Max Discharging Current", 240)], 20
+            )
+        self.assertEqual(again.call_count, 1)
         self.assertNotEqual(bms_seite._confirmed.get(0x00A9), 15)
 
 

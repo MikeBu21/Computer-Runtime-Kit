@@ -3581,6 +3581,23 @@
     </div>
   </form>
 
+  <form method="post" action="/restart_steuerungsdienste" id="algo_restart_form"
+        style="margin-top: 0.75rem;"
+        onsubmit="return confirm('Python-Dienste der Steuerung jetzt neu starten?\n\nScheduler, Dashboard, Steuerungsalgorithmus, Energiemonitor und Telegram werden neu gestartet. Kein Anlagen-Neustart.\n\nZusätzlich wird der periodische Neustart gemerkt: alle drei, oder jedes Monat.\nDas Intervall bleibt so stehen und wird nicht auf einen Monat oder auf drei Monate festgelegt.');">
+    <div class="action-row" style="flex-wrap: wrap; gap: 0.75rem; align-items: center;">
+      <button type="submit" class="btn-secondary-custom" id="btn_restart_services">
+        Dienste neu starten
+      </button>
+      <small style="color: var(--muted); max-width: 36rem;">
+        Startet die Python-Dienste neu und merkt den periodischen Neustart:
+        alle drei, oder jedes Monat. Das Intervall bleibt offen, es wird kein Timer gestellt.
+        {% if service_restart_schedule and service_restart_schedule.recorded_at %}
+        Gemacht am {{ service_restart_schedule.recorded_at }}.
+        {% endif %}
+      </small>
+    </div>
+  </form>
+
   <div class="panel info-panel" id="live_info_panel">
     <strong>📋 Information</strong>
     <p class="info-section-label">Erzeugungsschätzung</p>

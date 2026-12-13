@@ -512,6 +512,7 @@ def default_settings() -> Dict[str, Any]:
         "soc_stop": False,
         "surplus_charge_hold": False,
         "surplus_charge_kw": 0.0,
+        "discharge_throttle_via_tou": True,
     }
 
 
@@ -2576,6 +2577,7 @@ def load_settings() -> Dict[str, Any]:
     data["soc_stop"] = bool(data.get("soc_stop"))
     data["surplus_charge_hold"] = bool(data.get("surplus_charge_hold"))
     data["surplus_charge_kw"] = _kw(data.get("surplus_charge_kw"), 0.0)
+    data["discharge_throttle_via_tou"] = _flag_on(data.get("discharge_throttle_via_tou"))
     for key, highest in (
         ("program_soc", 100),
         ("program_power", 65535),
@@ -2675,6 +2677,8 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
         data["linear_zukauf"] = _flag_on(updates.get("linear_zukauf"))
     if "linear_hold" in updates:
         data["linear_hold"] = bool(updates["linear_hold"])
+    if "discharge_throttle_via_tou" in updates:
+        data["discharge_throttle_via_tou"] = _flag_on(updates.get("discharge_throttle_via_tou"))
     if data.get("manual_off"):
         # Manuell aus: die Planung darf den Schreibmodus nicht wieder einschalten.
         data["real_mode"] = False
@@ -3349,6 +3353,10 @@ SELL_POWER_MAX_W = TOU_HOLD_POWER_W
 TOU_SELL_BIT = 1 << 5
 _commanded_amps = 0
 _discharge_amps = 0
+# Entladegrenze der Zeitprogramme 0x009A–0x009F in W für diesen Takt. None: TOU_HOLD_POWER_W.
+# Der Deye wendet sie nur mit Netz an. Ohne Netz gilt allein 0x006D, das darum offen bleibt.
+_tou_throttle_w: Optional[int] = None
+TOU_THROTTLE_STEP_W = 50
 # "charge": Netz deckt Haus plus Netzladung, Kappung hält den Soll.
 # "discharge": Haus über dem Soll, Entladestrom begrenzt, damit trotzdem der Soll vom Netz kommt.
 # "feed": Einspeisung aus Batterie und PV.
@@ -3366,10 +3374,19 @@ def _hold_deadband_w(soll_kw: float) -> int:
     return max(60, min(GRID_DEADBAND_W, int(round(target_w * 0.25)) or 60))
 
 
+def _tou_throttle_on(settings: Optional[Dict[str, Any]]) -> bool:
+    """Drosselung über die Programmleistung statt über 0x006D. Aus: alter Weg über 0x006D."""
+    if not settings or "discharge_throttle_via_tou" not in settings:
+        return True
+    return _flag_on(settings.get("discharge_throttle_via_tou"))
+
+
 def _reset_hold(target_w: Optional[int], settings: Optional[Dict[str, Any]] = None) -> None:
     global _commanded_amps, _discharge_amps, _hold_mode, _hold_target_w, _peak_trim_w, _peak_trim_at, _tou_hold_applied, _tou_soc_applied
+    global _tou_throttle_w
     _commanded_amps = 0
     _discharge_amps = 0
+    _tou_throttle_w = None
     _hold_mode = None
     _hold_target_w = target_w
     _peak_trim_w = 0
@@ -3468,6 +3485,31 @@ def _discharge_limit_amps(
     amps = int(round(watts / PACK_VOLT))
     _discharge_amps = max(0, min(discharge_cap, amps))
     return _discharge_amps
+
+
+def _discharge_limit_watts(
+    target_w: int,
+    live: Optional[Dict[str, Any]],
+    settings: Optional[Dict[str, Any]] = None,
+) -> int:
+    """Wie _discharge_limit_amps, aber in Watt für die Programmleistung, ohne 53-W-Raster.
+
+    Höchstens Elektriker-Decke × PACK_VOLT. Fehlt Netz oder Batterie, bleibt der letzte Wert stehen.
+    """
+    global _tou_throttle_w
+    ceiling = _max_discharge_a(settings) * PACK_VOLT
+    grid = _grid_w(live)
+    battery = None if not live else live.get("battery_kw")
+    if grid is None or battery is None:
+        last = TOU_HOLD_POWER_W if _tou_throttle_w is None else int(_tou_throttle_w)
+        return max(0, min(ceiling, last))
+    battery_w = int(round(float(battery) * 1000))
+    watts = max(0, min(ceiling, int(grid) - int(target_w) - battery_w))
+    # Jede Änderung sind sechs Schreibbefehle. Kleine Schwankungen schreiben nicht neu,
+    # sonst verwirft der SG04LP3 Teile der Folge und die Messlesung findet den Logger belegt.
+    if _tou_throttle_w is None or watts == 0 or abs(watts - int(_tou_throttle_w)) >= TOU_THROTTLE_STEP_W:
+        _tou_throttle_w = watts
+    return _tou_throttle_w
 
 
 def _choose_import_mode(
@@ -3738,7 +3780,7 @@ def _import_writes(
     in die Batterie, ohne Nachführung. Die Spitzenkappung lässt dafür Haus plus
     diesen Betrag zu und wird später auf das Max. Netzbezug begrenzt.
     """
-    global _commanded_amps, _hold_mode, _peak_trim_w
+    global _commanded_amps, _hold_mode, _peak_trim_w, _tou_throttle_w
     enable = item.get("grid_charge_register")
     current = item.get("grid_charge_current_register")
     if enable is None or current is None:
@@ -3772,14 +3814,18 @@ def _import_writes(
     if item.get("max_import_register") is not None:
         # Scale 10, nur lose Obergrenze. Den Soll hält die Spitzenkappung.
         basis = peak_w if immediate else target_w + PEAK_TRIM_MAX_W + 500
-        loose = min(800, max(1, (basis + 9) // 10))
+        ceiling = max(1, _install_value(settings, "install_max_import_w") // 10)
+        loose = min(ceiling, max(1, (basis + 9) // 10))
         rows.append((int(item["max_import_register"]), "Grid Max Import power", loose))
+    # Ein Lade-Soll lässt 0x006C auf wenigen Ampere stehen. Der Zukauf braucht die Elektriker-Decke.
+    rows.append((REG_MAX_CHARGE, "Battery Max Charging Current", charge_cap))
     if item.get("time_of_use_register") is not None:
         rows.append((int(item["time_of_use_register"]), "Time of Use", TOU_WEEK_ENABLED))
     if item.get("grid_peak_power_register") is not None:
         rows.append((int(item["grid_peak_power_register"]), "Grid Peak shaving", peak_w))
     rows.extend(_peak_enable_row(item, peak_flags))
     if immediate or mode == "charge":
+        _tou_throttle_w = None
         if not immediate:
             amps = _needed_charge_amps(target_w, live, settings)
         if item.get("max_discharge_register") is not None:
@@ -3789,7 +3835,13 @@ def _import_writes(
         rows.append((int(current), "Battery Grid Charging Current", amps))
         rows.append((int(enable), "Battery Grid Charging", 1 if amps > 0 else 0))
         return rows, 100, 1
-    amps = _discharge_limit_amps(target_w, live, settings)
+    if _tou_throttle_on(settings):
+        # Drosselung über die Programmleistung (nur mit Netz wirksam), 0x006D bleibt offen.
+        _discharge_limit_watts(target_w, live, settings)
+        amps = discharge_cap
+    else:
+        _tou_throttle_w = None
+        amps = _discharge_limit_amps(target_w, live, settings)
     if item.get("max_discharge_register") is not None:
         rows.append((int(item["max_discharge_register"]), "Battery Max Discharging Current", amps))
     rows.append((int(current), "Battery Grid Charging Current", 0))
@@ -3827,8 +3879,9 @@ def _feed_writes(
 ) -> tuple:
     """Feste Einspeisung: Export First, Batterie entlädt über die Zeitschaltuhr,
     Export Surplus Power deckelt auf den Soll. Liefert (Registerzeilen, TOU-SOC, TOU-Laden)."""
-    global _hold_mode
+    global _hold_mode, _tou_throttle_w
     _hold_mode = "feed"
+    _tou_throttle_w = None
     rows: List[tuple] = []
     current = item.get("grid_charge_current_register")
     enable = item.get("grid_charge_register")
@@ -3858,13 +3911,14 @@ def _feed_writes(
     if item.get("max_import_register") is not None:
         rows.append((int(item["max_import_register"]), "Grid Max Import power", (_idle_peak_w(settings) + 9) // 10))
     if item.get("max_discharge_register") is not None:
-        rows.append(
-            (
-                int(item["max_discharge_register"]),
-                "Battery Max Discharging Current",
-                _needed_discharge_amps(export_w, live, settings),
-            )
-        )
+        amps = _needed_discharge_amps(export_w, live, settings)
+        if _tou_throttle_on(settings) and amps == 0:
+            # Leerer Akku: Halt über die Programmleistung, 0x006D bleibt für den Notstrom offen.
+            _tou_throttle_w = 0
+            amps = _max_discharge_a(settings)
+        rows.append((int(item["max_discharge_register"]), "Battery Max Discharging Current", amps))
+    # Ein Lade-Soll lässt 0x006C auf wenigen Ampere stehen. Die Einspeisung stellt die Decke zurück.
+    rows.append((REG_MAX_CHARGE, "Battery Max Charging Current", _max_charge_a(settings)))
     return rows, _bms_hold_tou_soc(settings), TOU_SELL_BIT
 
 
@@ -3874,16 +3928,18 @@ def _tou_program_writes(
     charging: int,
     with_power: bool,
     settings: Optional[Dict[str, Any]] = None,
+    power_w: Optional[int] = None,
 ) -> List[tuple]:
     if item.get("time_of_use_register") is None:
         return []
     # Kein fester 20-%-Boden mehr: der Elektriker-Sock% darf darunter liegen.
     value = max(0, min(100, int(tou_soc)))
-    # Halt schreibt 12000 W. Die Elektriker-Programmleistung ist nur die Decke darüber.
+    # Halt schreibt 12000 W, gedrosselt power_w. Die Elektriker-Programmleistung ist nur die Decke darüber.
+    power = TOU_HOLD_POWER_W if power_w is None else max(0, int(power_w))
     rows: List[tuple] = []
     for index in range(6):
         if with_power:
-            rows.append((0x009A + index, f"Program {index + 1} Power", TOU_HOLD_POWER_W))
+            rows.append((0x009A + index, f"Program {index + 1} Power", power))
         rows.append((0x00A6 + index, f"Program {index + 1} SOC", value))
         rows.append((0x00AC + index, f"Program {index + 1} Mode", int(charging)))
     return rows
@@ -4053,11 +4109,11 @@ def _register_number(raw: Any) -> Optional[float]:
 def _expected_register_targets(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Soll für Exportgrenze, Entladestrom und Solar Sell.
 
-    Während eines Lade-Solls sind das 0 W, 0 A und Solar Sell aus.
+    Während eines Lade-Solls sind das 0 W, der Lade-Soll-Entladestrom und Solar Sell aus.
     Sonst der gespeicherte Elektrikerstand.
     """
     if (settings or {}).get("surplus_charge_hold"):
-        return {"max_export_w": 0, "max_discharge_a": 0, "solar_sell_on": False}
+        return {"max_export_w": 0, "max_discharge_a": _surplus_discharge_a(settings), "solar_sell_on": False}
     return {
         "max_export_w": _max_sell_w(settings),
         "max_discharge_a": _max_discharge_a(settings),
@@ -4276,6 +4332,25 @@ def _planning_enabled() -> bool:
         return bool(energy_settings().get("algorithmische_planung"))
     except Exception:
         return False
+
+
+def _runner_enabled() -> bool:
+    """True, sobald Planung, Energiegemeinschaft oder Börsentarif an ist.
+
+    Sind alle drei aus, darf der Grundverbrauchslauf Zukauf und Einspeisung
+    nicht ins Register schreiben. Eingetragene Handwerte bleiben stehen.
+    """
+    try:
+        from energie_steuerung import load_settings as energy_settings
+
+        data = energy_settings()
+    except Exception:
+        return False
+    return bool(
+        data.get("algorithmische_planung")
+        or data.get("gemeinschaft_nutzen")
+        or data.get("boersentarif_nutzen")
+    )
 
 
 def _resume_ready(
@@ -4843,6 +4918,8 @@ SOC_STABLE_READS = 3
 SOC_STABLE_GAP_SEC = 0.6
 _confirmed: Dict[int, int] = {}
 _confirmed_at = 0.0
+# Nach einem fehlgeschlagenen Rücklesen von 0x006D nur ein Nachschreibversuch, nicht jeder Takt.
+_discharge_link_lost = False
 # Letzte gelesene Maske von 0x00B2. Eine fehlende Lesung baut Bit 4 darauf auf.
 _last_peak_flags: Optional[int] = None
 _LEGAL_WORDS = {
@@ -4855,9 +4932,10 @@ _LEGAL_WORDS = {
 
 
 def _forget_confirmed() -> None:
-    global _confirmed_at
+    global _confirmed_at, _discharge_link_lost
     _confirmed.clear()
     _confirmed_at = 0.0
+    _discharge_link_lost = False
 
 
 def _word_allowed(address: int, word: int) -> bool:
@@ -5039,9 +5117,52 @@ def _reread_program_soc(
     return missed
 
 
+def _gate_max_discharge(
+    settings: Dict[str, Any], serial: int, writes: List[tuple]
+) -> List[tuple]:
+    """0x006D nur bei neuem Soll oder abweichendem Rücklesen in die Schreibfolge lassen.
+
+    Der Merker allein reicht nicht: nach einem Verbindungsabbruch kann er 240 A sagen,
+    während im Wechselrichter ein anderer Wert steht. Passt das Rücklesen, geht das
+    Register nicht mit auf die Leitung.
+    """
+    global _discharge_link_lost
+    kept: List[tuple] = []
+    row: Optional[tuple] = None
+    for address, name, value in writes:
+        if int(address) == REG_MAX_DISCHARGE:
+            row = (int(address), str(name), _u16(value))
+        else:
+            kept.append((address, name, value))
+    if row is None:
+        return list(writes)
+    wanted = int(row[2])
+    if _confirmed.get(REG_MAX_DISCHARGE) != wanted and not _discharge_link_lost:
+        kept.append(row)
+        return kept
+    host = str(settings.get("modbus_host") or "")
+    try:
+        actual = _u16(
+            read_holding(host, int(settings["modbus_port"]), int(settings["modbus_unit"]), int(serial), REG_MAX_DISCHARGE)
+        )
+    except OSError:
+        if not _discharge_link_lost:
+            _discharge_link_lost = True
+            _confirmed.pop(REG_MAX_DISCHARGE, None)
+            kept.append(row)
+        return kept
+    _discharge_link_lost = False
+    if actual != wanted:
+        _confirmed.pop(REG_MAX_DISCHARGE, None)
+        kept.append(row)
+    else:
+        _confirmed[REG_MAX_DISCHARGE] = actual
+    return kept
+
+
 def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], raw: Optional[int]) -> Dict[str, Any]:
     host, port, unit = settings["modbus_host"], settings["modbus_port"], settings["modbus_unit"]
-    prepared = _prepare_writes(writes, settings)
+    prepared = _prepare_writes(_gate_max_discharge(settings, serial, writes), settings)
     pending = [row for row in prepared if _confirmed.get(int(row[0])) != _u16(row[2])]
     if not pending:
         return _write_result(True, "Alle Haltewerte bestätigt, nichts neu geschrieben.", raw)
@@ -5111,6 +5232,11 @@ def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], r
     return _write_result(True, text, raw)
 
 
+def _surplus_discharge_a(settings: Optional[Dict[str, Any]]) -> int:
+    """Entladestrom im Lade-Soll: Elektriker-Decke mit TOU-Drosselung, sonst der alte Halt mit 0 A."""
+    return _max_discharge_a(settings) if _tou_throttle_on(settings) else 0
+
+
 def surplus_charge_rows(
     item: Dict[str, Any],
     settings: Dict[str, Any],
@@ -5118,7 +5244,8 @@ def surplus_charge_rows(
 ) -> List[tuple]:
     """Lade-Soll: Überschuss in den Speicher, nichts ins Netz.
 
-    Exportgrenze 0 W, Entladestrom 0 A, Solar Sell aus. Der Ladestrom folgt dem Soll.
+    Exportgrenze 0 W, Solar Sell aus. Der Ladestrom folgt dem Soll. Entladehalt mit
+    TOU-Drosselung über Programmleistung 0 W bei offenem 0x006D, sonst Entladestrom 0 A.
     Netzladung bleibt aus, damit kein Zukauf dazukommt.
     """
     watts = max(0, int(round(float(setpoint_kw) * 1000)))
@@ -5135,7 +5262,14 @@ def surplus_charge_rows(
     if item.get("sell_power_register") is not None:
         rows.append((int(item["sell_power_register"]), "Export Surplus Power", 0))
     if item.get("max_discharge_register") is not None:
-        rows.append((int(item["max_discharge_register"]), "Battery Max Discharging Current", 0))
+        rows.append(
+            (int(item["max_discharge_register"]), "Battery Max Discharging Current", _surplus_discharge_a(settings))
+        )
+    if _tou_throttle_on(settings) and item.get("time_of_use_register") is not None:
+        # Entladehalt über die Programmleistung, nur mit Netz wirksam.
+        rows.append((int(item["time_of_use_register"]), "Time of Use", TOU_WEEK_ENABLED))
+        for index in range(PROGRAM_SLOTS):
+            rows.append((REG_PROGRAM_POWER + index, f"Program {index + 1} Power", 0))
     rows.append((REG_MAX_CHARGE, "Battery Max Charging Current", amps))
     current = item.get("grid_charge_current_register")
     enable = item.get("grid_charge_register")
@@ -5146,20 +5280,21 @@ def surplus_charge_rows(
     return rows
 
 
-def _surplus_accepted(regs: Optional[Dict[str, Any]]) -> bool:
+def _surplus_accepted(regs: Optional[Dict[str, Any]], settings: Optional[Dict[str, Any]] = None) -> bool:
     if not regs:
         return False
     return _registers_match_targets(
         regs,
-        {"max_export_w": 0, "max_discharge_a": 0, "solar_sell_on": False},
+        {"max_export_w": 0, "max_discharge_a": _surplus_discharge_a(settings), "solar_sell_on": False},
     )
 
 
-def _remember_surplus_readback() -> None:
+def _remember_surplus_readback(settings: Optional[Dict[str, Any]] = None) -> None:
     """Rückgelesene Haltewerte in den direkten Registerstand übernehmen."""
+    discharge_a = _surplus_discharge_a(settings)
     if (
         _confirmed.get(REG_SELL_POWER) != 0
-        or _confirmed.get(REG_MAX_DISCHARGE) != 0
+        or _confirmed.get(REG_MAX_DISCHARGE) != discharge_a
         or _confirmed.get(REG_SOLAR_SELL) != 0
     ):
         return
@@ -5167,7 +5302,7 @@ def _remember_surplus_readback() -> None:
     current.update(
         {
             "max_export_w": "0",
-            "max_discharge_a": "0",
+            "max_discharge_a": str(discharge_a),
             "solar_sell": "off",
             "source": "direct",
             "sampled_at": time.time(),
@@ -5189,12 +5324,15 @@ def _write_surplus_charge(settings: Dict[str, Any], setpoint_kw: float) -> Dict[
         result["accepted"] = False
         return result
     result = _send_verified(settings, serial, rows, 0)
-    _remember_surplus_readback()
+    _remember_surplus_readback(settings)
     regs = read_register_state()
-    accepted = _surplus_accepted(regs)
+    accepted = _surplus_accepted(regs, settings)
     text = result.get("write_text") or ""
     if accepted:
-        text += " Lade-Soll übernommen: Exportgrenze 0 W, Entladestrom 0 A, Solar Sell aus."
+        text += (
+            f" Lade-Soll übernommen: Exportgrenze 0 W, Entladestrom {_surplus_discharge_a(settings)} A,"
+            " Solar Sell aus."
+        )
     else:
         text += " Lade-Soll nicht übernommen: Exportgrenze, Entladestrom oder Solar Sell weichen ab."
     out = _write_result(bool(result.get("command_sent")), text, result.get("raw"))
@@ -5202,11 +5340,69 @@ def _write_surplus_charge(settings: Dict[str, Any], setpoint_kw: float) -> Dict[
     return out
 
 
+# Weicht der Zähler vom Einspeise-Soll ab, diese Register gegen den Wechselrichter prüfen.
+# Stehen sie noch auf dem Lade-Soll, ist der Merker veraltet und die Folge wird neu geschrieben.
+_EXPORT_PROBE = (REG_MAX_CHARGE, 0x008E, REG_SELL_POWER, REG_SOLAR_SELL, 0x009A)
+EXPORT_GRID_TOLERANCE_W = 500
+
+
+def _drop_stale_export_confirm(
+    settings: Dict[str, Any],
+    serial: int,
+    writes: List[tuple],
+    live: Optional[Dict[str, Any]],
+    target_w: int,
+) -> None:
+    """Merker löschen, wenn der Zähler vom Einspeise-Soll abweicht und die Register fremd sind.
+
+    Der Lade-Soll-Schreiber sitzt in einem anderen Prozess. Er setzt Exportgrenze, Solar Sell
+    und Programmleistung auf 0, ohne den Merker hier zu ändern. Der nächste Takt sähe sonst
+    „alles bestätigt“ und ließe den Verkauf aus.
+    """
+    grid = _grid_w(live)
+    if grid is None or abs(int(grid) - int(target_w)) <= EXPORT_GRID_TOLERANCE_W:
+        return
+    wanted = {int(address): _u16(value) for address, _name, value in writes}
+    host = str(settings.get("modbus_host") or "")
+    if not host:
+        return
+    for address in _EXPORT_PROBE:
+        if address not in wanted:
+            continue
+        try:
+            actual = _u16(
+                read_holding(
+                    host,
+                    int(settings["modbus_port"]),
+                    int(settings["modbus_unit"]),
+                    int(serial),
+                    address,
+                )
+            )
+        except OSError:
+            return
+        if actual == wanted[address]:
+            continue
+        for key in wanted:
+            _confirmed.pop(int(key), None)
+        return
+
+
 def apply_surplus_charge(setpoint_kw: float) -> Dict[str, Any]:
     """Gemessenes Lade-Soll an den Wechselrichter geben und die Übernahme prüfen."""
     from bms_handoff import register_writes_allowed
 
     settings = load_settings()
+    try:
+        commanded_export = float(settings.get("target_grid_kw") or 0) < 0
+    except (TypeError, ValueError):
+        commanded_export = False
+    if settings.get("real_mode") and not settings.get("manual_off") and commanded_export:
+        return {
+            "ok": False,
+            "accepted": False,
+            "message": "Einspeise-Soll ist eingeschaltet. Lade-Soll schreibt die Exportgrenze nicht auf 0.",
+        }
     if settings.get("manual_off"):
         return {"ok": False, "accepted": False, "message": "Manuell aus. Lade-Soll wird nicht geschrieben."}
     if not register_writes_allowed():
@@ -5277,9 +5473,21 @@ def apply_write(
 
     if not register_writes_allowed():
         return _write_result(False, "Schreiben aus. Kein zweiter Schreiber, direkter Weg nicht freigegeben.")
-    if settings.get("surplus_charge_hold") and _live_soc(live) is not None and float(_live_soc(live)) >= SOC_FULL:
+    commanded_export = False
+    try:
+        commanded_export = float((plan or {}).get("target_grid_kw") or 0) < 0
+    except (TypeError, ValueError):
+        commanded_export = False
+    # Gewollte Einspeisung darf nicht ins Lade-Soll kippen, sobald der Zähler negativ wird.
+    if commanded_export and settings.get("surplus_charge_hold"):
         settings = save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
-    if not settings.get("manual_off") and _export_must_charge(settings, live):
+    elif (
+        settings.get("surplus_charge_hold")
+        and _live_soc(live) is not None
+        and float(_live_soc(live)) >= SOC_FULL
+    ):
+        settings = save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
+    if not commanded_export and not settings.get("manual_off") and _export_must_charge(settings, live):
         kw = _surplus_kw_for_export(settings, live)
         if kw > 0.05:
             if not settings.get("surplus_charge_hold"):
@@ -5479,7 +5687,11 @@ def apply_write(
     finally:
         _force_purchase_charge = False
     tou_state = (tou_soc, tou_charging)
-    writes.extend(_tou_program_writes(item, tou_soc, tou_charging, with_power=True, settings=settings))
+    writes.extend(
+        _tou_program_writes(
+            item, tou_soc, tou_charging, with_power=True, settings=settings, power_w=_tou_throttle_w
+        )
+    )
     signature = (
         item["id"],
         tuple((address, value) for address, _name, value in writes),
@@ -5492,6 +5704,8 @@ def apply_write(
         _needs_release = True
         _release_sent = False
         _mark_release_pending(settings)
+        if target_w < 0:
+            _drop_stale_export_confirm(settings, serial, writes, live, target_w)
         result = _send_verified(settings, serial, writes, raw)
         if collapsed:
             # Frische Rücklesung steht im Merker. Der Zähler ist noch unter dem Soll:
@@ -5722,9 +5936,6 @@ def apply_planning_hold(
     """
     if settings is None:
         settings = load_settings()
-    blocked = _auto_hold_blocked(settings)
-    if blocked is not None:
-        return blocked
     if settings.get("community_hold") or settings.get("exchange_hold"):
         return settings
     try:
@@ -5733,6 +5944,12 @@ def apply_planning_hold(
         planning_on = bool(energy_settings().get("algorithmische_planung"))
     except Exception:
         return settings
+    if settings.get("manual_off") and planning_on:
+        # Planung an: „Manuell aus“ darf den Grundverbrauchszukauf nicht still blockieren.
+        settings = save_settings({"manual_off": False})
+    blocked = _auto_hold_blocked(settings)
+    if blocked is not None:
+        return blocked
     holding = bool(settings.get("planning_hold"))
     if not planning_on:
         if _manual_write_hold and settings.get("real_mode") and not settings.get("manual_off"):
@@ -6069,6 +6286,20 @@ def apply_linear_zukauf(
     return save_settings(updates)
 
 
+def runner_write(settings: Dict[str, Any], plan: Dict[str, Any], live: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Register für Zukauf und Einspeisung nur, wenn eine der drei Planungen an ist
+    oder der Nutzer auf der BMS-Seite selbst „Ins Register schreiben“ eingeschaltet hat.
+
+    Sonst bleibt der letzte Stand im Wechselrichter, auch ein von Hand geschriebener.
+    """
+    if not _runner_enabled() and not settings.get("real_mode"):
+        return _write_result(
+            False,
+            "Planung, Energiegemeinschaft und Börse aus. Zukauf und Einspeisung bleiben stehen.",
+        )
+    return apply_write(settings, plan, live)
+
+
 def soll_netzbezug_kw(
     settings: Optional[Dict[str, Any]],
     live: Optional[Dict[str, Any]] = None,
@@ -6079,16 +6310,18 @@ def soll_netzbezug_kw(
 
     Ohne „Planung, keine Netzspitzen“ und ohne aktives Schreiben: kein Zukauf (0).
     Mit Planung oder wenn real_mode / ein Halt schon läuft: der gespeicherte
-    target_grid_kw. Den linearen Zukauf setzt apply_linear_zukauf vorher dort hinein,
+    target_grid_kw, auch negativ. Negativ ist Einspeisung und wird nicht auf 0 gezogen.
+    Den linearen Zukauf setzt apply_linear_zukauf vorher dort hinein,
     und nur solange der Schalter an ist und der Ladestand über dem Sockel liegt.
     Das Modbus-Schreiben bleibt an real_mode („Ins Register schreiben“) gebunden.
     """
     del live, now
     data = settings or {}
     try:
-        base = max(0.0, float(data.get("target_grid_kw") or 0))
+        raw = float(data.get("target_grid_kw") or 0)
     except (TypeError, ValueError):
         return 0.0
+    base = raw if raw < 0 else max(0.0, raw)
     active = bool(
         data.get("real_mode")
         or data.get("planning_hold")
@@ -6442,7 +6675,7 @@ def _read_loop() -> None:
                 settings["peak_cap_kw"],
             )
             item = INVERTERS[settings["inverter"]]
-            write = apply_write(settings, plan, live)
+            write = runner_write(settings, plan, live)
             text = write.get("write_text") or ""
             if settings.get("real_mode") or write.get("command_sent") or "Abweichung" in text:
                 _remember(live, plan, write, item["label"])

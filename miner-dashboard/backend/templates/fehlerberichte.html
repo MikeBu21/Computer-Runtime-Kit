@@ -16,6 +16,7 @@
     }
     .err-grid.publisher > .span-all,
     .err-grid.publisher > .fleet-intro,
+    .err-grid.publisher > #fleet_sessions,
     .err-grid.publisher > .fleet-row {
       grid-column: 1 / -1;
     }
@@ -115,6 +116,51 @@
       max-height: 10rem;
       overflow: auto;
     }
+    .fleet-addr { margin: 0 0 0.75rem; font-size: 0.9rem; }
+    .fleet-addr code { color: var(--text); }
+    .fleet-addr-edit { margin: 0 0 0.85rem; }
+    .fleet-addr-edit summary { cursor: pointer; color: var(--muted); font-size: 0.82rem; }
+    .fleet-fields { display: grid; gap: 0.4rem; margin-top: 0.55rem; }
+    .fleet-fields label { display: grid; gap: 0.2rem; color: var(--muted); font-size: 0.75rem; }
+    .fleet-fields input, .fleet-hop {
+      width: 100%;
+      background: rgba(0, 0, 0, 0.25);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.35rem 0.5rem;
+    }
+    .fleet-remote { margin-top: 1rem; padding-top: 0.85rem; border-top: 1px solid var(--border); }
+    .fleet-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-top: 0.55rem; }
+    .fleet-actions .btn { padding: 0.4rem 0.75rem; font-size: 0.85rem; }
+    .fleet-proto { display: flex; gap: 0.8rem; font-size: 0.85rem; }
+    .fleet-hop-row { display: flex; gap: 0.4rem; align-items: center; flex: 1 1 12rem; }
+    .fleet-hop { flex: 1; }
+    .fleet-msg { min-height: 1.1rem; margin: 0.45rem 0 0; font-size: 0.82rem; }
+    .fleet-term { height: 280px; margin-top: 0.65rem; border-radius: 10px; overflow: hidden; background: #0b0f14; }
+    .fleet-chips { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.65rem; }
+    .fleet-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      border-radius: 999px;
+      border: 1px solid rgba(0, 230, 118, 0.35);
+      background: rgba(0, 230, 118, 0.08);
+      color: var(--text);
+      padding: 0.28rem 0.45rem 0.28rem 0.7rem;
+      font-size: 0.82rem;
+    }
+    .fleet-chip.active { outline: 2px solid var(--accent); }
+    .fleet-chip .fleet-chip-label,
+    .fleet-chip .fleet-chip-close {
+      border: 0;
+      background: transparent;
+      color: inherit;
+      padding: 0;
+      font: inherit;
+      line-height: 1;
+    }
+    .fleet-chip .fleet-chip-close { color: var(--muted); padding: 0 0.25rem; }
   </style>
 {% endblock %}
 
@@ -326,14 +372,70 @@
       <p style="color: #f44336; margin: 0.75rem 0 0;">{{ fleet_error }}</p>
       {% endif %}
     </div>
+    <div class="panel" id="fleet_sessions">
+      <h5 class="panel-title">Verbunden</h5>
+      <p style="color: var(--muted); font-size: 0.85rem; margin: 0;">
+        Ein Klick auf eine Verbindung macht sie zum Sprungpunkt. Darüber geht es per SSH weiter, ohne neu anzumelden.
+      </p>
+      <div class="fleet-chips" id="fleet_session_chips">
+        <span class="pkg-empty">Keine offene Verbindung.</span>
+      </div>
+    </div>
     <div class="fleet-row">
     {% for unit in fleet %}
-    <div class="panel">
+    <div class="panel fleet-card" data-id="{{ unit.id }}">
       <h5 class="panel-title">{{ unit.name }}</h5>
-      <p style="color: var(--muted); font-size: 0.85rem; margin: 0 0 0.75rem;">
+      <p style="color: var(--muted); font-size: 0.85rem; margin: 0 0 0.35rem;">
         Seriennummer: {{ unit.serial or "nicht hinterlegt" }}
         {% if unit.updated_at %} · Stand {{ unit.updated_at }}{% endif %}
       </p>
+      <p class="fleet-addr" data-addr>
+        {% if unit.ip %}
+          <code>{{ unit.ip }}</code>
+          {% if unit.online is sameas true %} · online{% elif unit.online is sameas false %} · offline{% endif %}
+          {% if unit.ip_source == 'manuell' %} · manuell{% elif unit.ip_source == 'tailscale' %} · Tailscale{% endif %}
+        {% else %}
+          Adresse fehlt
+        {% endif %}
+      </p>
+      <details class="fleet-addr-edit">
+        <summary>Adresse pflegen</summary>
+        <div class="fleet-fields">
+          <label>IP-Adresse
+            <input class="fleet-ip" value="{{ unit.ip or '' }}" inputmode="decimal" autocomplete="off" spellcheck="false">
+          </label>
+          <label>SSH-Benutzer
+            <input class="fleet-user" value="{{ unit.ssh_user or 'piminer' }}" autocomplete="off" spellcheck="false">
+          </label>
+          <label>VNC-Port
+            <input class="fleet-port" value="{{ unit.vnc_port or 5900 }}" inputmode="numeric" autocomplete="off">
+          </label>
+          <button type="button" class="btn btn-secondary-custom fleet-save">Speichern</button>
+          <p class="fleet-save-msg"></p>
+        </div>
+      </details>
+      <div class="fleet-remote">
+        <div class="label" style="color: var(--muted); font-size: 0.78rem;">Fernsteuerung</div>
+        <div class="fleet-proto">
+          <label><input type="radio" name="proto-{{ loop.index }}" value="ssh" checked> SSH</label>
+          <label><input type="radio" name="proto-{{ loop.index }}" value="vnc"> RealVNC</label>
+        </div>
+        <div class="fleet-actions">
+          <button type="button" class="btn btn-primary-custom fleet-connect">Verbinden</button>
+          <button type="button" class="btn btn-secondary-custom fleet-local">Terminal auf diesem Pi</button>
+          <div class="fleet-hop-row">
+            <select class="fleet-hop" aria-label="Weiter zu">
+              <option value="">Weiter zu …</option>
+              {% for other in fleet if other.id != unit.id %}
+              <option value="{{ other.id }}">{{ other.name }}</option>
+              {% endfor %}
+            </select>
+            <button type="button" class="btn btn-secondary-custom fleet-hop-btn">Weiter</button>
+          </div>
+        </div>
+        <p class="fleet-msg"></p>
+        <div class="fleet-term" hidden></div>
+      </div>
 
       <div class="label" style="color: var(--muted); font-size: 0.78rem;">Fehlerberichte</div>
       {% if unit.findings %}
@@ -531,5 +633,278 @@
       btn.disabled = false;
     }
   });
+
+  const fleetChips = document.getElementById('fleet_session_chips');
+  if (fleetChips) {
+    let openSessions = [];
+    let jumpAlias = '';
+
+    function headers() {
+      return { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' };
+    }
+
+    function cardById(id) {
+      return document.querySelector('.fleet-card[data-id="' + CSS.escape(id) + '"]');
+    }
+
+    function setCardMsg(card, text, ok) {
+      const el = card.querySelector('.fleet-msg');
+      if (!el) return;
+      el.textContent = text || '';
+      el.style.color = ok ? 'var(--accent)' : (text ? '#f44336' : 'var(--muted)');
+    }
+
+    function protocolOf(card) {
+      const picked = card.querySelector('input[type="radio"]:checked');
+      return picked ? picked.value : 'ssh';
+    }
+
+    function addressLine(device) {
+      if (!device || !device.ip) return 'Adresse fehlt';
+      let text = device.ip;
+      if (device.online === true) text += ' · online';
+      else if (device.online === false) text += ' · offline';
+      if (device.ip_source === 'manuell') text += ' · manuell';
+      else if (device.ip_source === 'tailscale') text += ' · Tailscale';
+      return text;
+    }
+
+    function renderSessions() {
+      fleetChips.replaceChildren();
+      if (!openSessions.length) {
+        const empty = document.createElement('span');
+        empty.className = 'pkg-empty';
+        empty.textContent = 'Keine offene Verbindung.';
+        fleetChips.appendChild(empty);
+        return;
+      }
+      openSessions.forEach((sess) => {
+        const chip = document.createElement('div');
+        chip.className = 'fleet-chip' + (sess.alias === jumpAlias ? ' active' : '');
+        const since = (sess.opened_at || '').slice(11, 16);
+        const kind = sess.kind === 'vnc' ? 'RealVNC' : (sess.route || 'direkt');
+        const label = document.createElement('button');
+        label.type = 'button';
+        label.className = 'fleet-chip-label';
+        label.textContent = sess.name + ' · ' + kind + (since ? ' · ' + since : '');
+        label.addEventListener('click', () => {
+          if (sess.kind !== 'ssh') return;
+          jumpAlias = jumpAlias === sess.alias ? '' : sess.alias;
+          renderSessions();
+        });
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.className = 'fleet-chip-close';
+        close.textContent = '×';
+        close.title = 'Schließen';
+        close.addEventListener('click', async () => {
+          await fetch('/api/fehlerberichte/fern/session', {
+            method: 'DELETE',
+            headers: headers(),
+            body: JSON.stringify({ alias: sess.alias }),
+          });
+          if (jumpAlias === sess.alias) jumpAlias = '';
+          await refreshSessions();
+        });
+        chip.appendChild(label);
+        chip.appendChild(close);
+        fleetChips.appendChild(chip);
+      });
+    }
+
+    async function refreshSessions() {
+      try {
+        const res = await fetch('/api/fehlerberichte/fern/sessions', { headers: { 'X-Requested-With': 'fetch' } });
+        const data = await res.json();
+        openSessions = data.sessions || [];
+        if (jumpAlias && !openSessions.some((sess) => sess.alias === jumpAlias)) jumpAlias = '';
+        renderSessions();
+      } catch (err) {
+        /* Die Leiste bleibt auf dem letzten Stand. */
+      }
+    }
+
+    function jumpSession() {
+      return openSessions.find((sess) => sess.alias === jumpAlias && sess.kind === 'ssh') || null;
+    }
+
+    async function connect(id, proto, via, reportCard) {
+      const url = proto === 'vnc' ? '/api/fehlerberichte/fern/vnc' : '/api/fehlerberichte/fern/ssh';
+      const body = { id: id };
+      if (proto === 'ssh' && via) body.via_alias = via.alias;
+      const res = await fetch(url, { method: 'POST', headers: headers(), body: JSON.stringify(body) });
+      const data = await res.json();
+      const target = cardById(id) || reportCard;
+      setCardMsg(target || reportCard, data.message || (data.ok ? 'Verbunden.' : 'Verbindung fehlgeschlagen.'), !!data.ok);
+      await refreshSessions();
+      if (data.ok && proto === 'ssh' && data.session) {
+        try {
+          await attachTerminal(target, data.session.alias);
+        } catch (err) {
+          setCardMsg(target, String(err.message || err) + ' Terminal auf diesem Pi bleibt nutzbar.', false);
+        }
+      }
+      return data;
+    }
+
+    function loadXterm() {
+      if (window.Terminal) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const css = document.createElement('link');
+        css.rel = 'stylesheet';
+        css.href = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css';
+        document.head.appendChild(css);
+        const script = document.createElement('script');
+        script.src = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js';
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error('Terminal in der Seite ist nicht geladen.'));
+        document.head.appendChild(script);
+      });
+    }
+
+    async function attachTerminal(card, alias) {
+      const host = card.querySelector('.fleet-term');
+      host.hidden = false;
+      if (host._alias === alias && host._term) return;
+      if (host._abort) host._abort.abort();
+      if (host._term) host._term.dispose();
+      await loadXterm();
+      const started = await fetch('/api/fehlerberichte/fern/terminal', {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ alias: alias }),
+      });
+      const info = await started.json();
+      if (!info.ok) throw new Error(info.message || 'Terminal fehlgeschlagen.');
+      const term = new window.Terminal({
+        cursorBlink: true,
+        fontSize: 13,
+        rows: 16,
+        cols: 80,
+        theme: { background: '#0b0f14', foreground: '#e8eef7', cursor: '#00e676' },
+      });
+      host.replaceChildren();
+      term.open(host);
+      host._term = term;
+      host._alias = alias;
+      const abort = new AbortController();
+      host._abort = abort;
+      term.onData((data) => {
+        fetch('/api/fehlerberichte/fern/terminal/' + info.term_id + '/input', {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({ data: data }),
+        });
+      });
+      const stream = await fetch('/api/fehlerberichte/fern/terminal/' + info.term_id + '/stream', { signal: abort.signal });
+      if (!stream.ok || !stream.body) throw new Error('Terminal-Strom fehlt.');
+      const reader = stream.body.getReader();
+      const decoder = new TextDecoder();
+      (async () => {
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            term.write(decoder.decode(chunk.value, { stream: true }));
+          }
+        } catch (err) {
+          if (err.name !== 'AbortError') setCardMsg(card, 'Terminal beendet.', false);
+        }
+      })();
+      term.focus();
+    }
+
+    document.querySelectorAll('.fleet-card').forEach((card) => {
+      const id = card.dataset.id;
+      const msg = card.querySelector('.fleet-save-msg');
+      card.querySelectorAll('input[type="radio"]').forEach((radio) => {
+        radio.addEventListener('change', () => {
+          card.querySelector('.fleet-local').hidden = protocolOf(card) !== 'ssh';
+        });
+      });
+      card.querySelector('.fleet-save').addEventListener('click', async () => {
+        msg.textContent = 'Speichere …';
+        msg.style.color = 'var(--muted)';
+        try {
+          const res = await fetch('/api/fehlerberichte/fern/adresse', {
+            method: 'POST',
+            headers: headers(),
+            body: JSON.stringify({
+              id: id,
+              ip: card.querySelector('.fleet-ip').value,
+              ssh_user: card.querySelector('.fleet-user').value,
+              vnc_port: card.querySelector('.fleet-port').value,
+            }),
+          });
+          const data = await res.json();
+          msg.textContent = data.message || (data.ok ? 'Gespeichert.' : 'Speichern fehlgeschlagen.');
+          msg.style.color = data.ok ? 'var(--accent)' : '#f44336';
+          if (data.device) {
+            card.querySelector('[data-addr]').textContent = addressLine(data.device);
+            card.querySelector('.fleet-ip').value = data.device.ip || '';
+            card.querySelector('.fleet-user').value = data.device.ssh_user || 'piminer';
+            card.querySelector('.fleet-port').value = data.device.vnc_port || 5900;
+          }
+        } catch (err) {
+          msg.textContent = String(err);
+          msg.style.color = '#f44336';
+        }
+      });
+      card.querySelector('.fleet-connect').addEventListener('click', async () => {
+        const proto = protocolOf(card);
+        const via = proto === 'ssh' ? jumpSession() : null;
+        try {
+          await connect(id, proto, via && via.id !== id ? via : null, card);
+        } catch (err) {
+          setCardMsg(card, String(err), false);
+        }
+      });
+      card.querySelector('.fleet-local').addEventListener('click', async () => {
+        const via = jumpSession();
+        const body = { id: id, local: true };
+        if (via && via.id !== id) body.via_alias = via.alias;
+        try {
+          const res = await fetch('/api/fehlerberichte/fern/ssh', {
+            method: 'POST',
+            headers: headers(),
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          setCardMsg(card, data.message || (data.ok ? 'Terminal geöffnet.' : 'Terminal fehlgeschlagen.'), !!data.ok);
+          await refreshSessions();
+        } catch (err) {
+          setCardMsg(card, String(err), false);
+        }
+      });
+      card.querySelector('.fleet-hop-btn').addEventListener('click', async () => {
+        const target = card.querySelector('.fleet-hop').value;
+        if (!target) {
+          setCardMsg(card, 'Ziel wählen.', false);
+          return;
+        }
+        const proto = protocolOf(card);
+        let via = null;
+        if (proto === 'ssh') {
+          via = jumpSession() || openSessions.find((sess) => sess.id === id && sess.kind === 'ssh') || null;
+          if (!via) {
+            setCardMsg(card, 'Zuerst per SSH verbinden, dann weiter schalten.', false);
+            return;
+          }
+          if (via.id === target) {
+            setCardMsg(card, 'Ziel ist der Sprunghost.', false);
+            return;
+          }
+        }
+        try {
+          await connect(target, proto, via, card);
+        } catch (err) {
+          setCardMsg(card, String(err), false);
+        }
+      });
+    });
+
+    refreshSessions();
+    setInterval(refreshSessions, 5000);
+  }
 </script>
 {% endblock %}

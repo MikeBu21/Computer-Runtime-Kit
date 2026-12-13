@@ -127,6 +127,7 @@ def fleet_sections(
         section["key"] = doku["key"]
         section["backups"] = doku["backups"]
         key = str(device.get("id") or "") or "name:" + section["name"].casefold()
+        section["id"] = key
         sections[key] = section
         if section["serial"]:
             serial_index[section["serial"].casefold()] = key
@@ -146,7 +147,9 @@ def fleet_sections(
             continue
         section = _blank_section(str(report.get("name") or "Unbekannt"), str(report.get("serial") or ""))
         _apply_report(section, report)
-        sections[key or "name:" + section["name"].casefold()] = section
+        key = key or "name:" + section["name"].casefold()
+        section["id"] = key
+        sections[key] = section
 
     rows = list(sections.values())
     rows.sort(key=lambda item: str(item.get("name") or "").lower())

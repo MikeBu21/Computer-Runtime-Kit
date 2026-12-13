@@ -1297,7 +1297,7 @@ def _settle_surplus_charge(
     if accepted:
         messages.append(
             f"Lade-Soll {setpoint:.2f} kW geschrieben und übernommen "
-            "(Exportgrenze 0 W, Entladestrom 0 A, Solar Sell aus)."
+            "(Exportgrenze 0 W, Entladehalt, Solar Sell aus)."
         )
         return False
     charge_plan["covers_export"] = False
