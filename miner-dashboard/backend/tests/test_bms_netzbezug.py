@@ -2461,6 +2461,69 @@ class SharedMachineRuleTests(unittest.TestCase):
         self.assertEqual(bms_seite._confirmed[0x0068], 20)
         self.assertTrue(result["command_sent"])
 
+    def test_progressing_write_is_not_cut_at_twenty_seconds(self):
+        """Jedes bestätigte Register setzt die 20 Sekunden neu. Die Grenze selbst bleibt 20."""
+        self.assertEqual(bms_seite.WRITE_TICK_BUDGET_SEC, 20)
+        self.assertEqual(bms_seite.WRITE_TICK_LIMIT_SEC, 40)
+        clock = {"t": 1000.0}
+
+        def mono():
+            clock["t"] += 15.0
+            return clock["t"]
+
+        def verify(*args, **_kwargs):
+            address, value = int(args[5]), int(args[7])
+            bms_seite._confirmed[address] = value
+            return True, ""
+
+        bms_seite._confirmed.clear()
+        rows = [(0x0068, "Zero Export", 20), (0x006C, "Charge", 240), (0x00BF, "Peak", 390)]
+        with mock.patch("bms_seite.socket.create_connection", return_value=mock.Mock()), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ), mock.patch.object(bms_seite, "_verify_register", side_effect=verify), mock.patch.object(
+            bms_seite.time, "monotonic", side_effect=mono
+        ), mock.patch.object(bms_seite.time, "sleep"):
+            result = bms_seite._send_verified(self._settings(), 5, rows, 20)
+        self.assertTrue(result["command_sent"])
+        self.assertNotIn("Timeout", result["write_text"])
+        self.assertEqual(bms_seite._confirmed[0x00BF], 390)
+
+    def test_stall_restores_registers_from_this_pass(self):
+        """20 Sekunden ohne Fortschritt: angefangene Register zurück auf den alten Wert."""
+        bms_seite._confirmed.clear()
+        bms_seite._confirmed[0x0068] = 20
+        calls = {"n": 0}
+
+        def mono():
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                return 1000.0 + calls["n"]
+            return 1000.0 + calls["n"] + 30.0
+
+        def verify(*args, **_kwargs):
+            bms_seite._confirmed[int(args[5])] = int(args[7])
+            return True, ""
+
+        restored = []
+
+        def write(*args, **_kwargs):
+            restored.append((int(args[5]), int(args[6])))
+
+        rows = [(0x0068, "Zero Export", 30), (0x00BF, "Peak", 390)]
+        with mock.patch("bms_seite.socket.create_connection", return_value=mock.Mock()), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ), mock.patch.object(bms_seite, "_verify_register", side_effect=verify), mock.patch.object(
+            bms_seite, "_write_on_sock", side_effect=write
+        ), mock.patch.object(bms_seite.time, "monotonic", side_effect=mono), mock.patch.object(
+            bms_seite.time, "sleep"
+        ):
+            result = bms_seite._send_verified(self._settings(), 5, rows, 20)
+        self.assertFalse(result["command_sent"])
+        self.assertIn("angefangene Register zurückgesetzt", result["write_text"])
+        self.assertEqual(restored, [(0x0068, 20)])
+        self.assertEqual(bms_seite._confirmed[0x0068], 20)
+        self.assertNotIn(0x00BF, bms_seite._confirmed)
+
     def test_discarded_frame_is_sent_again(self):
         calls = {"n": 0}
 

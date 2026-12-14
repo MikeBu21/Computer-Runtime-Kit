@@ -930,7 +930,7 @@
       font-size: 0.82rem;
     }
     .flow-sign-select {
-      width: 4.2rem;
+      width: 5.4rem;
       text-align: center;
       font-weight: 700;
     }
@@ -3775,8 +3775,9 @@
           buildEntityOptions(sensor.entity_id) +
           '</select>' +
           '<select class="form-control flow-sign-select" data-field="' + fieldKey + '" data-idx="' + idx + '">' +
-          '<option value="+"' + (sensor.sign !== "-" ? " selected" : "") + '>+</option>' +
+          '<option value="+"' + (sensor.sign !== "-" && sensor.sign !== "oder" ? " selected" : "") + '>+</option>' +
           '<option value="-"' + (sensor.sign === "-" ? " selected" : "") + '>−</option>' +
+          '<option value="oder"' + (sensor.sign === "oder" ? " selected" : "") + '>Oder</option>' +
           '</select>' +
           '<button type="button" class="flow-sensor-remove" data-field="' + fieldKey + '" data-idx="' + idx + '" title="Entfernen">×</button>';
         listEl.appendChild(row);
@@ -3921,16 +3922,21 @@
 
     function computeDraftLiveSum(fieldKey, sensors) {
       if (!sensors || !sensors.length) return null;
-      let total = 0;
-      let hasAny = false;
+      let total = null;
       sensors.forEach(s => {
         if (!s.entity_id) return;
         const live = parseEntityPreviewValue(s.entity_id, fieldKey);
         if (live === null) return;
-        hasAny = true;
-        total += s.sign === "-" ? -live : live;
+        const sign = s.sign === "-" ? "-" : (s.sign === "oder" ? "oder" : "+");
+        if (total === null) {
+          total = sign === "-" ? -live : live;
+          return;
+        }
+        if (sign === "-") total -= live;
+        else if (sign === "oder") total = Math.max(total, live);
+        else total += live;
       });
-      return hasAny ? total : null;
+      return total;
     }
 
     function refreshFlowConfigLive() {
@@ -3957,10 +3963,12 @@
             const valTxt = v === null ? "?" : formatFlowLiveValue(fieldKey, v);
             const known = flowConfigEntities.find(e => e.entity_id === s.entity_id);
             const shortLabel = known && known.direct ? known.name : short;
-            return (s.sign === "-" ? "−" : "+") + " " + shortLabel + " (" + valTxt + ")";
+            const op = s.sign === "-" ? "−" : (s.sign === "oder" ? "Oder" : "+");
+            return op + " " + shortLabel + " (" + valTxt + ")";
           })
           .join(" · ");
-        el.textContent = "Summe: " + formatFlowLiveValue(fieldKey, sum) + " · " + parts;
+        const hasOder = sensors.some(s => s.entity_id && s.sign === "oder");
+        el.textContent = (hasOder ? "Wert: " : "Summe: ") + formatFlowLiveValue(fieldKey, sum) + " · " + parts;
       });
     }
 
@@ -4107,7 +4115,10 @@
                 enabled: !!draft.enabled,
                 sensors: (draft.sensors || [])
                   .filter(s => s.entity_id)
-                  .map(s => ({ entity_id: s.entity_id, sign: s.sign === "-" ? "-" : "+" })),
+                  .map(s => ({
+                    entity_id: s.entity_id,
+                    sign: s.sign === "-" ? "-" : (s.sign === "oder" ? "oder" : "+"),
+                  })),
               };
             });
             return fetch("/api/ha/mapping", {
@@ -4153,7 +4164,10 @@
             role: draft.role || "verbraucher",
             sensors: (draft.sensors || [])
               .filter(s => s.entity_id)
-              .map(s => ({ entity_id: s.entity_id, sign: s.sign === "-" ? "-" : "+" })),
+              .map(s => ({
+                entity_id: s.entity_id,
+                sign: s.sign === "-" ? "-" : (s.sign === "oder" ? "oder" : "+"),
+              })),
           };
           if (idx >= 0) {
             entry.slot = fields[idx].slot;

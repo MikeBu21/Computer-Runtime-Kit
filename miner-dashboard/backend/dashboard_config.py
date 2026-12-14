@@ -222,8 +222,12 @@ def _normalize_custom_field(entry: Dict[str, Any]) -> Dict[str, Any]:
         entity_id = str(item.get("entity_id") or "").strip()
         if not entity_id:
             continue
-        sign = str(item.get("sign") or "+").strip()
-        if sign not in ("+", "-"):
+        sign = str(item.get("sign") or "+").strip().casefold()
+        if sign in ("-", "−", "minus"):
+            sign = "-"
+        elif sign in ("oder", "or", "max", "|", "∨"):
+            sign = "oder"
+        else:
             sign = "+"
         sensors.append({"entity_id": entity_id, "sign": sign})
     icon = str(entry.get("icon") or "⚡").strip() or "⚡"

@@ -78,7 +78,9 @@ GRID_CHARGE_SIZING_VOLT = 40
 GRID_CHARGE_CURRENT_MAX = 350
 LOG_LIMIT = 30
 SAMPLE_GAP_SEC = 6
-# Ein Schreibdurchgang darf nicht länger offen bleiben. Danach gilt der Pfad als hängend.
+# 20 Sekunden ohne bestätigtes Register: der Schreibpfad hängt, der Durchgang wird zurückgesetzt.
+# Ein Durchgang, der Register für Register vorankommt, darf zu Ende laufen.
+# Der 40-Sekunden-Watchdog bleibt die Obergrenze für den ganzen Takt.
 WRITE_TICK_BUDGET_SEC = 20
 WRITE_TICK_LIMIT_SEC = 40
 RELAUNCH_COOLDOWN_SEC = 90
@@ -5174,6 +5176,34 @@ def _gate_max_discharge(
     return kept
 
 
+def _restore_pass(
+    sock: socket.socket,
+    host: str,
+    port: int,
+    unit: int,
+    serial: int,
+    solarman: bool,
+    touched: List[tuple],
+) -> List[str]:
+    """Register dieses Durchgangs auf den Stand davor zurückschreiben.
+
+    touched enthält (Adresse, Name, vorheriger Wert oder None). Ohne vorherigen
+    Wert wird nur der Merker gelöscht, damit der nächste Takt die Folge neu schreibt.
+    """
+    errors: List[str] = []
+    for address, name, previous in reversed(touched):
+        if previous is None:
+            _confirmed.pop(int(address), None)
+            continue
+        try:
+            _write_on_sock(sock, host, port, unit, serial, int(address), int(previous), solarman)
+            _confirmed[int(address)] = int(previous)
+        except OSError:
+            _confirmed.pop(int(address), None)
+            errors.append(_phrase(address, name, previous) + ", Rücksetzen fehlgeschlagen")
+    return errors
+
+
 def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], raw: Optional[int]) -> Dict[str, Any]:
     host, port, unit = settings["modbus_host"], settings["modbus_port"], settings["modbus_unit"]
     prepared = _prepare_writes(_gate_max_discharge(settings, serial, writes), settings)
@@ -5186,27 +5216,39 @@ def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], r
         return _write_result(False, "Solarman-Seriennummer fehlt. Es wurde nichts geschrieben.", raw)
     done: List[str] = []
     missed: List[str] = []
-    deadline = time.monotonic() + WRITE_TICK_BUDGET_SEC
+    # 20 Sekunden ohne bestätigtes Register, nicht 20 Sekunden für die ganze Folge.
+    last_progress = time.monotonic()
+    touched: List[tuple] = []
+    aborted = False
     try:
         sock = socket.create_connection((host, int(port)), timeout=4.0)
     except OSError as exc:
         return _write_result(False, f"Schreiben fehlgeschlagen: {exc}.", raw)
     try:
         for index, (address, name, value) in enumerate(pending):
-            if time.monotonic() >= deadline:
-                missed.append("Schreibpfad-Timeout, übrige Register übersprungen")
+            if time.monotonic() - last_progress >= WRITE_TICK_BUDGET_SEC:
+                aborted = True
                 break
             if index:
                 time.sleep(WRITE_REGISTER_GAP_SEC)
+            prior = _confirmed.get(int(address))
             ok, diff = _verify_register(
                 sock, host, int(port), int(unit), block_serial, int(address), name, int(value), solarman
             )
             if ok:
+                last_progress = time.monotonic()
+                touched.append((int(address), name, None if prior is None else int(prior)))
                 done.append(_phrase(address, name, value))
             else:
                 missed.append(diff or _phrase(address, name, value))
+        if aborted:
+            missed.extend(
+                _restore_pass(sock, host, int(port), int(unit), block_serial, solarman, touched)
+            )
+            missed.append("Schreibpfad-Timeout, angefangene Register zurückgesetzt")
+            done = []
         soc_rows = [row for row in prepared if _program_soc_register(row[0])]
-        if soc_rows and not missed:
+        if soc_rows and not missed and not aborted:
             time.sleep(SOC_STABLE_GAP_SEC)
             fallen = _reread_program_soc(
                 sock, host, int(port), int(unit), block_serial, soc_rows, solarman

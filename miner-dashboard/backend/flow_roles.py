@@ -100,10 +100,21 @@ def empty_role_sums() -> Dict[str, float]:
     return {role: 0.0 for role in FLOW_ROLES}
 
 
+def normalize_sensor_sign(sign: Any = "+") -> str:
+    """Normalisiert + / − / Oder für Stromfluss-Sensoren."""
+    s = str(sign or "+").strip().casefold()
+    if s in ("-", "−", "minus"):
+        return "-"
+    if s in ("oder", "or", "max", "|", "∨"):
+        return "oder"
+    return "+"
+
+
 def apply_sensor_sign(raw_value: Any, sign: Any = "+") -> Optional[float]:
     """Wendet das Modal-Vorzeichen (+/−) auf einen Sensorwert an.
 
     Minus bedeutet: Wert wird von der Rollensumme abgezogen (nicht addiert).
+    Oder bleibt positiv (Identität); die Max-Verknüpfung steckt in sum_signed_sensor_values.
     Niemals Betrag/abs — Vorzeichen bleibt erhalten.
     """
     if raw_value is None:
@@ -112,8 +123,7 @@ def apply_sensor_sign(raw_value: Any, sign: Any = "+") -> Optional[float]:
         val = float(raw_value)
     except (TypeError, ValueError):
         return None
-    s = str(sign or "+").strip()
-    if s == "-":
+    if normalize_sensor_sign(sign) == "-":
         return -val
     return val
 
@@ -134,24 +144,36 @@ def sum_signed_sensor_values(
     sensors: Iterable[Dict[str, Any]],
     value_by_entity: Dict[str, Optional[float]],
 ) -> Optional[float]:
-    """Summe der Sensoren eines Punkts: jeder Sensor mit seinem +/−-Präfix.
+    """Verknüpft Sensoren eines Punkts: + addiert, − subtrahiert, Oder nimmt max.
 
-    Beispiel: +Haus 2 kW und −External 0.005 kW → 1.995 kW für die Punkt-/Rollensumme.
+    Beispiel: +Haus 2 kW und −External 0.005 kW → 1.995 kW.
+    Oder: max(bisheriger Wert, neuer Sensorwert).
     """
-    total = 0.0
-    has_any = False
+    total: Optional[float] = None
     for item in sensors or []:
         if not isinstance(item, dict):
             continue
         entity_id = str(item.get("entity_id") or "").strip()
         if not entity_id:
             continue
-        signed = apply_sensor_sign(value_by_entity.get(entity_id), item.get("sign") or "+")
-        if signed is None:
+        raw = value_by_entity.get(entity_id)
+        if raw is None:
             continue
-        has_any = True
-        total += signed
-    if not has_any:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        sign = normalize_sensor_sign(item.get("sign") or "+")
+        if total is None:
+            total = -val if sign == "-" else val
+            continue
+        if sign == "-":
+            total -= val
+        elif sign == "oder":
+            total = max(total, val)
+        else:
+            total += val
+    if total is None:
         return None
     return round(total, 3)
 

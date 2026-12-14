@@ -129,8 +129,12 @@ def normalize_sensors(entry: Dict[str, Any]) -> List[Dict[str, str]]:
             entity_id = str(item.get("entity_id") or "").strip()
             if not entity_id:
                 continue
-            sign = str(item.get("sign") or "+").strip()
-            if sign not in ("+", "-"):
+            sign = str(item.get("sign") or "+").strip().casefold()
+            if sign in ("-", "−", "minus"):
+                sign = "-"
+            elif sign in ("oder", "or", "max", "|", "∨"):
+                sign = "oder"
+            else:
                 sign = "+"
             result.append({"entity_id": entity_id, "sign": sign})
         return result
@@ -551,20 +555,20 @@ def compute_field_value(
     else:
         parser = lambda e: parse_entity_power_kw(e, signed=False)
 
-    total = 0.0
-    has_any = False
+    from flow_roles import sum_signed_sensor_values
+
+    value_by_entity: Dict[str, Optional[float]] = {}
+    ordered: List[Dict[str, str]] = []
     for sensor in sensors:
         entity = _find_entity(snapshot, sensor["entity_id"])
         val = parser(entity)
-        if val is None:
-            continue
-        has_any = True
-        if sensor["sign"] == "-":
-            total -= float(val)
-        else:
-            total += float(val)
+        entity_id = sensor["entity_id"]
+        ordered.append({"entity_id": entity_id, "sign": sensor.get("sign") or "+"})
+        if val is not None:
+            value_by_entity[entity_id] = float(val)
 
-    if not has_any:
+    total = sum_signed_sensor_values(ordered, value_by_entity)
+    if total is None:
         return None
     if value_type == "percent":
         return round(total, 1)
