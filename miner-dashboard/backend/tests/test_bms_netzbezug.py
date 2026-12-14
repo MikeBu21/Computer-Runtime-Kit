@@ -532,6 +532,81 @@ class FeedHoldTests(unittest.TestCase):
         self.assertFalse(result["accepted"])
         self.assertIn("Einspeise-Soll", result["message"])
 
+    def test_surplus_charge_stays_off_during_purchase_hold(self):
+        """0,33 kW Zukauf: der Lade-Soll darf 0x006C, Netzladen und Programmleistung nicht überschreiben."""
+        settings = {"real_mode": True, "manual_off": False, "target_grid_kw": 0.33, "planning_hold": True}
+        with mock.patch.object(bms_seite, "load_settings", return_value=settings), mock.patch.object(
+            bms_seite, "save_settings", side_effect=AssertionError("kein Lade-Soll-Merker")
+        ), mock.patch.object(
+            bms_seite, "_write_surplus_charge", side_effect=AssertionError("Lade-Soll darf den Zukauf nicht überschreiben")
+        ):
+            result = bms_seite.apply_surplus_charge(1.36)
+        self.assertFalse(result["accepted"])
+        self.assertIn("Zukauf-Halt", result["message"])
+
+    def test_surplus_charge_allowed_below_planning_threshold(self):
+        settings = {"real_mode": True, "manual_off": False, "target_grid_kw": 0.1}
+        with mock.patch.object(bms_seite, "load_settings", return_value=settings), mock.patch(
+            "bms_handoff.register_writes_allowed", return_value=True
+        ), mock.patch.object(
+            bms_seite, "save_settings", return_value=settings
+        ), mock.patch.object(
+            bms_seite, "_write_surplus_charge", return_value={"accepted": True, "write_text": "ok"}
+        ) as write:
+            result = bms_seite.apply_surplus_charge(1.0)
+        write.assert_called_once()
+        self.assertTrue(result["accepted"])
+
+    def test_missed_purchase_forgets_foreign_charge_limit_and_program_power(self):
+        """Zähler unter dem Soll, Wechselrichter hat 7 A und 0 W vom Lade-Soll: Merker weg."""
+        bms_seite._confirmed.clear()
+        bms_seite._confirmed[0x006C] = 240
+        bms_seite._confirmed[0x009A] = 12000
+        bms_seite._confirmed[0x0082] = 1
+        writes = [
+            (0x006C, "Battery Max Charging Current", 240),
+            (0x009A, "Program 1 Power", 12000),
+            (0x0082, "Battery Grid Charging", 1),
+        ]
+        settings = {"modbus_host": "10.0.0.8", "modbus_port": 8899, "modbus_unit": 1, "program_power": [12000] * 6}
+
+        def read(_host, _port, _unit, _serial, address):
+            return {0x006C: 7, 0x009A: 0, 0x0082: 1}.get(int(address), 0)
+
+        with mock.patch.object(bms_seite, "read_holding", side_effect=read), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ):
+            bms_seite._drop_stale_import_confirm(settings, 0, writes)
+        self.assertEqual(bms_seite._confirmed, {})
+
+    def test_missed_purchase_keeps_confirm_when_registers_match(self):
+        bms_seite._confirmed.clear()
+        bms_seite._confirmed[0x006C] = 240
+        writes = [(0x006C, "Battery Max Charging Current", 240), (0x009A, "Program 1 Power", 12000)]
+        settings = {"modbus_host": "10.0.0.8", "modbus_port": 8899, "modbus_unit": 1, "program_power": [12000] * 6}
+
+        def read(_host, _port, _unit, _serial, address):
+            return {0x006C: 240, 0x009A: 12000}.get(int(address), 0)
+
+        with mock.patch.object(bms_seite, "read_holding", side_effect=read), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ):
+            bms_seite._drop_stale_import_confirm(settings, 0, writes)
+        self.assertEqual(bms_seite._confirmed[0x006C], 240)
+
+    def test_collapsed_purchase_keeps_the_needed_charge_current(self):
+        """0,33 kW Soll ergibt 9 A. Der Bedarf des Takts (60 A) darf davon nicht überschrieben werden."""
+        writes = []
+        settings = {"install_max_charge_a": 240}
+        bms_seite._append_purchase_hold(writes, _item(), 330, None, settings, replace=True, min_amps=60)
+        self.assertEqual(_by_addr(writes)[0x0080], 60)
+        writes = []
+        bms_seite._append_purchase_hold(writes, _item(), 330, None, settings, replace=True)
+        self.assertEqual(_by_addr(writes)[0x0080], bms_seite._grid_charge_amps(330, 240))
+        writes = []
+        bms_seite._append_purchase_hold(writes, _item(), 330, None, settings, replace=True, min_amps=999)
+        self.assertEqual(_by_addr(writes)[0x0080], 240)
+
     def test_empty_battery_legacy_switch_writes_zero_amps(self):
         rows, _soc, _charging = _feed_writes(
             _item(),
@@ -2854,6 +2929,16 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
     def _live(self, grid_kw, soc=23.0):
         return {"soc_percent": soc, "grid_kw": grid_kw, "battery_kw": -1.3, "load_kw": 1.3}
 
+    def _assert_collapse_amps(self, values, live):
+        """Verfehlter Zukauf: Ladestrom aus dem Bedarf mit Reserve, nie unter dem Soll-Strom."""
+        cap = bms_seite._max_charge_a(self._settings())
+        need = int(round(live["battery_kw"] * 1000)) + 6400 - int(round(live["grid_kw"] * 1000))
+        wanted = max(
+            bms_seite._grid_charge_amps(6400, cap),
+            bms_seite._amps_for(need + bms_seite.CHARGE_HEADROOM_W, cap),
+        )
+        self.assertEqual(values[0x0080], min(cap, wanted))
+
     def _run_write(self, settings, live, peak_flags):
         written = []
 
@@ -2905,7 +2990,7 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         written, result = self._run_write(self._settings(), live, base)
         values = dict(written)
         self.assertEqual(values[0x0082], 1)
-        self.assertEqual(values[0x0080], bms_seite._grid_charge_amps(6400, bms_seite._max_charge_a(self._settings())))
+        self._assert_collapse_amps(values, live)
         self.assertEqual(values[0x00BF], expected[0x00BF])
         self.assertEqual(values[0x00B2], base | mask)
         self.assertEqual(values[0x00B2] & ~mask, base & ~mask)
@@ -2920,7 +3005,7 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         written, _result = self._run_write(self._settings(), live, base)
         values = dict(written)
         self.assertEqual(values[0x0082], 1)
-        self.assertEqual(values[0x0080], bms_seite._grid_charge_amps(6400, bms_seite._max_charge_a(self._settings())))
+        self._assert_collapse_amps(values, live)
         self.assertEqual(values[0x00BF], expected[0x00BF])
         self.assertEqual(values[0x00B2], base | mask)
         self.assertEqual(values[0x00B2] & ~mask, base & ~mask)
@@ -2979,7 +3064,7 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         written, _result = self._run_write(settings, live, base)
         values = dict(written)
         self.assertEqual(values[0x0082], 1)
-        self.assertEqual(values[0x0080], bms_seite._grid_charge_amps(6400, bms_seite._max_charge_a(self._settings())))
+        self._assert_collapse_amps(values, live)
         self.assertEqual(values[0x00BF], expected[0x00BF])
         self.assertEqual(values[0x00B2], base | mask)
         self.assertEqual(values[0x00B2] & ~mask, base & ~mask)

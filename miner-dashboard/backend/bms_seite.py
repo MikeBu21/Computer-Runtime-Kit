@@ -3381,7 +3381,10 @@ CHARGE_CURRENT_CAP = INSTALL_DEFAULTS["install_max_charge_a"]
 # Am SG04LP3 deckelt die Spitzenkappung den ganzen Netzbezug, auch die Netzladung
 # (gemessen: Kappung 1000/2000 W bei 60 A Netzladung ergibt 945/1937 W). Der Ladestrom
 # bekommt Reserve über den Bedarf, den Soll hält die Kappung im Wechselrichter selbst.
-CHARGE_HEADROOM_W = 800
+# Bei aktiver Netzladung deckelt 0x0080 die ganze Batterieladung, auch PV und Mikrowechselrichter.
+# PV springt zwischen zwei Takten um bis zu 3,2 kW (gemessen 14.12.). 800 W Reserve ließen
+# den Sprung ins Netz laufen.
+CHARGE_HEADROOM_W = 4000
 AMP_STEP_DOWN = 10
 # Die Kappung landet rund 60 W unter dem Registerwert. Der Rest wird langsam nachgeführt.
 PEAK_TRIM_MIN_W = -300
@@ -3808,8 +3811,14 @@ def _append_purchase_hold(
     peak_flags: Optional[int],
     settings: Optional[Dict[str, Any]],
     replace: bool,
+    min_amps: int = 0,
 ) -> None:
-    """Netzladen ein, Ladestrom, Kappungs-Watt und Bit 4. Nicht aus install_peak_shaving."""
+    """Netzladen ein, Ladestrom, Kappungs-Watt und Bit 4. Nicht aus install_peak_shaving.
+
+    min_amps: der Ladestrom aus dem Bedarf dieses Takts. Ein nur auf den Soll bemessener
+    Strom (0,33 kW sind 9 A) nimmt den Überschuss des Mikrowechselrichters nicht auf,
+    der Rest ginge ins Netz. Den Soll hält die Kappung.
+    """
     enable = item.get("grid_charge_register")
     current = item.get("grid_charge_current_register")
     peak = item.get("grid_peak_power_register")
@@ -3818,7 +3827,8 @@ def _append_purchase_hold(
     if current is not None and int(target_w) > 0 and (
         replace or not (_last_written(writes, int(current)) or 0) > 0
     ):
-        amps = _grid_charge_amps(int(target_w), _max_charge_a(settings))
+        cap = _max_charge_a(settings)
+        amps = max(_grid_charge_amps(int(target_w), cap), min(cap, max(0, int(min_amps))))
         writes.append((int(current), "Battery Grid Charging Current", max(1, amps)))
     if peak is not None and int(target_w) > 0 and (replace or _last_written(writes, int(peak)) is None):
         trim = 0 if replace else int(_peak_trim_w)
@@ -5466,11 +5476,39 @@ def _drop_stale_export_confirm(
     grid = _grid_w(live)
     if grid is None or abs(int(grid) - int(target_w)) <= EXPORT_GRID_TOLERANCE_W:
         return
-    wanted = {int(address): _u16(value) for address, _name, value in writes}
+    _drop_confirm_if_foreign(settings, serial, writes, _EXPORT_PROBE)
+
+
+# Der Lade-Soll setzt 0x006C auf wenige Ampere und die Programmleistung auf 0 W.
+# Die Batterie nimmt dann den Mikrowechselrichter nicht mehr auf, der Überschuss geht ins Netz.
+_IMPORT_PROBE = (REG_MAX_CHARGE, REG_PROGRAM_POWER, 0x0082)
+
+
+def _drop_stale_import_confirm(
+    settings: Dict[str, Any],
+    serial: int,
+    writes: List[tuple],
+) -> None:
+    """Zukauf verfehlt: Merker löschen, wenn Ladestrom, Programmleistung oder Netzladen fremd sind.
+
+    _drop_hold_confirmed deckt 0x006C und 0x009A–0x009F nicht ab. Ohne diese Prüfung
+    meldet der Merker den Halt als bestätigt, während der Wechselrichter 7 A und 0 W hat.
+    """
+    _drop_confirm_if_foreign(settings, serial, writes, _IMPORT_PROBE)
+
+
+def _drop_confirm_if_foreign(
+    settings: Dict[str, Any],
+    serial: int,
+    writes: List[tuple],
+    probe: tuple,
+) -> None:
+    wanted = {int(address): int(value) for address, _name, value in _prepare_writes(writes, settings)}
     host = str(settings.get("modbus_host") or "")
     if not host:
         return
-    for address in _EXPORT_PROBE:
+    read_serial = _serial_for_logger(host, serial, settings, refresh=False)
+    for address in probe:
         if address not in wanted:
             continue
         try:
@@ -5479,17 +5517,27 @@ def _drop_stale_export_confirm(
                     host,
                     int(settings["modbus_port"]),
                     int(settings["modbus_unit"]),
-                    int(serial),
+                    int(read_serial),
                     address,
                 )
             )
-        except OSError:
+        except Exception:
             return
         if actual == wanted[address]:
             continue
         for key in wanted:
             _confirmed.pop(int(key), None)
         return
+
+
+def _purchase_hold_active(settings: Dict[str, Any]) -> bool:
+    """„Ins Register schreiben“ mit Zukauf ab der Planungsschwelle hält den Netzbezug."""
+    if not settings.get("real_mode") or settings.get("manual_off"):
+        return False
+    try:
+        return float(settings.get("target_grid_kw") or 0) >= PLANNING_MIN_KW
+    except (TypeError, ValueError):
+        return False
 
 
 def apply_surplus_charge(setpoint_kw: float) -> Dict[str, Any]:
@@ -5506,6 +5554,15 @@ def apply_surplus_charge(setpoint_kw: float) -> Dict[str, Any]:
             "ok": False,
             "accepted": False,
             "message": "Einspeise-Soll ist eingeschaltet. Lade-Soll schreibt die Exportgrenze nicht auf 0.",
+        }
+    if _purchase_hold_active(settings):
+        return {
+            "ok": False,
+            "accepted": False,
+            "message": (
+                "Zukauf-Halt ist eingeschaltet. Lade-Soll schreibt Netzladen, Ladestrom "
+                "und Programmleistung nicht dazwischen."
+            ),
         }
     if settings.get("manual_off"):
         return {"ok": False, "accepted": False, "message": "Manuell aus. Lade-Soll wird nicht geschrieben."}
@@ -5832,7 +5889,9 @@ def apply_write(
                 )
         if collapsed:
             peak_missing = item.get("grid_peak_enable_register") is not None and held_flags is None
-            _append_purchase_hold(writes, item, target_w, held_flags, settings, replace=True)
+            _append_purchase_hold(
+                writes, item, target_w, held_flags, settings, replace=True, min_amps=_commanded_amps
+            )
             _drop_hold_confirmed(item)
         else:
             peak_missing = False
@@ -5859,6 +5918,8 @@ def apply_write(
         _mark_release_pending(settings)
         if target_w < 0:
             _drop_stale_export_confirm(settings, serial, writes, live, target_w)
+        elif collapsed:
+            _drop_stale_import_confirm(settings, serial, writes)
         result = _send_verified(settings, serial, writes, raw)
         if collapsed:
             # Frische Rücklesung steht im Merker. Der Zähler ist noch unter dem Soll:
