@@ -799,6 +799,7 @@ def pick_pause_candidate(
     export_mode: bool = False,
     near_min_soc: bool = False,
     respect_plan_hold: bool = True,
+    deficit_brake: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Niedrigste Priorität zuerst; überspringt Mindestlaufzeit-geschützte Geräte
@@ -810,6 +811,10 @@ def pick_pause_candidate(
     Plan-Hold: Geräte mit Restlaufzeit im Surplus-Plan werden bei normalen
     Budget-Dips nicht gewählt (Anti-Flapping) – außer Safety (nahe Min-SoC)
     oder respect_plan_hold=False (Morgen-Floor / Anker-Streckung).
+
+    Defizit-Notbremse: Mindestlaufzeit, Plan-Hold und Top-Prio-Hold aussetzen,
+    sonst bleibt der einzige laufende Anker an. Normale Pausen (Flag aus)
+    ändern sich nicht.
 
     Soft-Aus/Tag: Empfehlung – bevorzugt Geräte unter der Empfehlungszahl,
     blockiert aber niemanden (Werk muss Energiesparen können).
@@ -836,19 +841,27 @@ def pick_pause_candidate(
     viable: List[Dict[str, Any]] = []
     for d in sort_for_pause(running):
         ip = d.get("ip")
-        if live and should_hold_top_priority and should_hold_top_priority(
-            config, state, live, d, devices
+        if (
+            not deficit_brake
+            and live
+            and should_hold_top_priority
+            and should_hold_top_priority(config, state, live, d, devices)
         ):
             continue
-        if respect_plan_hold and should_hold_through_budget_dip(
-            d, plan, config, near_min_soc=near_min_soc
+        if (
+            not deficit_brake
+            and respect_plan_hold
+            and should_hold_through_budget_dip(
+                d, plan, config, near_min_soc=near_min_soc
+            )
         ):
             continue
         force_flex = should_force_pause_flex(
             d, plan, energy_stress=energy_stress, export_mode=export_mode
         )
         if (
-            not force_flex
+            not deficit_brake
+            and not force_flex
             and is_min_runtime_protected(ip, state, config, live=live, device=d, devices=devices)
         ):
             continue
@@ -2273,6 +2286,29 @@ def plan_load_actions(
                 )
             state["balanced_sustainable_cap_kw"] = sustainable_for_cap
 
+        def _live_kw(*keys: str) -> Optional[float]:
+            for key in keys:
+                if live.get(key) is None:
+                    continue
+                try:
+                    return float(live.get(key))
+                except (TypeError, ValueError):
+                    continue
+            return None
+
+        try:
+            morning_soc_for_brake = (
+                float(config.get("morning_soc_percent"))
+                if config.get("morning_soc_percent") is not None
+                else float(checkpoint_soc)
+            )
+        except (TypeError, ValueError):
+            morning_soc_for_brake = float(checkpoint_soc)
+        try:
+            soc_for_brake = float(soc) if soc is not None else None
+        except (TypeError, ValueError):
+            soc_for_brake = None
+
         balanced_cap, export_floor_calc, cap_mode = compute_balanced_load_cap(
             budget_kw=budget_kw,
             preferred_kw=float(priority_plan.get("preferred_continuous_kw") or 0),
@@ -2283,9 +2319,15 @@ def plan_load_actions(
             learn_thr=learn_thr,
             sustainable_cap=sustainable_for_cap,
             binding="morning_floor" if morning_threat else binding,
+            pv_kw=pv_kw,
+            house_kw=_live_kw("house_kw", "wohnhaus_kw", "verbrauch_kw"),
+            battery_power_kw=_live_kw("battery_power_kw", "battery_kw"),
+            soc=soc_for_brake,
+            morning_soc_percent=morning_soc_for_brake,
         )
         state["balanced_load_cap_kw"] = balanced_cap
         state["balanced_cap_mode"] = cap_mode
+        state["deficit_brake_active"] = cap_mode == "Defizit-Notbremse"
         state["export_absorb_floor_kw"] = export_absorb_floor
 
         messages.extend(
@@ -2325,6 +2367,7 @@ def plan_load_actions(
                     )
     except Exception as e:
         state["balanced_load_cap_kw"] = budget_kw
+        state["deficit_brake_active"] = False
         messages.append(f"Schiedsrichter-Cap nicht berechnet: {e}")
 
     # Nachhaltiges Morgen-Budget: volle Flotte nur wenn Prognose den Floor hält.
@@ -2600,6 +2643,15 @@ def plan_load_actions(
                     break
 
     # --- Budget-Laststeuerung: zuerst Last abbauen, dann ggf. einschalten ---
+    # Notbremse: nichts darf den Anker-Cap nachträglich wieder aufs Budget legen.
+    if state.get("deficit_brake_active"):
+        brake_cap = float(state.get("balanced_load_cap_kw") or 0.0)
+        if budget_kw > brake_cap + 0.05:
+            messages.append(
+                f"Defizit-Notbremse: Anker-Cap verworfen, Budget {budget_kw:.1f} → "
+                f"{brake_cap:.1f} kW."
+            )
+            budget_kw = brake_cap
     pause_threshold_kw = budget_kw + BUDGET_PAUSE_MARGIN_KW
     resume_threshold_kw = budget_kw - BUDGET_RESUME_MARGIN_KW
     # Zusätzlich: Last über dem sinnvollen Dauer-Soll (Anker zuerst) abbauen
@@ -2792,11 +2844,15 @@ def plan_load_actions(
                     export_mode=False,
                     near_min_soc=True,
                     respect_plan_hold=False,
+                    deficit_brake=bool(state.get("deficit_brake_active")),
                 )
                 if candidate is None:
                     break
                 ip = candidate["ip"]
-                if _session_last_device(state, ip, sim_status):
+                if (
+                    not state.get("deficit_brake_active")
+                    and _session_last_device(state, ip, sim_status)
+                ):
                     messages.append(
                         f"Anker-Reserve drosselt, beendet aber den Überschuss-Zug nicht – "
                         f"{ip} bleibt als letztes Session-Gerät an."
@@ -2844,6 +2900,7 @@ def plan_load_actions(
             export_mode=False,
             near_min_soc=True,
             respect_plan_hold=False,
+            deficit_brake=bool(state.get("deficit_brake_active")),
         )
         if candidate is None:
             messages.append(
@@ -2851,7 +2908,10 @@ def plan_load_actions(
                 f"{pause_threshold_kw:.1f} kW), aber kein abwerfbares Gerät "
                 f"(Mindestlaufzeit/Anker-Hold)."
             )
-        elif _session_last_device(state, candidate.get("ip"), sim_status):
+        elif (
+            not state.get("deficit_brake_active")
+            and _session_last_device(state, candidate.get("ip"), sim_status)
+        ):
             messages.append(
                 f"Morgen-Floor drosselt, beendet aber den Überschuss-Zug nicht – "
                 f"{candidate.get('ip')} bleibt als letztes Session-Gerät an."
@@ -2915,6 +2975,7 @@ def plan_load_actions(
                 export_mode=export_mode,
                 near_min_soc=near_min_soc,
                 respect_plan_hold=True,
+                deficit_brake=bool(state.get("deficit_brake_active")),
             )
             if candidate is None:
                 held = [
@@ -2939,7 +3000,10 @@ def plan_load_actions(
                     )
                 break
             ip = candidate["ip"]
-            if _session_last_device(state, ip, sim_status):
+            if (
+                not state.get("deficit_brake_active")
+                and _session_last_device(state, ip, sim_status)
+            ):
                 messages.append(
                     f"Budget drosselt, beendet aber den Überschuss-Zug nicht – "
                     f"{ip} bleibt als letztes Session-Gerät an."
@@ -3355,6 +3419,18 @@ def plan_load_actions(
             f"(keine harte Sperre; bei Export/Budget sofort Start möglich)."
         )
 
+    if state.get("deficit_brake_active"):
+        # Nur diese Pausen dürfen Mindestlaufzeit und An-Commitment brechen.
+        marked: List[Dict[str, Any]] = []
+        for act in actions:
+            if act.get("action") == "pause" and act.get("ip"):
+                act = dict(act)
+                act["deficit_brake"] = True
+                act["force"] = True
+                act["budget_shed"] = True
+            marked.append(act)
+        actions = marked
+
     return actions, messages
 
 
@@ -3414,6 +3490,7 @@ def apply_device_runtime_guards(
             or act.get("morning_floor")
             or act.get("commitment_budget_override")
             or act.get("run_reserve")
+            or act.get("deficit_brake")
         ):
             filtered.append(act)
             continue

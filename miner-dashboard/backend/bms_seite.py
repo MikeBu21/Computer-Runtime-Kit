@@ -15,6 +15,8 @@ import random
 import secrets
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -76,6 +78,10 @@ GRID_CHARGE_SIZING_VOLT = 40
 GRID_CHARGE_CURRENT_MAX = 350
 LOG_LIMIT = 30
 SAMPLE_GAP_SEC = 6
+# Ein Schreibdurchgang darf nicht länger offen bleiben. Danach gilt der Pfad als hängend.
+WRITE_TICK_BUDGET_SEC = 20
+WRITE_TICK_LIMIT_SEC = 40
+RELAUNCH_COOLDOWN_SEC = 90
 # Fehlgeschlagenes Elektriker-Lesen: ein späterer Nachzug, nicht jeder Writer-Tick.
 AUTOCAPTURE_RETRY_SEC = 900
 # Rechnung alle 3 s aus dem RAM. Die schnellen Werte bleiben dort und gehen nicht auf die SD-Karte.
@@ -3707,7 +3713,9 @@ def _grid_collapsed_under_target(target_w: int, live: Optional[Dict[str, Any]]) 
     """Zukauf-Soll, der Zähler bleibt weit darunter.
 
     Netz nahe null bei 2,45 kW und 1,7 kW bei 3,2 kW Soll sind derselbe Fehlschlag.
-    Ein Soll unter etwa 0,2 kW ist kein Zukauf.
+    Ein Soll unter etwa 0,2 kW ist kein Zukauf. Ein Soll von 0,46 kW bei Netz 0
+    ist ebenfalls ein Fehlschlag: die Lücke ist dann der ganze Soll, auch wenn
+    sie kleiner als 1 kW ist. Sonst würde Netzladen nie eingeschaltet.
     """
     grid = _grid_w(live)
     if grid is None:
@@ -3718,7 +3726,8 @@ def _grid_collapsed_under_target(target_w: int, live: Optional[Dict[str, Any]]) 
         return False
     if target < 200:
         return False
-    return target - grid >= HOLD_COLLAPSE_GAP_W
+    gap = min(HOLD_COLLAPSE_GAP_W, target)
+    return target - grid >= gap
 
 
 def _drop_hold_confirmed(item: Dict[str, Any]) -> None:
@@ -5177,12 +5186,16 @@ def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], r
         return _write_result(False, "Solarman-Seriennummer fehlt. Es wurde nichts geschrieben.", raw)
     done: List[str] = []
     missed: List[str] = []
+    deadline = time.monotonic() + WRITE_TICK_BUDGET_SEC
     try:
         sock = socket.create_connection((host, int(port)), timeout=4.0)
     except OSError as exc:
         return _write_result(False, f"Schreiben fehlgeschlagen: {exc}.", raw)
     try:
         for index, (address, name, value) in enumerate(pending):
+            if time.monotonic() >= deadline:
+                missed.append("Schreibpfad-Timeout, übrige Register übersprungen")
+                break
             if index:
                 time.sleep(WRITE_REGISTER_GAP_SEC)
             ok, diff = _verify_register(
@@ -5437,6 +5450,30 @@ def clear_surplus_charge() -> Dict[str, Any]:
     return save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
 
 
+def _planned_import_kw(plan: Optional[Dict[str, Any]]) -> float:
+    try:
+        return float((plan or {}).get("target_grid_kw") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _export_overrides_import(live: Optional[Dict[str, Any]]) -> bool:
+    """Echte Einspeisung, die einen geplanten Zukauf verdrängen darf.
+
+    Netz bei 0 und kleine Ausschläge wie −0,1 kW zählen als kein Bezug.
+    Erst ab der Planungsschwelle von 0,2 kW ist es Einspeisung.
+    """
+    if not live:
+        return False
+    try:
+        grid = live.get("grid_kw")
+        if grid is None:
+            return False
+        return float(grid) < -PLANNING_MIN_KW
+    except (TypeError, ValueError):
+        return False
+
+
 def _export_must_charge(settings: Dict[str, Any], live: Optional[Dict[str, Any]]) -> bool:
     """Einspeisung bei nicht vollem Akku muss in den Speicher, nicht ins Netz."""
     soc = _live_soc(live)
@@ -5484,6 +5521,12 @@ def apply_write(
     except (TypeError, ValueError):
         commanded_export = False
     # Gewollte Einspeisung darf nicht ins Lade-Soll kippen, sobald der Zähler negativ wird.
+    planned_kw = _planned_import_kw(plan)
+    keep_import = (
+        not commanded_export
+        and planned_kw >= PLANNING_MIN_KW
+        and not _export_overrides_import(live)
+    )
     if commanded_export and settings.get("surplus_charge_hold"):
         settings = save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
     elif (
@@ -5492,10 +5535,14 @@ def apply_write(
         and float(_live_soc(live)) >= SOC_FULL
     ):
         settings = save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
+    elif settings.get("surplus_charge_hold") and keep_import:
+        # Geplanter Zukauf bei Netz 0: ein früherer Lade-Soll darf das Register nicht blockieren.
+        settings = save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
     if (
         settings.get("real_mode")
         and not commanded_export
         and not settings.get("manual_off")
+        and not keep_import
         and _export_must_charge(settings, live)
     ):
         kw = _surplus_kw_for_export(settings, live)
@@ -6614,19 +6661,19 @@ def _shadow_read_measurements(settings: Dict[str, Any]) -> None:
         }
         words, sensor_error = _read_sensor_words(link)
         try:
-            from solarman_sensors import decode_sensors
+            from solarman_sensors import decode_sensors, hold_sensor_rows
 
-            direct["sensors"] = decode_sensors(words)
+            direct["sensors"] = hold_sensor_rows(decode_sensors(words))
         except Exception as exc:
             direct["sensors"] = []
             sensor_error = sensor_error or str(exc)
-        for row in direct["sensors"]:
-            if row.get("name") != "Microinverter Power":
-                continue
-            value = row.get("value")
-            if isinstance(value, (int, float)):
-                direct["pv_kw"] = round((pv_w + float(value)) / 1000.0, 3)
-            break
+        direct["pv_kw"] = _pv_kw_from_sensors(pv_w, direct["sensors"])
+        if _sensor_watts(direct["sensors"], "Total Grid Power") == "NA":
+            direct["grid_kw"] = None
+        if _sensor_watts(direct["sensors"], "Battery Power") == "NA":
+            direct["battery_kw"] = None
+        if _sensor_watts(direct["sensors"], "Battery SOC") == "NA":
+            direct["soc_percent"] = None
         if sensor_error:
             direct["sensor_error"] = sensor_error
         try:
@@ -6643,6 +6690,36 @@ def _shadow_read_measurements(settings: Dict[str, Any]) -> None:
         if link is not None:
             link.close()
         _logger_io.release()
+
+
+def _sensor_watts(rows: List[Dict[str, Any]], name: str):
+    """Zahl, 'NA' nach Ablauf der Haltezeit, oder None wenn der Sensor fehlt."""
+    for row in rows:
+        if not isinstance(row, dict) or row.get("name") != name:
+            continue
+        value = row.get("value")
+        if value == "NA":
+            return "NA"
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return None
+    return None
+
+
+def _pv_kw_from_sensors(string_watts: float, rows: List[Dict[str, Any]]):
+    """PV1+PV2 plus Mikroinverter. Ein abgelaufener Sensor macht die Summe zu NA."""
+    parts = [
+        _sensor_watts(rows, "PV1 Power"),
+        _sensor_watts(rows, "PV2 Power"),
+        _sensor_watts(rows, "Microinverter Power"),
+    ]
+    if any(part == "NA" for part in parts):
+        return None
+    total = float(string_watts)
+    micro = parts[2]
+    if isinstance(micro, float):
+        total += micro
+    return round(total / 1000.0, 3)
 
 
 def _read_sensor_words(link: _LoggerRead) -> tuple:
@@ -6662,8 +6739,84 @@ def _read_sensor_words(link: _LoggerRead) -> tuple:
     return words, "; ".join(errors)
 
 
+_tick_began = 0.0
+_tick_finished = 0.0
+_relaunch_lock = threading.Lock()
+
+
+def _writer_tick_stalled(now: Optional[float] = None) -> bool:
+    """True, wenn der aktuelle Schreibdurchgang die Grenze überschritten hat.
+
+    Ein abgeschlossener Takt, auch mit anschließender Pause, ist kein Hänger.
+    """
+    began = _tick_began
+    finished = _tick_finished
+    if began <= 0 or finished >= began:
+        return False
+    clock = time.monotonic() if now is None else float(now)
+    return clock - began > WRITE_TICK_LIMIT_SEC
+
+
+def _relaunch_app(reason: str) -> None:
+    """Dashboard-Prozess ersetzen. Ein hängender Thread lässt sich nicht einzeln beenden.
+
+    Nur der echte Dashboard-Start setzt MINER_DASHBOARD_APP. Tests und Importe bleiben stehen.
+    Zwei Neustarts dicht hintereinander werden ausgelassen.
+    """
+    if os.environ.get("MINER_DASHBOARD_APP") != "1":
+        print(f"bms-watchdog: {reason}. Neustart nur im Dashboard-Prozess.", flush=True)
+        return
+    with _relaunch_lock:
+        stamp_path = Path("/dev/shm/bms_last_relaunch")
+        now = time.time()
+        try:
+            last = float(stamp_path.read_text(encoding="utf-8") or 0)
+        except (OSError, ValueError):
+            last = 0.0
+        if now - last < RELAUNCH_COOLDOWN_SEC:
+            print(f"bms-watchdog: {reason}. Neustart liegt noch in der Pause.", flush=True)
+            return
+        try:
+            stamp_path.write_text(str(now), encoding="utf-8")
+        except OSError:
+            pass
+    print(f"bms-watchdog: {reason}. Dashboard wird neu gestartet.", flush=True)
+    python = sys.executable
+    app = str(BACKEND_DIR / "app.py")
+    log_dir = Path(os.environ.get("MINER_LOG_DIR", "/dev/shm/minersteuerung/logs"))
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_fp = open(log_dir / "Flask_Backend.log", "a", encoding="utf-8")
+    except OSError:
+        log_fp = subprocess.DEVNULL
+    code = (
+        "import os, time\n"
+        f"old = {os.getpid()}\n"
+        "time.sleep(1)\n"
+        "try:\n"
+        "    os.kill(old, 9)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "time.sleep(0.5)\n"
+        f"os.chdir({str(BACKEND_DIR)!r})\n"
+        f"os.execv({python!r}, [{python!r}, {app!r}])\n"
+    )
+    subprocess.Popen(
+        [python, "-c", code],
+        cwd=str(BACKEND_DIR),
+        start_new_session=True,
+        stdout=log_fp,
+        stderr=subprocess.STDOUT,
+        env=os.environ.copy(),
+    )
+    time.sleep(0.2)
+    os._exit(75)
+
+
 def _read_loop() -> None:
+    global _tick_began, _tick_finished
     while True:
+        _tick_began = time.monotonic()
         try:
             from bms_handoff import ha_must_stay_running, register_writes_allowed, touch_read_heartbeat
 
@@ -6706,6 +6859,8 @@ def _read_loop() -> None:
                 _remember(live, plan, write, item["label"])
         except Exception:
             pass
+        finally:
+            _tick_finished = time.monotonic()
         time.sleep(SAMPLE_GAP_SEC)
 
 
@@ -6719,10 +6874,19 @@ def _start_read_thread() -> None:
 
 
 def _supervise_read_thread() -> None:
-    """Lebt der Prozess, der Lese-Thread aber nicht, wird das gemeldet und der Thread neu gestartet."""
+    """Thread neu starten, wenn er tot ist. Hängt der Schreibpfad, den Prozess ersetzen.
+
+    Ein lebendiger Thread, der im Logger-Aufruf steckt, schreibt keinen Herzschlag mehr
+    und lässt sich nicht einzeln abbrechen. Dann startet das Dashboard neu.
+    """
     while True:
         time.sleep(5)
         alive = _writer_thread is not None and _writer_thread.is_alive()
+        if alive and _writer_tick_stalled():
+            _relaunch_app(
+                f"Schreibpfad hängt seit über {int(WRITE_TICK_LIMIT_SEC)} Sekunden"
+            )
+            continue
         if alive:
             continue
         try:

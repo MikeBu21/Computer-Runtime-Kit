@@ -2360,7 +2360,20 @@ def _device_view(row):
         "online": row.get("online"),
         "ssh_user": row.get("ssh_user") or "piminer",
         "vnc_port": row.get("vnc_port") or 5900,
+        "has_ssh_password": bool(row.get("has_ssh_password")),
     }
+
+
+@app.route('/api/fehlerberichte/fern/pubkey', methods=['GET'])
+def api_fern_pubkey():
+    """Öffentlicher Flottenschlüssel dieses Pis — Gegenstellen können ihn in authorized_keys legen."""
+    from fernsteuerung import FernError, fleet_public_key
+
+    try:
+        key = fleet_public_key()
+    except FernError as exc:
+        return _fern_fail(exc)
+    return jsonify({"ok": True, "public_key": key, "comment": "cm-fleet@piminer"})
 
 
 @app.route('/api/fehlerberichte/fern/adresse', methods=['POST'])
@@ -2375,7 +2388,14 @@ def api_fern_adresse():
     from fernsteuerung import FernError, current_peers, load_store, resolve_row, save_override
 
     try:
-        save_override(row["id"], body.get("ip") or "", body.get("ssh_user") or "", body.get("vnc_port"))
+        save_override(
+            row["id"],
+            body.get("ip") or "",
+            body.get("ssh_user") or "",
+            body.get("vnc_port"),
+            ssh_password=body.get("ssh_password") if "ssh_password" in body else None,
+            clear_password=bool(body.get("clear_ssh_password")),
+        )
     except FernError as exc:
         return _fern_fail(exc)
     fresh = resolve_row(row, current_peers(), load_store())
@@ -2417,13 +2437,32 @@ def api_fern_ssh():
         return jsonify({"ok": False, "message": "Unbekannte Steuerung."}), 404
     from fernsteuerung import FernError, launch_local_terminal, open_ssh
 
+    connect_row = dict(row)
+    if body.get("ssh_password"):
+        connect_row["ssh_password"] = str(body.get("ssh_password") or "")
     try:
-        opened = open_ssh(row, str(body.get("via_alias") or ""), rows)
+        opened = open_ssh(connect_row, str(body.get("via_alias") or ""), rows)
         if body.get("local"):
             launch_local_terminal(opened)
     except FernError as exc:
-        return _fern_fail(exc)
-    message = "Terminal auf diesem Pi geöffnet." if body.get("local") else "SSH verbunden."
+        payload = {"ok": False, "message": str(exc) or "Fernsteuerung fehlgeschlagen."}
+        if getattr(exc, "need_password", False):
+            payload["need_password"] = True
+        return jsonify(payload), 401
+    if body.get("ssh_password"):
+        try:
+            from fernsteuerung import save_override
+
+            save_override(
+                row["id"],
+                row.get("ip") or "",
+                row.get("ssh_user") or "",
+                row.get("vnc_port") or 5900,
+                ssh_password=str(body.get("ssh_password") or ""),
+            )
+        except FernError:
+            pass
+    message = "Terminal auf diesem Pi geöffnet." if body.get("local") else "SSH verbunden. Der Flottenschlüssel liegt auf dem Gerät."
     return jsonify({"ok": True, "message": message, "session": opened})
 
 
@@ -3245,6 +3284,7 @@ def open_browser():
 
 
 if __name__ == "__main__":
+    os.environ["MINER_DASHBOARD_APP"] = "1"
     start_energy_stats_thread()
     start_ha_dashboard_thread()
     from energiegemeinschaft_mesh import start_mesh

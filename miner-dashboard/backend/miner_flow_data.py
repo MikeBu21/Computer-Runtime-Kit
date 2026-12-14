@@ -519,15 +519,28 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
             source = str(row["source"])
             break
 
-    pv1 = _direct_sensor_number(by_name.get("PV1 Power"))
-    pv2 = _direct_sensor_number(by_name.get("PV2 Power"))
-    micro = _direct_sensor_number(by_name.get("Microinverter Power"))
-    if pv1 is None or pv2 is None:
+    def _state(name: str):
+        row = by_name.get(name)
+        if not isinstance(row, dict):
+            return None
+        if row.get("value") == "NA":
+            return "NA"
+        return _direct_sensor_number(row)
+
+    pv1 = _state("PV1 Power")
+    pv2 = _state("PV2 Power")
+    micro = _state("Microinverter Power")
+    if "NA" in (pv1, pv2, micro):
         pv_kw = None
+        pv_text = "NA"
+    elif pv1 is None or pv2 is None:
+        pv_kw = None
+        pv_text = None
     else:
-        pv_kw = (pv1 + pv2) / 1000.0
-        if micro is not None:
-            pv_kw += micro / 1000.0
+        pv_kw = (float(pv1) + float(pv2)) / 1000.0
+        if isinstance(micro, (int, float)):
+            pv_kw += float(micro) / 1000.0
+        pv_text = None
     grid_w = _direct_sensor_number(by_name.get("Total Grid Power"))
     load_w = _direct_sensor_number(by_name.get("Total Load Power"))
     soc = _direct_sensor_number(by_name.get("Battery SOC"))
@@ -549,10 +562,10 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
 
     return {
         "source": source,
-        "pv": _format_direct_kw(pv_kw),
-        "grid": _format_direct_kw(grid_kw),
-        "haus": _format_direct_kw(haus_kw),
-        "battery_soc": None if soc is None else _format_soc(soc),
+        "pv": pv_text or _format_direct_kw(pv_kw),
+        "grid": "NA" if _state("Total Grid Power") == "NA" else _format_direct_kw(grid_kw),
+        "haus": "NA" if _state("Total Load Power") == "NA" else _format_direct_kw(haus_kw),
+        "battery_soc": "NA" if _state("Battery SOC") == "NA" else (None if soc is None else _format_soc(soc)),
         "battery_power_kw": None if battery_kw is None else round(battery_kw, 3),
         "battery_mode": battery_mode,
         "battery_display_kw": battery_display,

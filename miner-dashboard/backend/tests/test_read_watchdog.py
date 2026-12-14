@@ -169,6 +169,45 @@ class SensorDecodeTests(unittest.TestCase):
         self.assertEqual(bound["pv"], "1")
         self.assertIn("Microinverter Power", bound["sensors"]["pv"])
 
+    def test_every_sensor_keeps_its_value_for_one_minute_then_shows_na(self) -> None:
+        from solarman_sensors import clear_sensor_hold, hold_sensor_rows
+
+        clear_sensor_hold()
+        rows = [
+            {"name": "Microinverter Power", "value": 408, "unit": "W"},
+            {"name": "Total Grid Power", "value": 700, "unit": "W"},
+            {"name": "PV1 Power", "value": 95, "unit": "W"},
+        ]
+        hold_sensor_rows(rows, now=1000.0)
+        missing = [
+            {"name": "Microinverter Power", "value": None, "unit": "W"},
+            {"name": "Total Grid Power", "value": None, "unit": "W"},
+            {"name": "PV1 Power", "value": None, "unit": "W"},
+        ]
+        held = hold_sensor_rows(missing, now=1059.0)
+        self.assertEqual([row["value"] for row in held], [408, 700, 95])
+        expired = hold_sensor_rows(missing, now=1061.0)
+        self.assertEqual([row["value"] for row in expired], ["NA", "NA", "NA"])
+        clear_sensor_hold()
+
+        from miner_flow_data import direct_flow_tile_binding
+
+        bound = direct_flow_tile_binding(
+            {
+                "sensors": [
+                    {"name": "PV1 Power", "value": "NA", "unit": "W"},
+                    {"name": "PV2 Power", "value": 10, "unit": "W"},
+                    {"name": "Microinverter Power", "value": "NA", "unit": "W"},
+                    {"name": "Total Grid Power", "value": "NA", "unit": "W"},
+                    {"name": "Battery SOC", "value": 50, "unit": "%"},
+                    {"name": "Battery Power", "value": 0, "unit": "W"},
+                    {"name": "Total Load Power", "value": 100, "unit": "W"},
+                ]
+            }
+        )
+        self.assertEqual(bound["pv"], "NA")
+        self.assertEqual(bound["grid"], "NA")
+
 
 if __name__ == "__main__":
     unittest.main()

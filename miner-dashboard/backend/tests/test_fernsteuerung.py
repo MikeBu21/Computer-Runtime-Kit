@@ -94,6 +94,26 @@ class AddressTests(unittest.TestCase):
             with self.assertRaises(fernsteuerung.FernError):
                 fernsteuerung.save_override("lukas", "100.1.1.1", "bad user", 5900, path)
 
+    def test_ssh_password_is_stored_locally_and_masked_in_resolve(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fernsteuerung.json"
+            saved = fernsteuerung.save_override(
+                "lukas", "100.1.1.1", "piminer", 5900, path, ssh_password="geheim"
+            )
+            self.assertTrue(saved["has_ssh_password"])
+            self.assertEqual(fernsteuerung.load_store(path)["devices"]["lukas"]["ssh_password"], "geheim")
+            row = fernsteuerung.resolve_row(
+                {"id": "lukas", "name": "Lukas"},
+                PEERS,
+                fernsteuerung.load_store(path),
+            )
+            self.assertTrue(row["has_ssh_password"])
+            self.assertNotIn("ssh_password", row)
+            cleared = fernsteuerung.save_override(
+                "lukas", "100.1.1.1", "piminer", 5900, path, clear_password=True
+            )
+            self.assertFalse(cleared["has_ssh_password"])
+
     def test_fleet_sections_keep_the_controller_id(self):
         rows = fleet_sections(
             [{"id": "other", "name": "Alm", "serial": "s2"}],
@@ -142,8 +162,55 @@ class SshHopTests(unittest.TestCase):
         self.assertIn(f"ProxyJump {opened['alias']}", config)
         self.assertIn("ControlPersist 30m", config)
         self.assertIn("ServerAliveInterval 30", config)
+        self.assertIn("IdentityFile", config)
+        self.assertIn("IdentitiesOnly yes", config)
+        self.assertTrue((self.work / "id_ed25519").is_file())
         with self.assertRaises(fernsteuerung.FernError):
             fernsteuerung.open_ssh(lukas, hopped["alias"], [lukas, opa], self.work, self.runner)
+
+    def test_permission_denied_without_password_explains_the_fix(self):
+        lukas = {"id": "lukas", "name": "Lukas Kraut", "ip": "100.1.1.1", "ssh_user": "piminer"}
+
+        def runner(args, timeout=20):
+            if "-fN" in args:
+                return subprocess.CompletedProcess(
+                    args, 255, "", "piminer@100.1.1.1: Permission denied (publickey,password).\n"
+                )
+            return subprocess.CompletedProcess(args, 1, "", "")
+
+        with self.assertRaises(fernsteuerung.FernError) as caught:
+            fernsteuerung.open_ssh(lukas, "", [lukas], self.work, runner)
+        self.assertIn("Passwort", str(caught.exception))
+        self.assertTrue(caught.exception.need_password)
+
+    def test_password_fallback_opens_the_master(self):
+        lukas = {
+            "id": "lukas",
+            "name": "Lukas Kraut",
+            "ip": "100.1.1.1",
+            "ssh_user": "piminer",
+            "ssh_password": "secret",
+        }
+        attempts = []
+
+        def runner(args, timeout=20):
+            attempts.append(list(args))
+            if "-O" in args and "check" in args:
+                alias = args[-1]
+                code = 0 if alias in self.open_aliases else 1
+                return subprocess.CompletedProcess(args, code, "", "")
+            if "-fN" in args and "BatchMode=no" in args:
+                self.open_aliases.add(args[-1])
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if "-fN" in args:
+                return subprocess.CompletedProcess(
+                    args, 255, "", "Permission denied (publickey,password).\n"
+                )
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        opened = fernsteuerung.open_ssh(lukas, "", [lukas], self.work, runner)
+        self.assertEqual(opened["route"], "direkt")
+        self.assertTrue(any("BatchMode=no" in arg for args in attempts for arg in args))
 
     def test_hop_without_an_open_session_is_refused(self):
         opa = {"id": "opa", "name": "Opa Biedler", "ip": "100.2.2.2", "ssh_user": "piminer"}

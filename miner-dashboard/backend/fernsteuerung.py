@@ -16,22 +16,29 @@ import shutil
 import signal
 import struct
 import subprocess
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import pty
 
 DEFAULT_SSH_USER = "piminer"
 DEFAULT_VNC_PORT = 5900
 STORE_NAME = "fernsteuerung.json"
+FLEET_KEY_NAME = "id_ed25519"
 
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _ALIAS_RE = re.compile(r"^fleet-[0-9a-f]{16}$")
 _VNC_ALIAS_RE = re.compile(r"^vnc-[0-9a-f]{16}$")
 _TERM_RE = re.compile(r"^[0-9a-f]{32}$")
-_VIEWERS = ("vncviewer", "/usr/bin/vncviewer", "/usr/bin/realvnc-vncviewer")
+_VIEWERS = (
+    "vncviewer",
+    str(Path.home() / ".local" / "bin" / "vncviewer"),
+    "/usr/bin/vncviewer",
+    "/usr/bin/realvnc-vncviewer",
+)
 
 _LOCK = threading.Lock()
 _SESSIONS: Dict[str, Dict[str, Any]] = {}
@@ -40,6 +47,10 @@ _TERMINALS: Dict[str, "Terminal"] = {}
 
 class FernError(ValueError):
     """Eingabe oder Verbindung, die der Aufrufer als Meldung zeigen kann."""
+
+    def __init__(self, message: str, need_password: bool = False) -> None:
+        super().__init__(message)
+        self.need_password = need_password
 
 
 def store_path() -> Path:
@@ -51,6 +62,55 @@ def socket_dir() -> Path:
     if override:
         return Path(override)
     return Path.home() / ".ssh" / "cm-fleet"
+
+
+def fleet_key_paths(work: Optional[Path] = None) -> Tuple[Path, Path]:
+    directory = Path(work or socket_dir())
+    return directory / FLEET_KEY_NAME, directory / f"{FLEET_KEY_NAME}.pub"
+
+
+def ensure_fleet_key(work: Optional[Path] = None) -> Path:
+    """Ed25519-Schlüssel für die Flotte anlegen, falls er fehlt."""
+    directory = Path(work or socket_dir())
+    directory.mkdir(parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    private, public = fleet_key_paths(directory)
+    if private.is_file() and public.is_file():
+        os.chmod(private, 0o600)
+        return private
+    if private.exists():
+        private.unlink()
+    if public.exists():
+        public.unlink()
+    try:
+        subprocess.run(
+            [
+                "ssh-keygen",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                str(private),
+                "-C",
+                "cm-fleet@piminer",
+                "-q",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise FernError("SSH-Schlüssel für die Flotte konnte nicht erzeugt werden.") from exc
+    os.chmod(private, 0o600)
+    return private
+
+
+def fleet_public_key(work: Optional[Path] = None) -> str:
+    ensure_fleet_key(work)
+    _, public = fleet_key_paths(work)
+    return public.read_text(encoding="utf-8").strip()
 
 
 def clear_runtime() -> None:
@@ -84,6 +144,10 @@ def _write_store(store: Dict[str, Any], path: Path) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(blob, encoding="utf-8")
     os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _ipv4(value: Any) -> str:
@@ -134,6 +198,8 @@ def save_override(
     ssh_user: str,
     vnc_port: Any,
     path: Optional[Path] = None,
+    ssh_password: Optional[str] = None,
+    clear_password: bool = False,
 ) -> Dict[str, Any]:
     """Lokale Adresse, SSH-Benutzer und VNC-Port. Leere IP fällt auf Tailscale zurück."""
     ident = _device_id(device_id)
@@ -150,10 +216,26 @@ def save_override(
         raise FernError("VNC-Port ist ungültig.")
     target = Path(path or store_path())
     store = load_store(target)
-    saved = {"ip": _ipv4(raw_ip) if raw_ip else "", "ssh_user": user, "vnc_port": port}
+    previous = store["devices"].get(ident) if isinstance(store["devices"].get(ident), dict) else {}
+    saved: Dict[str, Any] = {
+        "ip": _ipv4(raw_ip) if raw_ip else "",
+        "ssh_user": user,
+        "vnc_port": port,
+    }
+    if clear_password:
+        pass
+    elif ssh_password is not None and str(ssh_password) != "":
+        saved["ssh_password"] = str(ssh_password)
+    elif previous.get("ssh_password"):
+        saved["ssh_password"] = previous["ssh_password"]
     store["devices"][ident] = saved
     _write_store(store, target)
-    return saved
+    return {
+        "ip": saved["ip"],
+        "ssh_user": saved["ssh_user"],
+        "vnc_port": saved["vnc_port"],
+        "has_ssh_password": bool(saved.get("ssh_password")),
+    }
 
 
 def _paren_host(name: str) -> str:
@@ -251,8 +333,19 @@ def resolve_row(row: Dict[str, Any], peers: List[Dict[str, Any]], store: Dict[st
         item["online"] = None
     item["ssh_user"] = user
     item["vnc_port"] = port
+    item["has_ssh_password"] = bool(str(saved.get("ssh_password") or "").strip())
     item["id"] = ident
     return item
+
+
+def _stored_password(device_id: str, path: Optional[Path] = None) -> str:
+    ident = str(device_id or "")
+    if not ident:
+        return ""
+    saved = (load_store(path).get("devices") or {}).get(ident) or {}
+    if not isinstance(saved, dict):
+        return ""
+    return str(saved.get("ssh_password") or "")
 
 
 def enrich(
@@ -316,6 +409,7 @@ def _quote_config(value: str) -> str:
 
 
 def render_ssh_config(rows: List[Dict[str, Any]], sessions: List[Dict[str, Any]], work: Path) -> str:
+    identity = str(fleet_key_paths(work)[0])
     lines = [
         "Host fleet-*",
         "  ServerAliveInterval 30",
@@ -323,6 +417,8 @@ def render_ssh_config(rows: List[Dict[str, Any]], sessions: List[Dict[str, Any]]
         "  ConnectTimeout 8",
         "  StrictHostKeyChecking accept-new",
         "  BatchMode yes",
+        "  IdentitiesOnly yes",
+        f"  IdentityFile {_quote_config(identity)}",
         "  ControlMaster auto",
         "  ControlPersist 30m",
         "",
@@ -380,6 +476,7 @@ def write_ssh_config(rows: List[Dict[str, Any]], sessions: List[Dict[str, Any]],
     directory = Path(work or socket_dir())
     directory.mkdir(parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
+    ensure_fleet_key(directory)
     target = _config_file(directory)
     target.write_text(render_ssh_config(rows, sessions, directory), encoding="utf-8")
     os.chmod(target, 0o600)
@@ -392,6 +489,72 @@ def _run(args: List[str], timeout: float = 20) -> subprocess.CompletedProcess:
 
 def _ssh_base(work: Path) -> List[str]:
     return ["ssh", "-F", str(_config_file(work))]
+
+
+def _auth_denied(detail: str) -> bool:
+    low = (detail or "").casefold()
+    return "permission denied" in low
+
+
+def _run_ssh_password(args: List[str], password: str, timeout: float = 20) -> subprocess.CompletedProcess:
+    """SSH mit Passwort über SSH_ASKPASS, ohne TTY."""
+    folder = Path(tempfile.mkdtemp(prefix="fleet-askpass-"))
+    ask = folder / "askpass"
+    ask.write_text("#!/bin/sh\nprintf '%s\\n' \"$FLEET_SSH_PASS\"\n", encoding="utf-8")
+    os.chmod(ask, 0o700)
+    env = os.environ.copy()
+    if not env.get("DISPLAY"):
+        env["DISPLAY"] = ":0"
+    env["SSH_ASKPASS"] = str(ask)
+    env["SSH_ASKPASS_REQUIRE"] = "force"
+    env["FLEET_SSH_PASS"] = password
+    try:
+        return subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            stdin=subprocess.DEVNULL,
+        )
+    finally:
+        try:
+            ask.unlink(missing_ok=True)
+            folder.rmdir()
+        except OSError:
+            pass
+
+
+def push_fleet_pubkey(
+    alias: str,
+    work: Optional[Path] = None,
+    password: str = "",
+    runner: Optional[Callable] = None,
+) -> None:
+    """Öffentlichen Flottenschlüssel auf der Gegenstelle in authorized_keys hinterlegen."""
+    if not _ALIAS_RE.fullmatch(alias):
+        return
+    directory = Path(work or socket_dir())
+    try:
+        key_line = fleet_public_key(directory)
+    except FernError:
+        return
+    if not key_line:
+        return
+    remote = (
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+        "touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && "
+        f"grep -qxF {shlex.quote(key_line)} ~/.ssh/authorized_keys || "
+        f"printf '%s\\n' {shlex.quote(key_line)} >> ~/.ssh/authorized_keys"
+    )
+    args = _ssh_base(directory) + ["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1", alias, remote]
+    try:
+        if password:
+            _run_ssh_password(args, password, 20)
+        else:
+            (runner or _run)(args, 20)
+    except (OSError, subprocess.TimeoutExpired):
+        return
 
 
 def master_open(alias: str, work: Optional[Path] = None, runner: Optional[Callable] = None) -> bool:
@@ -475,13 +638,49 @@ def open_ssh(
     known = _session_snapshot()
     known.append(record)
     write_ssh_config(rows or [row], known, directory)
+    password = str(row.get("ssh_password") or "").strip() or _stored_password(ident)
+    used_password = False
     try:
         proc = run(_ssh_base(directory) + ["-fN", alias], 20)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise FernError("SSH-Verbindung fehlgeschlagen.") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "SSH-Verbindung fehlgeschlagen.").strip()
-        raise FernError(detail[:400] or "SSH-Verbindung fehlgeschlagen.")
+        if _auth_denied(detail) and password:
+            pass_args = _ssh_base(directory) + [
+                "-o",
+                "BatchMode=no",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+                "-o",
+                "PreferredAuthentications=password,publickey",
+                "-fN",
+                alias,
+            ]
+            try:
+                if runner is None:
+                    proc = _run_ssh_password(pass_args, password, 20)
+                else:
+                    proc = run(pass_args, 20)
+                used_password = True
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise FernError("SSH-Verbindung fehlgeschlagen.") from exc
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or detail).strip()
+                raise FernError(
+                    "SSH-Passwort abgelehnt. Bitte das Passwort dieser Steuerung erneut eingeben.",
+                    need_password=True,
+                )
+        elif _auth_denied(detail):
+            raise FernError(
+                "SSH-Schlüssel wird abgelehnt. Bitte das Passwort dieser Steuerung eingeben. "
+                "Danach wird der Flottenschlüssel auf dem Gerät hinterlegt.",
+                need_password=True,
+            )
+        else:
+            raise FernError(detail[:400] or "SSH-Verbindung fehlgeschlagen.")
+    if used_password and password and runner is None:
+        push_fleet_pubkey(alias, directory, password)
     with _LOCK:
         _SESSIONS[alias] = record
     return public_session(record)

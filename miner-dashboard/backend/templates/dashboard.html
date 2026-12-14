@@ -2582,6 +2582,7 @@
     }
 
     function fmtFlowKw(v) {
+      if (v === "NA") return "NA";
       return (v && v !== "n/a") ? v + " kW" : "n/a";
     }
 
@@ -3656,15 +3657,22 @@
     let flowConfigLiveTimer = null;
     let flowConfigDashCfg = null;
     let flowConfigLoadGen = 0;
+    // Alle Stromfluss-Felder (Netz, Wohnhaus, Custom, …) nutzen dieselbe direkte
+    // Wechselrichter-Sensorliste wie PV und Batterie — nicht die enge HA-Update-Liste.
     const FLOW_DIRECT_SENSOR_FIELDS = {
       pv: true,
       wohnhaus: true,
       battery_soc: true,
       battery_power: true,
+      kelag: true,
+      wasserkraft: true,
+      betrieb: true,
     };
 
     function flowDialogUsesDirectSensors(fieldKeys) {
-      return fieldKeys.length > 0 && fieldKeys.every(key => FLOW_DIRECT_SENSOR_FIELDS[key]);
+      // Stromfluss immer über die direkte Sensorliste (wie PV/Batterie).
+      // Der HA-Pfad liefert sonst nur Solarman-Update-Entitäten ohne Messwert.
+      return Array.isArray(fieldKeys) && fieldKeys.length > 0;
     }
 
     function escapeFlowOption(text) {
@@ -3687,6 +3695,10 @@
         const name = String((row && row.name) || "").trim();
         if (!name) return null;
         const group = String(row.group || "").trim();
+        const groupFold = group.casefold ? group.casefold() : group.toLowerCase();
+        const nameFold = name.toLowerCase();
+        // Keine Update-/Upload-Einträge und keine reinen Schalter-Zustände.
+        if (groupFold === "upload" || nameFold.includes("update")) return null;
         const value = row.value;
         const missing = value === null || value === undefined || value === "";
         const source = String(row.source || "Solarman direkt");

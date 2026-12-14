@@ -10,7 +10,7 @@ Problem der „kurz vor Max einschalten“-Logik:
 Bessere Idee (flacherer Winkel):
   Ziel: Max-SoC erst gegen PV-Ende erreichen.
   Soll-Ladung = Restplatz / Stunden_bis_PV-Ende
-  Ist-Ladung = PV − Haus − laufende Miner
+  Ist-Ladung = geschätzte Rest-PV/h − Haus − laufende Miner
   Überschuss-Ladung = Ist − Soll
   → Flex so früh starten, dass
       Restplatz = Ist×t_vor + (Ist−Flex)×t_flex
@@ -86,6 +86,46 @@ def _pv_end_datetime(state: Dict[str, Any], now: datetime) -> Tuple[datetime, fl
     return end, hours, note
 
 
+def _today_pv_estimate_kwh(state: Dict[str, Any]) -> Optional[float]:
+    """Positive Tages-PV-Schätzung in kWh, sonst None (fail closed).
+
+    Zuerst effective_today_pv_kwh (Override, sonst pv_yield_today_kwh).
+    Nur wenn das nicht positiv ist: pv_forecast_detail.today_adj_kwh.
+    """
+    estimate: Optional[float] = None
+    try:
+        from control_algorithm.pv_pattern_estimate import effective_today_pv_kwh
+
+        estimate = float(effective_today_pv_kwh(state or {}))
+    except (TypeError, ValueError):
+        estimate = None
+    except Exception:
+        estimate = None
+    if estimate is None or estimate <= 0:
+        detail = (state or {}).get("pv_forecast_detail")
+        raw_adj = detail.get("today_adj_kwh") if isinstance(detail, dict) else None
+        if raw_adj is None or raw_adj == "":
+            estimate = None
+        else:
+            try:
+                estimate = float(raw_adj)
+            except (TypeError, ValueError):
+                estimate = None
+    if estimate is None or estimate <= 0:
+        return None
+    return estimate
+
+
+def _remaining_pv_kwh(state: Dict[str, Any], estimate_kwh: float) -> float:
+    """Restenergie bis PV-Ende. Fehlt live_pv_kwh_actual, zählt die ganze Schätzung."""
+    if "live_pv_kwh_actual" not in (state or {}):
+        return estimate_kwh
+    actual_raw = state.get("live_pv_kwh_actual")
+    if actual_raw is None or actual_raw == "":
+        return estimate_kwh
+    return max(0.0, estimate_kwh - _f(actual_raw))
+
+
 def compute_fill_schedule(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -116,10 +156,6 @@ def compute_fill_schedule(
 
     pv_kw = _f(live.get("pv_kw"), _f(state.get("live_pv_kw")))
     house_kw = _house_kw(live, state)
-    batt_kw = live.get("battery_power_kw")
-    if batt_kw is None:
-        batt_kw = state.get("live_battery_kw")
-    batt_kw = _f(batt_kw) if batt_kw is not None else None
 
     devices = enabled_devices(config)
     ranked = sort_for_resume(devices)
@@ -147,20 +183,19 @@ def compute_fill_schedule(
     next_flex = flex_candidates[0] if flex_candidates else None
 
     room_kwh = max(0.0, (max_soc - soc) / 100.0 * storage)
-    model_charge = max(0.0, pv_kw - house_kw - running_kw)
-    if batt_kw is not None and batt_kw > 0.05:
-        # Live: Speicher lädt – Ist-Ladung nicht unterschätzen (Max-SoC-Schutz)
-        charge_kw = max(model_charge, batt_kw)
-        charge_source = "live_battery"
-    elif batt_kw is not None and batt_kw < -0.05:
-        # Live: Speicher entlädt – kein Füllen Richtung Oberkante (Modell sonst False-Overflow)
-        charge_kw = 0.0
-        charge_source = "live_battery_discharge"
-    else:
-        charge_kw = model_charge
-        charge_source = "pv_minus_house_minus_miners"
-
     pv_end, hours_to_end, pv_end_note = _pv_end_datetime(state, now)
+    pv_ended = hours_to_end <= 0.0 or "PV-Ende erreicht" in pv_end_note
+
+    # Ist-Ladung kommt aus der PV-Tagesschätzung des Planers, nicht aus der
+    # Momentanmessung, weil die Momentanleistung falsche Überschüsse erzeugt hat.
+    estimate_kwh = _today_pv_estimate_kwh(state)
+    charge_source = "pv_estimate"
+    if estimate_kwh is None or pv_ended or hours_to_end <= 0:
+        charge_kw = 0.0
+    else:
+        remaining_kwh = _remaining_pv_kwh(state, estimate_kwh)
+        estimated_pv_kw = remaining_kwh / hours_to_end
+        charge_kw = max(0.0, estimated_pv_kw - house_kw - running_kw)
 
     # Steile Kurve (nur Info): wann wäre Max bei aktueller Ladung?
     hours_to_max_steep: Optional[float] = None
@@ -171,8 +206,6 @@ def compute_fill_schedule(
     elif room_kwh <= 0.05:
         hours_to_max_steep = 0.0
         eta_max_steep = now
-
-    pv_ended = hours_to_end <= 0.0 or "PV-Ende erreicht" in pv_end_note
 
     # Flache Soll-Ladung: Restplatz über den ganzen PV-Resttag verteilen.
     # Nach PV-Ende gibt es nichts mehr zu verteilen – Soll = 0.
@@ -194,7 +227,9 @@ def compute_fill_schedule(
 
     # Hartes Max: Flex auch ohne PV (Entladen zurück unter 95 %).
     # Plan-Band nach Sonnenuntergang: Surplus-/Budgetlogik, nicht Füllkurve.
-    if next_flex and (fill_now or (not pv_ended and pv_kw >= 0.4)):
+    # should_start_now / Flex-Stack nur aus der geschätzten Ist-Ladung.
+    # Live-PV oder Batterie-Leistung allein öffnen den Pfad nicht.
+    if next_flex and (fill_now or (not pv_ended and charge_kw > 0.15)):
         flex_kw = _f(next_flex.get("power_kw"))
         ip = str(next_flex.get("ip") or "")
         charge_with_flex = max(0.0, charge_kw - flex_kw)
@@ -337,7 +372,7 @@ def compute_fill_schedule(
     # Halten/Entladen genau am Max-SoC.
     capacity_limited = (
         not paused
-        and pv_kw >= 0.4
+        and not pv_ended
         and charge_kw > 0.15
         and (over_max or excess_charge_kw > 0.3)
     )

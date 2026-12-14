@@ -113,6 +113,7 @@
 
   <script>
     function num(value, unit) {
+      if (value === "NA") return "NA";
       if (value === null || value === undefined || value === "") return "–";
       var n = Number(value);
       if (!isFinite(n)) return "–";

@@ -182,11 +182,34 @@ def _direct_from_shadow() -> Dict[str, Any]:
     return dict(direct) if isinstance(direct, dict) else {}
 
 
+def _present_direct(sample: Dict[str, Any]) -> Dict[str, Any]:
+    """Nach einer Minute ohne neue Lesung sind alle Messwerte NA."""
+    from solarman_sensors import readings_expired
+
+    if not readings_expired(sample.get("sampled_at")):
+        return sample
+    shown = dict(sample)
+    for key in TOLERANCE:
+        shown[key] = None
+    rows = shown.get("sensors")
+    if isinstance(rows, list):
+        shown["sensors"] = [
+            {**row, "value": "NA"} if isinstance(row, dict) else row for row in rows
+        ]
+    return shown
+
+
 def last_direct() -> Dict[str, Any]:
     with _lock:
         if _last_direct:
-            return dict(_last_direct)
-    return _direct_from_shadow()
+            sample = dict(_last_direct)
+        else:
+            sample = None
+    if sample is None:
+        sample = _direct_from_shadow()
+    if not sample:
+        return {}
+    return _present_direct(sample)
 
 
 def direct_is_fresh(sample: Optional[Dict[str, Any]] = None) -> bool:
@@ -304,12 +327,15 @@ def source_status() -> Dict[str, Any]:
         label = "Keine Werte"
     age = time_age(direct.get("sampled_at"))
     sensors = direct.get("sensors") if isinstance(direct.get("sensors"), list) else []
+    shown = {key: direct.get(key) for key in TOLERANCE}
+    if sensors and all(isinstance(row, dict) and row.get("value") == "NA" for row in sensors):
+        shown = {key: "NA" for key in TOLERANCE}
     return {
         "active": active,
         "label": label,
         "values_arriving": bool(fresh),
         "age_sec": None if age is None else round(age, 1),
-        "direct": {key: direct.get(key) for key in TOLERANCE},
+        "direct": shown,
         "home_assistant": {key: ha.get(key) for key in TOLERANCE},
         "writes_allowed": register_writes_allowed(),
         "preferred": preferred,

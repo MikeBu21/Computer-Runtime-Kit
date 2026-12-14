@@ -131,5 +131,21 @@ class TestMaintenanceChecks(unittest.TestCase):
         self.assertFalse(should_run_nightly_recovery(report, now=outside))
 
 
+class TestBmsStall(unittest.TestCase):
+    def test_stale_heartbeat_restarts_a_living_process(self):
+        from maintenance_watchdog import bms_stall_reason
+
+        self.assertIsNone(bms_stall_reason(process_running=True, heartbeat_age=8, limit=60))
+        self.assertEqual(
+            bms_stall_reason(process_running=True, heartbeat_age=90, limit=60),
+            "BMS-Herzschlag 90 s alt",
+        )
+        self.assertEqual(
+            bms_stall_reason(process_running=False, heartbeat_age=None, limit=60),
+            "app.py läuft nicht",
+        )
+        self.assertIsNone(bms_stall_reason(process_running=True, heartbeat_age=None, limit=60))
+
+
 if __name__ == "__main__":
     unittest.main()

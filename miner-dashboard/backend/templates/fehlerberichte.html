@@ -22,7 +22,7 @@
     }
     .fleet-row {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      grid-template-columns: minmax(0, 1fr);
       gap: 1rem;
       align-items: start;
     }
@@ -410,6 +410,12 @@
           <label>VNC-Port
             <input class="fleet-port" value="{{ unit.vnc_port or 5900 }}" inputmode="numeric" autocomplete="off">
           </label>
+          <label>SSH-Passwort (Fallback, einmalig)
+            <input class="fleet-pass" type="password" value="" autocomplete="new-password" spellcheck="false" placeholder="{{ 'hinterlegt — leer lassen zum Behalten' if unit.has_ssh_password else 'falls kein Schlüssel passt' }}">
+          </label>
+          {% if unit.has_ssh_password %}
+          <label class="fleet-clear-pass"><input type="checkbox" class="fleet-clear-pass-box"> Passwort löschen</label>
+          {% endif %}
           <button type="button" class="btn btn-secondary-custom fleet-save">Speichern</button>
           <p class="fleet-save-msg"></p>
         </div>
@@ -728,13 +734,31 @@
       return openSessions.find((sess) => sess.alias === jumpAlias && sess.kind === 'ssh') || null;
     }
 
-    async function connect(id, proto, via, reportCard) {
+    function askSshPassword(card) {
+      const title = card && card.querySelector('.panel-title');
+      const name = title ? title.textContent.trim() : 'dieser Steuerung';
+      const entered = window.prompt(
+        'SSH-Passwort für ' + name + '. Der Schlüssel wird danach auf dem Gerät hinterlegt, weitere Verbindungen gehen ohne Passwort.'
+      );
+      return entered || '';
+    }
+
+    async function connect(id, proto, via, reportCard, password) {
       const url = proto === 'vnc' ? '/api/fehlerberichte/fern/vnc' : '/api/fehlerberichte/fern/ssh';
       const body = { id: id };
       if (proto === 'ssh' && via) body.via_alias = via.alias;
+      if (password) body.ssh_password = password;
       const res = await fetch(url, { method: 'POST', headers: headers(), body: JSON.stringify(body) });
       const data = await res.json();
       const target = cardById(id) || reportCard;
+      if (data.need_password) {
+        const entered = askSshPassword(target || reportCard);
+        if (!entered) {
+          setCardMsg(target || reportCard, 'Passwort fehlt. Ohne Schlüssel oder Passwort keine Verbindung.', false);
+          return data;
+        }
+        return connect(id, proto, via, reportCard, entered);
+      }
       setCardMsg(target || reportCard, data.message || (data.ok ? 'Verbunden.' : 'Verbindung fehlgeschlagen.'), !!data.ok);
       await refreshSessions();
       if (data.ok && proto === 'ssh' && data.session) {
@@ -826,15 +850,23 @@
         msg.textContent = 'Speichere …';
         msg.style.color = 'var(--muted)';
         try {
+          const payload = {
+            id: id,
+            ip: card.querySelector('.fleet-ip').value,
+            ssh_user: card.querySelector('.fleet-user').value,
+            vnc_port: card.querySelector('.fleet-port').value,
+          };
+          const passInput = card.querySelector('.fleet-pass');
+          const clearBox = card.querySelector('.fleet-clear-pass-box');
+          if (clearBox && clearBox.checked) {
+            payload.clear_ssh_password = true;
+          } else if (passInput && passInput.value) {
+            payload.ssh_password = passInput.value;
+          }
           const res = await fetch('/api/fehlerberichte/fern/adresse', {
             method: 'POST',
             headers: headers(),
-            body: JSON.stringify({
-              id: id,
-              ip: card.querySelector('.fleet-ip').value,
-              ssh_user: card.querySelector('.fleet-user').value,
-              vnc_port: card.querySelector('.fleet-port').value,
-            }),
+            body: JSON.stringify(payload),
           });
           const data = await res.json();
           msg.textContent = data.message || (data.ok ? 'Gespeichert.' : 'Speichern fehlgeschlagen.');
@@ -844,6 +876,12 @@
             card.querySelector('.fleet-ip').value = data.device.ip || '';
             card.querySelector('.fleet-user').value = data.device.ssh_user || 'piminer';
             card.querySelector('.fleet-port').value = data.device.vnc_port || 5900;
+            if (passInput) {
+              passInput.value = '';
+              passInput.placeholder = data.device.has_ssh_password
+                ? 'hinterlegt — leer lassen zum Behalten'
+                : 'falls kein Schlüssel passt';
+            }
           }
         } catch (err) {
           msg.textContent = String(err);
@@ -864,12 +902,27 @@
         const body = { id: id, local: true };
         if (via && via.id !== id) body.via_alias = via.alias;
         try {
+          let data;
           const res = await fetch('/api/fehlerberichte/fern/ssh', {
             method: 'POST',
             headers: headers(),
             body: JSON.stringify(body),
           });
-          const data = await res.json();
+          data = await res.json();
+          if (data.need_password) {
+            const entered = askSshPassword(card);
+            if (!entered) {
+              setCardMsg(card, 'Passwort fehlt. Ohne Schlüssel oder Passwort keine Verbindung.', false);
+              return;
+            }
+            body.ssh_password = entered;
+            const retry = await fetch('/api/fehlerberichte/fern/ssh', {
+              method: 'POST',
+              headers: headers(),
+              body: JSON.stringify(body),
+            });
+            data = await retry.json();
+          }
           setCardMsg(card, data.message || (data.ok ? 'Terminal geöffnet.' : 'Terminal fehlgeschlagen.'), !!data.ok);
           await refreshSessions();
         } catch (err) {

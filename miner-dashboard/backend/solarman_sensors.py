@@ -6,6 +6,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import time
+
 import yaml
 
 PROFILE_CANDIDATES = (
@@ -43,6 +45,8 @@ _PORT_SENSORS: Tuple[Tuple[str, str, float, bool, Tuple[int, ...]], ...] = (
 )
 
 SOURCE = "Solarman direkt"
+SENSOR_HOLD_SEC = 60.0
+_HOLD: Dict[str, Tuple[float, Any]] = {}
 
 
 def profile_path() -> Optional[Path]:
@@ -148,6 +152,55 @@ def _port_rows(words: Dict[int, int]) -> List[Dict[str, Any]]:
             }
         )
     return rows
+
+
+def clear_sensor_hold() -> None:
+    _HOLD.clear()
+
+
+def _is_reading(value: Any) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return isinstance(value, str) and bool(value.strip()) and value.strip().upper() != "NA"
+
+
+def hold_sensor_rows(rows: List[Dict[str, Any]], now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Letzten Messwert eine Minute halten. Danach steht NA.
+
+    Gilt für jeden Sensor gleich: Netz, PV, Mikroinverter und die übrigen.
+    Ein Wert, der noch nie ankam, bleibt leer.
+    """
+    clock = time.time() if now is None else float(now)
+    kept: List[Dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        item = dict(row)
+        name = str(item.get("name") or "")
+        value = item.get("value")
+        if name and _is_reading(value):
+            _HOLD[name] = (clock, value)
+            kept.append(item)
+            continue
+        saved = _HOLD.get(name) if name else None
+        if saved is not None and clock - saved[0] <= SENSOR_HOLD_SEC:
+            item["value"] = saved[1]
+        elif saved is not None:
+            item["value"] = "NA"
+        kept.append(item)
+    return kept
+
+
+def readings_expired(sampled_at: Any, now: Optional[float] = None, limit: float = SENSOR_HOLD_SEC) -> bool:
+    if sampled_at is None:
+        return False
+    clock = time.time() if now is None else float(now)
+    try:
+        return clock - float(sampled_at) > float(limit)
+    except (TypeError, ValueError):
+        return False
 
 
 def decode_sensors(words: Dict[int, int]) -> List[Dict[str, Any]]:

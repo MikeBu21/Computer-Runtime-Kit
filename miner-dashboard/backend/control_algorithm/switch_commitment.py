@@ -987,6 +987,7 @@ def apply_switch_commitment_guards(
             if (
                 algo_runtime_locks_enabled(config)
                 and not emergency
+                and not act.get("deficit_brake")
                 and is_committed_on(entry, now)
             ):
                 if budget_pause_allows_on_override(act, state, config, live):
@@ -1009,6 +1010,7 @@ def apply_switch_commitment_guards(
                         act["soft_off_recommend_exceeded"] = True
                     if (
                         not emergency
+                        and not act.get("deficit_brake")
                         and act.get("force")
                         and (
                             act.get("morning_floor")
@@ -1039,6 +1041,7 @@ def apply_switch_commitment_guards(
             # außer explizit emergency – force für Min-Laufzeit-Bypass nur bei Safety.
             if (
                 not emergency
+                and not act.get("deficit_brake")
                 and act.get("force")
                 and (
                     act.get("morning_floor")

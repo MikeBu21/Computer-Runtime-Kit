@@ -281,6 +281,105 @@ class FeedHoldTests(unittest.TestCase):
         self.assertFalse(settings.get("surplus_charge_hold"))
         self.assertTrue(result["command_sent"])
 
+    def test_planned_import_at_zero_grid_writes_despite_latched_surplus(self):
+        """0,46 kW Zukauf bei Netz 0: Kappung und Netzladen, kein hängender Lade-Soll."""
+        captured = {}
+
+        def send(_settings, _serial, writes, _raw):
+            captured["writes"] = list(writes)
+            for address, _name, value in writes:
+                bms_seite._confirmed[int(address)] = int(value)
+            return {"command_sent": True, "write_text": "Geschrieben und zurückgelesen: ok."}
+
+        settings = {
+            "inverter": "deye_hybrid",
+            "real_mode": True,
+            "manual_off": False,
+            "planning_hold": True,
+            "surplus_charge_hold": True,
+            "surplus_charge_kw": 3.8,
+            "target_grid_kw": 0.46,
+            "program_soc": [15] * 6,
+            "program_power": [12000] * 6,
+            "program_charging": [1] * 6,
+            "program_time": [100, 500, 900, 1300, 1700, 2100],
+            "modbus_host": "192.168.1.176",
+            "modbus_port": 8899,
+            "modbus_unit": 1,
+            "known_entry_ids": [],
+            "install_max_charge_a": 240,
+            "install_max_discharge_a": 240,
+            "install_max_sell_w": 13180,
+            "install_solar_sell": 1,
+            "idle_grid_w": 20,
+            "release_pending": True,
+        }
+        live = {
+            "soc_percent": 60.0,
+            "grid_kw": 0.0,
+            "battery_kw": -0.4,
+            "load_kw": 0.4,
+            "sampled_at": time.time(),
+        }
+        link = {"lookup": "sg04lp3", "model": "SUN-12K-SG04LP3", "serial": 5}
+
+        def remember(updates):
+            settings.update(updates)
+            return dict(settings)
+
+        bms_seite._confirmed.clear()
+        _reset_hold(None)
+        with mock.patch("bms_handoff.register_writes_allowed", return_value=True), mock.patch.object(
+            bms_seite, "resolve_ha_link", return_value=link
+        ), mock.patch.object(bms_seite, "_read_peak_flags", return_value=0), mock.patch.object(
+            bms_seite, "read_holding", return_value=0
+        ), mock.patch.object(bms_seite, "_send_verified", side_effect=send), mock.patch.object(
+            bms_seite, "save_settings", side_effect=remember
+        ), mock.patch.object(bms_seite, "_persist_release_flag"):
+            result = bms_seite.apply_write(settings, {"target_grid_kw": 0.46}, live)
+        values = _by_addr(captured["writes"])
+        self.assertEqual(values[0x00BF], 460)
+        self.assertEqual(values[0x0082], 1)
+        self.assertGreater(values[0x0080], 0)
+        self.assertFalse(settings.get("surplus_charge_hold"))
+        self.assertNotIn("Lade-Soll", result.get("write_text") or "")
+        self.assertTrue(result["command_sent"])
+
+        live["grid_kw"] = -0.1
+        captured.clear()
+        _reset_hold(None)
+        settings["surplus_charge_hold"] = True
+        settings["surplus_charge_kw"] = 3.8
+        with mock.patch("bms_handoff.register_writes_allowed", return_value=True), mock.patch.object(
+            bms_seite, "resolve_ha_link", return_value=link
+        ), mock.patch.object(bms_seite, "_read_peak_flags", return_value=0), mock.patch.object(
+            bms_seite, "read_holding", return_value=0
+        ), mock.patch.object(bms_seite, "_send_verified", side_effect=send), mock.patch.object(
+            bms_seite, "save_settings", side_effect=remember
+        ), mock.patch.object(bms_seite, "_persist_release_flag"):
+            near_zero = bms_seite.apply_write(settings, {"target_grid_kw": 0.46}, live)
+        near = _by_addr(captured["writes"])
+        self.assertEqual(near[0x00BF], 460)
+        self.assertEqual(near[0x0082], 1)
+        self.assertNotIn("Lade-Soll", near_zero.get("write_text") or "")
+
+    def test_small_import_at_zero_grid_is_collapsed(self):
+        self.assertTrue(bms_seite._grid_collapsed_under_target(460, {"grid_kw": 0.0}))
+        self.assertTrue(bms_seite._grid_collapsed_under_target(460, {"grid_kw": -0.1}))
+        self.assertFalse(bms_seite._grid_collapsed_under_target(460, {"grid_kw": 0.4}))
+        self.assertFalse(bms_seite._grid_collapsed_under_target(150, {"grid_kw": 0.0}))
+
+    def test_finished_tick_is_not_a_stall(self):
+        bms_seite._tick_began = 10.0
+        bms_seite._tick_finished = 12.0
+        self.assertFalse(bms_seite._writer_tick_stalled(50.0))
+        bms_seite._tick_began = 10.0
+        bms_seite._tick_finished = 0.0
+        self.assertFalse(bms_seite._writer_tick_stalled(20.0))
+        self.assertTrue(bms_seite._writer_tick_stalled(60.0))
+        bms_seite._tick_began = 0.0
+        bms_seite._tick_finished = 0.0
+
     def test_off_target_export_forgets_a_stale_confirm(self):
         """Zähler auf Bezug, Register noch Lade-Soll: der Merker wird gelöscht."""
         bms_seite._confirmed.clear()

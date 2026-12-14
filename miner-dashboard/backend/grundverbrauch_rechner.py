@@ -2577,6 +2577,11 @@ def forward_purchase_kw(
             total_risk_percent=total_risk_percent,
         ),
         "today_pv_kwh": None if today_pv_kwh is None else round(today_kwh, 2),
+        "tomorrow_pv_kwh": None if tomorrow_pv_kwh is None else round(pv_tom, 2),
+        "day_after_pv_kwh": None if day_after_pv_kwh is None else round(pv_after, 2),
+        "pv_w_today": FORWARD_PV_TODAY_W,
+        "pv_w_tomorrow": FORWARD_PV_TOMORROW_W,
+        "pv_w_day_after": FORWARD_PV_DAY_AFTER_W,
         "today_shortfall_kwh": round(shortfall_kwh, 2),
         "pull_down": pull_down,
         "recent_48h_kwh": round(recent_48h_kwh, 2) if _optional_kwh(recent_48h_kwh) else None,
@@ -3128,6 +3133,40 @@ def _forward_for_report(
     parts["pv_estimate_mode"] = pv_in.get("mode") if isinstance(pv_in, dict) else normalize_pv_estimate_mode(pv_estimate_mode)
     parts["pv_estimate_source"] = pv_in.get("source") if isinstance(pv_in, dict) else None
     parts["pv_estimate_ratio"] = pv_in.get("ratio") if isinstance(pv_in, dict) else None
+    # Ausgewiesene Tagesproduktion = dieselbe Prognose wie die Hauptsteuerung.
+    # Reihenfolge: pv_yield_today_kwh → effektiv → Morgenprognose → OMS-Stunden.
+    # pv_credit_kwh bleibt die interne Horizonte-Gutschrift und ist keine Tagesproduktion.
+    algo_today = None
+    for raw in (
+        algo.get("pv_yield_today_kwh"),
+        algo.get("pv_effective_today_kwh"),
+        algo.get("morning_pv_forecast_kwh"),
+        (pv_in or {}).get("oms_today_kwh") if isinstance(pv_in, dict) else None,
+        (pv_in or {}).get("today_kwh") if isinstance(pv_in, dict) else None,
+    ):
+        if raw is None or raw == "":
+            continue
+        try:
+            algo_today = round(max(0.0, float(raw)), 2)
+        except (TypeError, ValueError):
+            algo_today = None
+        if algo_today is not None:
+            break
+    parts["algo_today_kwh"] = algo_today
+    parts["day_production_kwh"] = algo_today
+    if isinstance(pv_in, dict):
+        for src_key, dst_key in (
+            ("oms_tomorrow_kwh", "oms_tomorrow_kwh"),
+            ("oms_day_after_kwh", "oms_day_after_kwh"),
+            ("today_rest_kwh", "today_rest_kwh"),
+        ):
+            raw = pv_in.get(src_key)
+            if raw is None:
+                continue
+            try:
+                parts[dst_key] = round(max(0.0, float(raw)), 2)
+            except (TypeError, ValueError):
+                pass
     emergency = current_soc is not None and float(current_soc) < float(min_soc)
     lock = apply_forward_smooth(
         prev_forward,
@@ -3708,12 +3747,25 @@ def get_report(base_dir: str) -> Dict[str, Any]:
             report["recommended_short"] = bool(forward.get("short"))
             report["recommended_parts"] = parts
         if report.get("recommended_kw") is not None:
+            shown_parts = report.get("recommended_parts")
+            if not isinstance(shown_parts, dict):
+                shown_parts = {}
+            algo_txt = shown_parts.get("algo_today_kwh")
+            if algo_txt is None and isinstance(forward.get("parts"), dict):
+                algo_txt = forward["parts"].get("algo_today_kwh")
+            algo_note = (
+                f"Ausgewiesene Tagesproduktion = {algo_txt} kWh (wie Hauptsteuerung pv_yield_today_kwh). "
+                if algo_txt is not None
+                else "Ausgewiesene Tagesproduktion = pv_yield_today_kwh der Hauptsteuerung. "
+            )
             report["formula"] = (
                 "Empfohlener Zukauf: Last aus den letzten 48 Stunden, dem gleichen Wochentag "
                 "und dem 7-Tage-Mittel, mal base_load_scale. "
-                "Nachts Last/24 ohne PV. Tags (Last minus PV-Gutschrift aus dem noch "
-                "erwarteten Rest von heute plus 0,6×morgen und 0,4×übermorgen, "
-                "mal forecast_trust, gedeckelt bei der Last, minus Speicher über dem Pufferband) / 24. "
+                + algo_note
+                + "Intern für den Zukauf: Horizonte-Gutschrift aus Rest heute plus 0,6×morgen und 0,4×übermorgen, "
+                "mal forecast_trust, gedeckelt bei der Last (nicht die ausgewiesene Tagesproduktion). "
+                "Nachts Last/24 ohne PV. Tags (Last minus interne Mischung "
+                "minus Speicher über dem Pufferband) / 24. "
                 "Schon erzeugte kWh von heute stecken nicht noch einmal in der Gutschrift. "
                 "Liegt das Ist hinter der Prognose der vergangenen Stunden, erhöht dieser "
                 "Fehlbetrag den Tag-Zukauf und zählt nicht als zusätzliche PV. "

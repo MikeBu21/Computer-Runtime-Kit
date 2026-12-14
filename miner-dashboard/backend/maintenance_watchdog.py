@@ -24,6 +24,9 @@ START_ALL = BACKEND_DIR.parent / "start_all.sh"
 VENV_PYTHON = ROOT_DIR / "venv" / "bin" / "python"
 
 CHECK_INTERVAL_SEC = int(os.environ.get("MAINTENANCE_CHECK_INTERVAL_SEC", "300"))
+BMS_WATCH_SEC = int(os.environ.get("BMS_WATCH_SEC", "15"))
+BMS_STALL_SEC = float(os.environ.get("BMS_STALL_SEC", "60"))
+BMS_SHADOW = Path("/dev/shm/bms_direct_shadow.json")
 STATE_FILE = BACKEND_DIR / "maintenance_watchdog_state.json"
 
 from control_algorithm.maintenance import (  # noqa: E402
@@ -124,6 +127,53 @@ def start_service(spec: ServiceSpec) -> bool:
     except Exception as exc:
         log(f"[Wartung] Start {spec.label} fehlgeschlagen: {exc}")
         return False
+
+
+def bms_stall_reason(
+    *,
+    process_running: bool,
+    heartbeat_age: Optional[float],
+    limit: float = BMS_STALL_SEC,
+) -> Optional[str]:
+    """Warum das BMS neu starten muss. None, solange der Schreibpfad antwortet.
+
+    Fehlender Herzschlag bei laufendem Prozess ist ein Hänger, kein ruhiger Takt.
+    Ein fehlender Prozess wird ebenfalls neu gestartet. Ohne bekannten Herzschlag
+    während des Starts wird nicht eingegriffen.
+    """
+    if not process_running:
+        return "app.py läuft nicht"
+    if heartbeat_age is None:
+        return None
+    if heartbeat_age > limit:
+        return f"BMS-Herzschlag {int(heartbeat_age)} s alt"
+    return None
+
+
+def bms_heartbeat_age() -> Optional[float]:
+    try:
+        raw = json.loads(BMS_SHADOW.read_text(encoding="utf-8"))
+        stamp = float(raw.get("read_heartbeat_at") or 0)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if stamp <= 0:
+        return None
+    return max(0.0, time.time() - stamp)
+
+
+def restart_app() -> bool:
+    """Nur das Dashboard neu starten. Der Schreibpfad sitzt in app.py."""
+    stop_service("app.py")
+    try:
+        subprocess.run(["fuser", "-k", "5000/tcp"], capture_output=True, timeout=5)
+    except Exception:
+        pass
+    time.sleep(1.0)
+    spec = next((item for item in MANAGED_SERVICES if item.script == "app.py"), None)
+    if spec is None:
+        log("[Wartung] app.py ist kein verwalteter Dienst")
+        return False
+    return start_service(spec)
 
 
 def restart_control_daemon() -> bool:
@@ -337,19 +387,32 @@ def run_check_cycle(*, allow_nightly: bool = True) -> Dict[str, Any]:
 
 def main() -> None:
     log("[Wartung] Watchdog gestartet")
-    log(f"[Wartung] Intervall {CHECK_INTERVAL_SEC}s | Logs {_log_dir()}")
+    log(f"[Wartung] Intervall {CHECK_INTERVAL_SEC}s | BMS alle {BMS_WATCH_SEC}s | Logs {_log_dir()}")
     # Grace: start_all (miner-dashboard) zuerst fertig werden lassen
     boot_grace = int(os.environ.get("MAINTENANCE_BOOT_GRACE_SEC", "90") or 90)
     if boot_grace > 0:
         log(f"[Wartung] Boot-Grace {boot_grace}s – kein Parallel-Start mit start_all")
         time.sleep(boot_grace)
+    next_full = time.monotonic()
     while True:
         try:
-            dedupe_managed_processes()
-            run_check_cycle()
+            reason = bms_stall_reason(
+                process_running=_proc_running("app.py"),
+                heartbeat_age=bms_heartbeat_age(),
+            )
+            if reason:
+                log(f"[Wartung] BMS hängt: {reason}. Starte app.py neu.")
+                if restart_app():
+                    log("[Wartung] BMS-Neustart OK")
+                else:
+                    log("[Wartung] BMS-Neustart fehlgeschlagen")
+            if time.monotonic() >= next_full:
+                dedupe_managed_processes()
+                run_check_cycle()
+                next_full = time.monotonic() + CHECK_INTERVAL_SEC
         except Exception as exc:
             log(f"[Wartung] Check-Zyklus Fehler: {exc}")
-        time.sleep(CHECK_INTERVAL_SEC)
+        time.sleep(BMS_WATCH_SEC)
 
 
 if __name__ == "__main__":

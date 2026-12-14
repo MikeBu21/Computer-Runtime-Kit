@@ -237,6 +237,7 @@ def detect_and_update_manual_holds(
                 f"Fremdsteuerung: {label} erneut manuell {direction} – "
                 f"Sperre verlängert bis {new_until.strftime('%H:%M')}."
             )
+            _notify_fremd_switch(config, ip, label, mismatch_reason)
             continue
 
         new_until = _set_hold(
@@ -248,8 +249,61 @@ def detect_and_update_manual_holds(
             f"Fremdsteuerung: {label} manuell {direction} – "
             f"Algo gesperrt bis {new_until.strftime('%H:%M')}."
         )
+        _notify_fremd_switch(config, ip, label, mismatch_reason)
 
     return state, messages
+
+
+def _notify_device_payload(
+    config: Optional[Dict[str, Any]], ip: str, label: str
+) -> Dict[str, Any]:
+    """Geräte-Datensatz für die Meldung. Die IP kommt vom Eintrag, nicht aus dem Namen."""
+    record: Dict[str, Any] = {}
+    for device in (config or {}).get("devices") or []:
+        if str(device.get("ip") or device.get("id") or "") == str(ip):
+            record = device
+            break
+    payload = dict(record)
+    real_ip = str(payload.get("ip") or ip or "").strip()
+    payload["ip"] = real_ip
+
+    def _other_ip(value: str) -> bool:
+        text = str(value or "").strip()
+        parts = text.split(".")
+        if len(parts) != 4 or text == real_ip:
+            return False
+        return all(part.isdigit() and 0 <= int(part) <= 255 for part in parts)
+
+    for key in ("label", "name", "note"):
+        if _other_ip(str(payload.get(key) or "")):
+            payload.pop(key, None)
+    human = str(
+        payload.get("label") or payload.get("name") or payload.get("note") or ""
+    ).strip()
+    if not human:
+        extra = str(label or "").strip()
+        if extra and extra != real_ip and not _other_ip(extra):
+            payload["label"] = extra
+    return payload
+
+
+def _notify_fremd_switch(
+    config: Dict[str, Any],
+    ip: str,
+    label: str,
+    mismatch_reason: str,
+) -> None:
+    """Einmal Telegram, wenn der Halt neu gesetzt oder die Richtung gewechselt hat."""
+    try:
+        from manual_switch_notify import notify_manual_switch
+
+        notify_manual_switch(
+            _notify_device_payload(config, ip, label),
+            "pause" if mismatch_reason == "fremd_aus" else "resume",
+            actor={"source": "fremd", "name": "Handschaltung"},
+        )
+    except Exception:
+        return
 
 
 def apply_manual_override_guards(

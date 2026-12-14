@@ -238,6 +238,60 @@ def compute_export_absorb_floor(
     return round(stacked, 3)
 
 
+# Defizit-Notbremse: Horizon-Budget weg, Batterie nimmt keinen Überschuss auf,
+# SoC noch innerhalb dieses Abstands über dem Morgen-Floor.
+DEFICIT_BRAKE_BUDGET_KW = 0.05
+DEFICIT_BRAKE_CHARGE_KW = 0.5
+DEFICIT_BRAKE_SOC_MARGIN = 8.0
+
+
+def deficit_brake_active(
+    *,
+    budget_kw: float,
+    battery_power_kw: Optional[float],
+    soc: Optional[float],
+    morning_soc_percent: Optional[float],
+) -> bool:
+    """True wenn der Anker-Cap eine Pause nicht mehr blockieren darf.
+
+    Die Bremse ist: das Planner-Surplus ist weg (budget_kw ≤ 0,05 kW), die
+    Batterie nimmt keinen Überschuss auf (battery_power_kw ≤ 0,5 kW, also
+    nicht klar am Laden) und der SoC liegt innerhalb von 8 Punkten über dem
+    Morgen-Floor (soc < morning_soc_percent + 8). PV unter der Hauslast ist
+    keine Bedingung — tagsüber kann PV das Haus decken und der Miner trotzdem
+    aus einem Speicher laufen, der nicht im Überschuss lädt.
+
+    Fehlende SoC-/Batterie-/Floor-Werte lösen nicht aus, damit bestehende
+    Anker-Caps ohne Live-Snapshot bleiben.
+    """
+    try:
+        if float(budget_kw) > DEFICIT_BRAKE_BUDGET_KW:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if battery_power_kw is None or soc is None or morning_soc_percent is None:
+        return False
+    try:
+        if float(battery_power_kw) > DEFICIT_BRAKE_CHARGE_KW:
+            return False
+        if float(soc) >= float(morning_soc_percent) + DEFICIT_BRAKE_SOC_MARGIN:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _deficit_brake_cap(budget_kw: float) -> float:
+    """Echtes Planner-Budget. ≤ 0,05 kW zählt als 0, nicht als Ankerleistung."""
+    try:
+        budget = float(budget_kw)
+    except (TypeError, ValueError):
+        budget = 0.0
+    if budget <= DEFICIT_BRAKE_BUDGET_KW:
+        return 0.0
+    return round(max(0.0, budget), 3)
+
+
 def _anchor_kw_from_plan(priority_plan: Dict[str, Any]) -> float:
     total = 0.0
     for row in priority_plan.get("devices") or []:
@@ -260,9 +314,18 @@ def compute_balanced_load_cap(
     learn_thr: float,
     sustainable_cap: Optional[float] = None,
     binding: str = "",
+    pv_kw: Optional[float] = None,
+    house_kw: Optional[float] = None,
+    battery_power_kw: Optional[float] = None,
+    soc: Optional[float] = None,
+    morning_soc_percent: Optional[float] = None,
 ) -> Tuple[float, float, str]:
     """
     Berechnet nachhaltige Max-Last und Export-Mindest-Floor.
+
+    pv_kw und house_kw kommen aus dem Live-Snapshot. Sie lösen die
+    Defizit-Notbremse nicht aus (PV kann über der Hauslast liegen, während
+    der Miner aus dem Speicher läuft).
 
     Returns (effective_cap_kw, export_floor_kw, mode_label)
     """
@@ -278,9 +341,20 @@ def compute_balanced_load_cap(
         except (TypeError, ValueError):
             sus = None
 
+    brake = deficit_brake_active(
+        budget_kw=budget_kw,
+        battery_power_kw=battery_power_kw,
+        soc=soc,
+        morning_soc_percent=morning_soc_percent,
+    )
+
     # Reserve / Vorladung / Morgen-Floor: mathematisch teilweise Last erlauben
     if reserve_priority and live_export_kw < learn_thr:
         b = str(binding or "")
+        # Defizit-Notbremse vor Anker-Pin: gilt für Vorladung/Überleben und für
+        # den Morgen-Floor-Zweig (sonst bleibt die Pause-Schwelle über dem Anker).
+        if brake:
+            return _deficit_brake_cap(budget_kw), 0.0, "Defizit-Notbremse"
         # Vorladung/Überleben ohne Einspeisung: nur Anker – auch wenn Füllplan Budget aufbläht
         if b in ("pre_storm_charge", "survival_mode"):
             cap = round(max(0.0, anchor_kw), 3)
@@ -325,6 +399,8 @@ def compute_balanced_load_cap(
 
     if budget_kw > 0.05:
         return round(max(budget_kw, preferred_kw), 3), 0.0, "budget"
+    if brake:
+        return _deficit_brake_cap(budget_kw), 0.0, "Defizit-Notbremse"
     if preferred_kw > 0.05:
         return round(preferred_kw, 3), 0.0, "plan"
     return round(anchor_kw, 3), 0.0, "anchor_only"

@@ -255,7 +255,7 @@
   <div class="gvr-hero-side">
     <p class="gvr-kicker">Rest der letzten Tage</p>
     <p class="gvr-value gvr-value-side" id="gvr_rest">— <span>kW</span></p>
-    <p class="gvr-sub">Vorwärtsrechnung nur für diese Karte. Die Regler ändern den empfohlenen Zukauf nicht. Unter der Bandoberkante hält die Gegenregelung den Wert exakt an der Grenze, Socmin bleibt unberührt.</p>
+    <p class="gvr-sub" id="gvr_rest_sub">Vorwärtsrechnung nur für diese Karte. Die Regler ändern den empfohlenen Zukauf nicht. Unter der Bandoberkante hält die Gegenregelung den Wert exakt an der Grenze, Socmin bleibt unberührt.</p>
     <div class="gvr-rest-sliders">
       <label>Speicher-Sollwert
         <output id="gvr_rest_soc_out">45 %</output>
@@ -459,14 +459,34 @@
     purchaseCard.classList.toggle("gvr-short", short);
     lamp.hidden = short || data.recommended_kw == null;
     const sub = document.getElementById("gvr_weekly_sub");
+    const restSub = document.getElementById("gvr_rest_sub");
+    const parts = data.recommended_parts || {};
+    const fmtKwh = (v) => (v == null || Number.isNaN(Number(v)) ? "—" : nf1.format(Number(v)));
     if (data.recommended_kw != null) {
-      const parts = data.recommended_parts || {};
       const bits = [];
-      if (parts.load_kwh != null) bits.push("Last " + nf1.format(parts.load_kwh) + " kWh");
-      if (parts.pv_credit_kwh != null) bits.push("PV-Gutschrift " + nf1.format(parts.pv_credit_kwh) + " kWh");
-      if (parts.relief_kwh != null) bits.push("Speicher " + nf1.format(parts.relief_kwh) + " kWh/Tag");
+      // Tagesproduktion = Hauptsteuerung (algo_today / day_production), nie pv_credit_kwh.
+      const dayProd = parts.day_production_kwh != null
+        ? parts.day_production_kwh
+        : (parts.algo_today_kwh != null ? parts.algo_today_kwh : parts.oms_today_kwh);
+      if (parts.load_kwh != null) bits.push("Last " + fmtKwh(parts.load_kwh) + " kWh");
+      if (dayProd != null) {
+        bits.push("Tagesproduktion " + fmtKwh(dayProd) + " kWh");
+        bits.push("Ertrag heute geschätzt " + fmtKwh(dayProd) + " kWh");
+      }
+      if (parts.relief_kwh != null) bits.push("Speicher " + fmtKwh(parts.relief_kwh) + " kWh/Tag");
       if (parts.min_soc_percent != null) bits.push("Min-SoC " + nf1.format(parts.min_soc_percent) + " %");
       if (short) bits.push("Nachtboden aktiv");
+      if (parts.load_kwh != null && dayProd != null) {
+        const load = fmtKwh(parts.load_kwh);
+        const pvTerm = fmtKwh(dayProd);
+        const relief = fmtKwh(parts.relief_kwh != null ? parts.relief_kwh : 0);
+        const kwShown = nf.format(Number(data.recommended_kw));
+        bits.push(
+          "Formel-Anzeige: max(0, Last − Tagesproduktion − Speicher) / 24"
+          + " = max(0, " + load + " − " + pvTerm + " − " + relief + ") / 24"
+          + " · ausgewiesen " + kwShown + " kW (Zukauf nutzt intern die Horizonte-Gutschrift)"
+        );
+      }
       sub.textContent = bits.join(" · ") || "Dauerzukauf aus Last, PV-Prognose und Speicher — neuer Soll alle 2 Stunden.";
     } else {
       const bits = [];
@@ -474,6 +494,34 @@
       if (data.next_week_change) bits.push("nächste automatische Wochenänderung " + data.next_week_change);
       if (data.trend_label) bits.push("Grundverbrauch " + data.trend_label);
       sub.textContent = bits.join(" · ") || "Noch zu wenig Last-, PV- oder Speicherdaten für den Dauerzukauf.";
+    }
+    if (restSub) {
+      const restIntro = "Vorwärtsrechnung nur für diese Karte. Die Regler ändern den empfohlenen Zukauf nicht.";
+      const dayProd = parts.day_production_kwh != null
+        ? parts.day_production_kwh
+        : (parts.algo_today_kwh != null ? parts.algo_today_kwh : parts.oms_today_kwh);
+      const wTom = parts.pv_w_tomorrow != null ? Number(parts.pv_w_tomorrow) : 0.6;
+      const wAfter = parts.pv_w_day_after != null ? Number(parts.pv_w_day_after) : 0.4;
+      const restToday = parts.today_pv_kwh != null ? parts.today_pv_kwh : parts.today_rest_kwh;
+      const tom = parts.tomorrow_pv_kwh != null ? parts.tomorrow_pv_kwh : parts.oms_tomorrow_kwh;
+      const after = parts.day_after_pv_kwh != null ? parts.day_after_pv_kwh : parts.oms_day_after_kwh;
+      const trust = parts.forecast_trust;
+      // Horizonte-Gutschrift nur als interne Rechnung erklären — Tagesproduktion separat.
+      if (dayProd != null && restToday != null && tom != null && after != null && trust != null) {
+        restSub.textContent = restIntro
+          + " Tagesproduktion " + fmtKwh(dayProd) + " kWh (wie Hauptsteuerung)."
+          + " Interne Horizonte-Gutschrift aus Rest heute " + fmtKwh(restToday)
+          + " · morgen " + fmtKwh(tom) + " ×" + nf1.format(wTom)
+          + " · übermorgen " + fmtKwh(after) + " ×" + nf1.format(wAfter)
+          + " · Trust " + nf1.format(Number(trust))
+          + " (nur Zukauf-Rechnung, keine ausgewiesene Tagesproduktion).";
+      } else if (dayProd != null) {
+        restSub.textContent = restIntro
+          + " Tagesproduktion " + fmtKwh(dayProd) + " kWh (wie Hauptsteuerung).";
+      } else {
+        restSub.textContent = restIntro
+          + " Unter der Bandoberkante hält die Gegenregelung den Wert exakt an der Grenze, Socmin bleibt unberührt.";
+      }
     }
     const safety = data.safety || {};
     const targets = data.targets || {};

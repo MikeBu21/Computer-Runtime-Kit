@@ -258,9 +258,15 @@ def mapped_entity_ids(cfg: Optional[Dict[str, Any]] = None) -> set[str]:
 
 
 def _banned_entity(item: Dict[str, Any]) -> bool:
+    entity_id = str(item.get("entity_id") or "").casefold()
+    # Update-Entitäten sind keine Mess-Sensoren (oft Zustand „off“).
+    if entity_id.startswith("update."):
+        return True
     folded = " ".join(
         str(item.get(key) or "") for key in ("entity_id", "name", "device")
     ).casefold()
+    if " update" in f" {folded}" or folded.endswith(" update") or "update off" in folded:
+        return True
     return any(part in folded for part in BANNED_NAME_PARTS)
 
 
@@ -290,6 +296,32 @@ def _is_inverter_entity(item: Dict[str, Any]) -> bool:
     if device in INVERTER_DEVICE_NAMES or any(part in folded for part in KEEP_NAME_PARTS):
         return True
     return any(token in folded for token in _configured_logger_tokens())
+
+
+def _is_measurable_entity(item: Dict[str, Any]) -> bool:
+    """Messbare Sensoren für Stromfluss / Energie — keine reinen Update-Schalter."""
+    entity_id = str(item.get("entity_id") or "").casefold()
+    if entity_id.startswith("update."):
+        return False
+    domain = entity_id.split(".", 1)[0] if "." in entity_id else ""
+    if domain in {"update", "button", "automation", "script", "scene"}:
+        return False
+    unit = str(item.get("unit") or "").casefold()
+    device_class = str(item.get("device_class") or "").casefold()
+    if unit in {"w", "kw", "wh", "kwh", "%", "v", "a", "va", "var"}:
+        return True
+    if device_class in {
+        "power",
+        "energy",
+        "battery",
+        "current",
+        "voltage",
+        "power_factor",
+    }:
+        return True
+    if domain == "sensor":
+        return True
+    return _is_inverter_entity(item)
 
 
 def list_ha_entities(
@@ -351,7 +383,14 @@ def list_ha_entities(
         add_entity(entity_id, entity, "—")
 
     items.sort(key=lambda x: (x["device"].lower(), x["name"].lower(), x["entity_id"]))
-    items = [item for item in items if _is_inverter_entity(item) and not _banned_entity(item)]
+    # Mess-Sensoren behalten; reine Update-Entitäten und Bannliste streichen.
+    # Inverter-Filter allein ließ zuvor nur Solarman-Updates übrig.
+    items = [
+        item
+        for item in items
+        if not _banned_entity(item)
+        and (_is_measurable_entity(item) or _is_inverter_entity(item))
+    ]
     if available_only:
         keep = set(keep_entity_ids or ())
         items = [

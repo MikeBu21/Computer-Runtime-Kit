@@ -4,13 +4,29 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 from control_algorithm.manual_override import (
+    _notify_device_payload,
     apply_manual_override_guards,
     detect_and_update_manual_holds,
     is_manual_hold_active,
     normalize_manual_override_hold_hours,
 )
+from manual_switch_notify import device_display_name, device_ip, format_manual_switch_message
+
+_NOTIFY_PATCH = None
+
+
+def setUpModule():
+    global _NOTIFY_PATCH
+    _NOTIFY_PATCH = patch("manual_switch_notify.notify_manual_switch")
+    _NOTIFY_PATCH.start()
+
+
+def tearDownModule():
+    if _NOTIFY_PATCH is not None:
+        _NOTIFY_PATCH.stop()
 
 
 def _cfg(**kwargs):
@@ -322,6 +338,63 @@ class TestSettleWindow(unittest.TestCase):
         )
         self.assertTrue(is_manual_hold_active(state["device_runtime"]["10.0.0.1"], now))
         self.assertTrue(msgs)
+
+
+class TestFremdSwitchUsesRecordIp(unittest.TestCase):
+    def test_placeholder_name_is_not_the_device_ip(self):
+        payload = _notify_device_payload(
+            {
+                "devices": [
+                    {
+                        "ip": "192.0.2.10",
+                        "name": "10.0.0.1",
+                        "note": "Hydro",
+                    }
+                ]
+            },
+            "192.0.2.10",
+            "10.0.0.1",
+        )
+        self.assertEqual(payload.get("ip"), "192.0.2.10")
+        self.assertNotEqual(payload.get("name"), "10.0.0.1")
+        text = format_manual_switch_message(
+            {"source": "fremd", "name": "Handschaltung"},
+            device_display_name(payload),
+            "pause",
+            ip=device_ip(payload),
+        )
+        self.assertIn("192.0.2.10", text)
+        self.assertIn("Hydro", text)
+        self.assertNotIn("10.0.0.1", text)
+
+    def test_new_hold_notifies_once(self):
+        now = datetime(2026, 9, 28, 12, 0, 0)
+        state = {
+            "device_runtime": {
+                "192.0.2.10": {"last_action": "resume"},
+            }
+        }
+        live = {"192.0.2.10": "paused"}
+        cfg = _cfg(
+            devices=[{"ip": "192.0.2.10", "name": "10.0.0.1", "note": "Hydro"}]
+        )
+        with patch("manual_switch_notify.notify_manual_switch") as mock_notify:
+            detect_and_update_manual_holds(
+                state, live, config=cfg, now=now, last_action_times={}
+            )
+            detect_and_update_manual_holds(
+                state, live, config=cfg, now=now, last_action_times={}
+            )
+        mock_notify.assert_called_once()
+        device = mock_notify.call_args[0][0]
+        self.assertEqual(device.get("ip"), "192.0.2.10")
+        self.assertNotIn("10.0.0.1", json_device_text(device))
+
+
+def json_device_text(device):
+    return " ".join(
+        str(device.get(key) or "") for key in ("ip", "label", "name", "note")
+    )
 
 
 class TestNoLastAction(unittest.TestCase):

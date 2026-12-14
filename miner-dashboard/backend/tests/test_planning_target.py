@@ -101,6 +101,11 @@ class TestPlanningTarget(unittest.TestCase):
 class TestFillExactTargetDoesNotStart(unittest.TestCase):
     def _run(self, charge_kw: float, soc: float = 85.0):
         now = datetime(2026, 10, 15, 12, 0, 0)
+        # 12:00 → PV-Ende 16:00 = 4 h. Ist = Schätzung/h − Haus(10) − Miner(1.5).
+        # Die Live-Batterie bleibt eine Spitze und darf die Ist-Ladung nicht heben.
+        house_kw = 10.0
+        running_kw = 1.5
+        estimate_kwh = (charge_kw + house_kw + running_kw) * 4.0
         config = {
             "storage_kwh": 41.0,
             "min_soc_percent": 30.0,
@@ -110,11 +115,12 @@ class TestFillExactTargetDoesNotStart(unittest.TestCase):
                 {"ip": "10.0.0.2", "enabled": True, "power_kw": 6.0, "priority": 1},
             ],
         }
+        state = {"pv_yield_today_kwh": estimate_kwh}
         live = {
             "soc_percent": soc,
-            "pv_kw": 3.0,
-            "house_kw": 10.0,
-            "battery_power_kw": charge_kw,
+            "pv_kw": 8.0,
+            "house_kw": house_kw,
+            "battery_power_kw": 7.73,
             "miner_status": {"10.0.0.1": "running", "10.0.0.2": "paused"},
         }
         with patch(
@@ -124,16 +130,20 @@ class TestFillExactTargetDoesNotStart(unittest.TestCase):
             "control_algorithm.weather_survival.last_pv_hour_for_date",
             return_value=16,
         ):
-            return compute_fill_schedule(config, {}, live, now)
+            return compute_fill_schedule(config, state, live, now)
 
     def test_exact_fill_to_target_keeps_devices_off(self):
         # Restplatz (89-85)% * 41 kWh = 1.64 kWh über 4 h → 0.41 kW.
         plan = self._run(0.41)
         self.assertTrue(plan["ok"])
+        self.assertEqual(plan["charge_source"], "pv_estimate")
+        self.assertAlmostEqual(plan["charge_kw"], 0.41, places=2)
         self.assertFalse(plan["flex"]["should_start_now"])
         self.assertLess(plan["flex"]["overflow_kwh"], 0.3)
 
     def test_surplus_above_target_starts_flex(self):
         plan = self._run(2.0)
+        self.assertEqual(plan["charge_source"], "pv_estimate")
+        self.assertAlmostEqual(plan["charge_kw"], 2.0, places=2)
         self.assertTrue(plan["flex"]["should_start_now"])
         self.assertGreater(plan["flex"]["overflow_kwh"], 0.3)
