@@ -2829,9 +2829,48 @@ def _read_live_now() -> Dict[str, Any]:
     }
 
 
+# Wie lange ein fehlender Ladestand oder Netzwert aus der letzten guten Probe kommt.
+# Drei Schreibtakte. Eine leere Zwischenlesung löscht den Zukauf nicht.
+MEASUREMENT_HOLD_SEC = 18.0
+_last_good_live: Dict[str, Any] = {}
+
+
+def _hold_missing_measurements(
+    sample: Dict[str, Any],
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Leere Felder aus der letzten guten Probe füllen.
+
+    Eine frische Lesung ohne Ladestand oder Netz ist kein neuer Messwert.
+    Sie darf den gehaltenen Zukauf nicht auf „unbekannt“ setzen. Nach der
+    Haltezeit gilt die Lücke wieder.
+    """
+    global _last_good_live
+    clock = time.time() if now is None else float(now)
+    merged = dict(sample)
+    previous = _last_good_live
+    try:
+        age = clock - float(previous.get("sampled_at") or 0)
+    except (TypeError, ValueError):
+        age = MEASUREMENT_HOLD_SEC + 1
+    if previous and age <= MEASUREMENT_HOLD_SEC:
+        for key in ("soc_percent", "grid_kw", "battery_kw"):
+            if merged.get(key) is None and previous.get(key) is not None:
+                merged[key] = previous[key]
+                merged["measurement_held"] = True
+    if any(sample.get(key) is not None for key in ("soc_percent", "grid_kw", "battery_kw")):
+        stored = dict(previous)
+        for key in ("soc_percent", "grid_kw", "battery_kw"):
+            if sample.get(key) is not None:
+                stored[key] = sample[key]
+        stored["sampled_at"] = clock
+        _last_good_live = stored
+    return merged
+
+
 def _store_control_sample(sample: Dict[str, Any]) -> None:
     """Ein Rechenwert. Der vorige wird verworfen, nichts wird auf die SD-Karte geschrieben."""
-    stored = dict(sample)
+    stored = _hold_missing_measurements(dict(sample))
     stored["sampled_at"] = time.time()
     with _sample_lock:
         _control_sample.clear()
@@ -3377,6 +3416,8 @@ _hold_mode: Optional[str] = None
 _hold_target_w: Optional[int] = None
 # Gescheiterter Zukauf: nicht in den Entlademodus zurückfallen.
 _force_purchase_charge = False
+# Geplanter Zukauf: die Kappung bleibt der Soll, keine Nachführung am springenden Zähler.
+_purchase_locked = False
 _peak_trim_w = 0
 _peak_trim_at = 0.0
 
@@ -3467,6 +3508,9 @@ def _trim_due() -> bool:
 
 def _track_peak_trim(target_w: int, live: Optional[Dict[str, Any]]) -> None:
     global _peak_trim_w
+    if _purchase_locked:
+        _peak_trim_w = 0
+        return
     grid = _grid_w(live)
     if grid is None:
         return
@@ -5553,6 +5597,7 @@ def apply_write(
 ) -> Dict[str, Any]:
     global _needs_release, _tou_hold_applied, _tou_soc_applied, _release_sent, _release_attempts
     global _release_pause_until, _soc_floor_released, _hold_mode, _force_purchase_charge
+    global _purchase_locked, _peak_trim_w
     from bms_handoff import register_writes_allowed
 
     if not register_writes_allowed():
@@ -5564,11 +5609,9 @@ def apply_write(
         commanded_export = False
     # Gewollte Einspeisung darf nicht ins Lade-Soll kippen, sobald der Zähler negativ wird.
     planned_kw = _planned_import_kw(plan)
-    keep_import = (
-        not commanded_export
-        and planned_kw >= PLANNING_MIN_KW
-        and not _export_overrides_import(live)
-    )
+    # Ein geplanter Zukauf bleibt Zukauf. Eine Einspeisung von 0,8 bis 1,3 kW
+    # darf ihn nicht in den Lade-Soll kippen. Der Zähler springt sonst hin und her.
+    keep_import = not commanded_export and planned_kw >= PLANNING_MIN_KW
     if commanded_export and settings.get("surplus_charge_hold"):
         settings = save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
     elif (
@@ -5605,6 +5648,11 @@ def apply_write(
         and _electrician_soc_limit(settings) is not None
         and _live_soc(live) is None
     ):
+        if keep_import:
+            return _write_result(
+                True,
+                "Zukauf gehalten. Ladestand kurz nicht gelesen, Register bleiben.",
+            )
         return _write_result(False, "Ladestand fehlt kurz. Es wird nichts geschrieben.")
     base = INVERTERS.get(settings.get("inverter"), INVERTERS[DEFAULT_INVERTER])
     link = resolve_ha_link(str(settings.get("inverter") or ""), settings.get("known_entry_ids") or [])
@@ -5750,6 +5798,11 @@ def apply_write(
         and float(soc_now) > float(floor)
     )
     collapsed = purchase and _grid_collapsed_under_target(target_w, live)
+    _purchase_locked = bool(keep_import)
+    if _purchase_locked:
+        _peak_trim_w = 0
+    # Verfehlter Zukauf löscht den Merker, damit Netzladen neu geschrieben wird.
+    # Die Watt bleiben der Soll: die Nachführung ist bei geplantem Zukauf aus.
     if target_changed or collapsed:
         _drop_hold_confirmed(item)
     _force_purchase_charge = collapsed
@@ -5785,6 +5838,7 @@ def apply_write(
             peak_missing = False
     finally:
         _force_purchase_charge = False
+        _purchase_locked = False
     tou_state = (tou_soc, tou_charging)
     writes.extend(
         _tou_program_writes(

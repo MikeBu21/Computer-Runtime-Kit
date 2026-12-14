@@ -380,6 +380,117 @@ class FeedHoldTests(unittest.TestCase):
         bms_seite._tick_began = 0.0
         bms_seite._tick_finished = 0.0
 
+    def _purchase_settings(self, kw=0.36):
+        return {
+            "inverter": "deye_hybrid",
+            "real_mode": True,
+            "manual_off": False,
+            "planning_hold": True,
+            "surplus_charge_hold": True,
+            "surplus_charge_kw": 1.1,
+            "target_grid_kw": kw,
+            "program_soc": [15] * 6,
+            "program_power": [12000] * 6,
+            "program_charging": [1] * 6,
+            "program_time": [100, 500, 900, 1300, 1700, 2100],
+            "modbus_host": "192.168.1.176",
+            "modbus_port": 8899,
+            "modbus_unit": 1,
+            "known_entry_ids": [],
+            "install_max_charge_a": 240,
+            "install_max_discharge_a": 240,
+            "install_max_sell_w": 13180,
+            "install_solar_sell": 1,
+            "idle_grid_w": 20,
+            "release_pending": True,
+        }
+
+    def _run_purchase(self, settings, live, plan_kw):
+        captured = {}
+
+        def send(_settings, _serial, writes, _raw):
+            captured["writes"] = list(writes)
+            for address, _name, value in writes:
+                bms_seite._confirmed[int(address)] = int(value)
+            return {"command_sent": True, "write_text": "Geschrieben und zurückgelesen: ok."}
+
+        def remember(updates):
+            settings.update(updates)
+            return dict(settings)
+
+        link = {"lookup": "sg04lp3", "model": "SUN-12K-SG04LP3", "serial": 5}
+        with mock.patch("bms_handoff.register_writes_allowed", return_value=True), mock.patch.object(
+            bms_seite, "resolve_ha_link", return_value=link
+        ), mock.patch.object(bms_seite, "_read_peak_flags", return_value=0), mock.patch.object(
+            bms_seite, "read_holding", return_value=0
+        ), mock.patch.object(bms_seite, "_send_verified", side_effect=send), mock.patch.object(
+            bms_seite, "save_settings", side_effect=remember
+        ), mock.patch.object(bms_seite, "_persist_release_flag"):
+            result = bms_seite.apply_write(settings, {"target_grid_kw": plan_kw}, live)
+        return _by_addr(captured.get("writes") or []), result
+
+    def test_export_around_one_kilowatt_keeps_the_purchase(self):
+        """−0,8 bis −1,3 kW Einspeisung kippt einen geplanten Zukauf nicht in den Lade-Soll."""
+        settings = self._purchase_settings(0.36)
+        live = {
+            "soc_percent": 40.0,
+            "grid_kw": -1.1,
+            "battery_kw": 2.0,
+            "load_kw": 0.8,
+            "sampled_at": time.time(),
+        }
+        bms_seite._confirmed.clear()
+        bms_seite._peak_trim_w = 180
+        _reset_hold(None)
+        values, result = self._run_purchase(settings, live, 0.36)
+        self.assertEqual(values[0x00BF], 360)
+        self.assertEqual(values[0x0082], 1)
+        self.assertNotIn("Lade-Soll", result.get("write_text") or "")
+        self.assertFalse(settings.get("surplus_charge_hold"))
+        self.assertTrue(result["command_sent"])
+
+        live["grid_kw"] = 0.0
+        bms_seite._peak_trim_w = 177
+        _reset_hold(360)
+        values, again = self._run_purchase(settings, live, 0.36)
+        self.assertEqual(values.get(0x00BF, 360), 360)
+        self.assertNotIn("Lade-Soll", again.get("write_text") or "")
+        self.assertNotEqual(values.get(0x00BF), 537)
+
+    def test_missing_soc_keeps_the_status_green(self):
+        """Kurzer fehlender Ladestand graut den Zukauf nicht aus und schreibt nichts um."""
+        settings = self._purchase_settings(0.36)
+        live = {"grid_kw": -0.9, "battery_kw": 1.0, "sampled_at": time.time()}
+
+        def remember(updates):
+            settings.update(updates)
+            return dict(settings)
+
+        with mock.patch.object(
+            bms_seite, "_send_verified", side_effect=AssertionError("kein Schreiben")
+        ), mock.patch.object(
+            bms_seite, "_write_surplus_charge", side_effect=AssertionError("kein Lade-Soll")
+        ), mock.patch.object(bms_seite, "save_settings", side_effect=remember):
+            result = bms_seite.apply_write(settings, {"target_grid_kw": 0.36}, live)
+        self.assertTrue(result["command_sent"])
+        self.assertIn("Zukauf gehalten", result["write_text"])
+
+    def test_empty_reading_keeps_the_last_good_measurement(self):
+        bms_seite._last_good_live = {"soc_percent": 41.0, "grid_kw": 0.03, "sampled_at": 1000.0}
+        held = bms_seite._hold_missing_measurements(
+            {"soc_percent": None, "grid_kw": None, "battery_kw": None},
+            now=1010.0,
+        )
+        self.assertEqual(held["soc_percent"], 41.0)
+        self.assertEqual(held["grid_kw"], 0.03)
+        self.assertTrue(held["measurement_held"])
+        expired = bms_seite._hold_missing_measurements(
+            {"soc_percent": None, "grid_kw": None},
+            now=1000.0 + bms_seite.MEASUREMENT_HOLD_SEC + 1,
+        )
+        self.assertIsNone(expired["soc_percent"])
+        bms_seite._last_good_live = {}
+
     def test_off_target_export_forgets_a_stale_confirm(self):
         """Zähler auf Bezug, Register noch Lade-Soll: der Merker wird gelöscht."""
         bms_seite._confirmed.clear()
