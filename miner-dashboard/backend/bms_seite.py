@@ -3715,7 +3715,11 @@ def _purchase_hold_above_sockel(
     settings: Optional[Dict[str, Any]],
     live: Optional[Dict[str, Any]],
 ) -> bool:
-    """Linearzukauf im Fenster oder Planungs-Halt, und der Ladestand liegt über dem Sockel."""
+    """Zukauf-Halt, der Elektrikerwerte nicht freigeben darf.
+
+    Planung nur über dem Sockel. Linearzukauf im Fenster und auf/unter dem Sockel,
+    solange der Schalter an ist und die Rampe einen Soll liefert.
+    """
     if not settings or settings.get("manual_off"):
         return False
     linear = _flag_on(settings.get("linear_zukauf"))
@@ -3724,10 +3728,12 @@ def _purchase_hold_above_sockel(
         return False
     floor = _electrician_soc_limit(settings)
     soc = _live_soc(live)
-    if floor is None or soc is None or float(soc) <= float(floor):
+    if floor is None or soc is None:
         return False
-    if planning:
+    if planning and float(soc) > float(floor):
         return True
+    if not linear:
+        return False
     kw = netzbezug_soc_rampe_kw(soc, floor, _gespeicherter_max_import_w(settings))
     return kw is not None
 
@@ -4781,6 +4787,8 @@ def _stopped_for_soc(
 
     Ein noch gesetztes soc_stop über dem Sockel bricht Planung und Linearzukauf
     nicht ab. Sonst bleibt der Zukauf aus, obwohl der Ladestand im Fenster liegt.
+    Mit angeschaltetem Linearzukauf auf oder unter dem Sockel kein Stopp: dort
+    fordert die Rampe vollen Zukauf, bis der Ladestand wieder über dem Sockel liegt.
     """
     floor = _electrician_soc_limit(settings, now)
     soc = _live_soc(live)
@@ -4788,6 +4796,8 @@ def _stopped_for_soc(
         # Kurz kein Ladestand, zum Beispiel direkt nach dem Start. Nicht verriegeln.
         return settings
     if floor is not None and soc is not None and soc <= float(floor):
+        if _linear_window_kw(settings, live, now) is not None:
+            return None
         if settings.get("real_mode") or not settings.get("soc_stop"):
             return save_settings({"real_mode": False, "soc_stop": True})
         return settings
@@ -4805,6 +4815,9 @@ def apply_soc_gate(
     die Programm-Sock%-Werte, bleibt Schreiben aus. Ein kurz fehlender Ladestand
     schaltet das Häkchen nicht aus. release_pending hält den Wiederanlauf nicht fest,
     sobald der Ladestand über der Grenze liegt.
+    Mit Linearzukauf im Fenster oder auf/unter dem Sockel bleibt Schreiben an;
+    die Elektriker-Freigabe wartet, bis der Schalter aus ist oder kein linearer
+    Halt mehr gefordert wird.
     Das Rückschreiben der Elektrikerwerte läuft einmal, mit Prüfrunden zu drei
     Versuchen, bis die Register stimmen. Danach wird bei gleichem Sockmin nicht
     noch einmal geschrieben.
@@ -4819,15 +4832,18 @@ def apply_soc_gate(
         if settings.get("real_mode") or not settings.get("soc_stop"):
             return save_settings({"real_mode": False, "soc_stop": True})
         return settings
+    linear_kw = _linear_window_kw(settings, live, now)
     if settings.get("soc_stop"):
-        # Planung über dem Sockel, oder Linearzukauf noch im Fenster: der Stopp
-        # darf den Halt nicht festhalten, bevor der Sockel erreicht ist.
-        if _resume_ready(settings, live, now) or _linear_window_kw(settings, live, now) is not None:
+        # Planung über dem Sockel, oder Linearzukauf im Fenster/unter dem Sockel:
+        # der Stopp darf den Halt nicht festhalten.
+        if _resume_ready(settings, live, now) or linear_kw is not None:
             return save_settings({"soc_stop": False})
         if settings.get("real_mode") and _soc_limit_blocks(settings, live, now):
             return save_settings({"real_mode": False, "soc_stop": True})
         return settings
     if settings.get("real_mode") and _soc_limit_blocks(settings, live, now):
+        if linear_kw is not None:
+            return settings
         return save_settings({"real_mode": False, "soc_stop": True})
     return settings
 
@@ -5699,7 +5715,9 @@ def apply_write(
         settings = save_settings({"real_mode": False, "soc_stop": True})
         return _write_result(False, str(sock.get("message") or SOCK_SOC_MISSING))
     if settings.get("real_mode") and _soc_limit_blocks(settings, live):
-        settings = save_settings({"real_mode": False, "soc_stop": True})
+        # Linearzukauf auf/unter dem Sockel hält Schreiben und den Zukauf-Soll.
+        if _linear_window_kw(settings, live) is None:
+            settings = save_settings({"real_mode": False, "soc_stop": True})
     elif (
         settings.get("real_mode")
         and _electrician_soc_limit(settings) is not None
@@ -5730,9 +5748,12 @@ def apply_write(
             return _write_result(False, "Aus. Es wird nichts geschrieben.")
         host = settings.get("modbus_host") or ""
         serial = int(link.get("serial") or 0) if link else 0
-        # Händisch aus und der Sockel schreiben die Elektrikerwerte vollständig zurück.
+        # Händisch aus und der Sockel schreiben die Elektrikerwerte vollständig zurück,
+        # außer ein Linearzukauf-Halt fordert weiter Zukauf (auch auf/unter dem Sockel).
         # Ein Cloud-Zwangsladen bleibt nur darüber und nur ohne manual_off stehen.
-        restore_electrician = bool(settings.get("manual_off")) or _soc_limit_blocks(settings, live)
+        restore_electrician = bool(settings.get("manual_off")) or (
+            _soc_limit_blocks(settings, live) and not _purchase_hold_above_sockel(settings, live)
+        )
         keep_cloud = False if restore_electrician else _device_forces_grid_charge(settings, serial, item)
         writes = _release_writes(item, settings, keep_cloud_charge=keep_cloud)
         if not host or not writes:
@@ -6322,7 +6343,8 @@ def apply_exchange_hold(settings: Optional[Dict[str, Any]] = None) -> Dict[str, 
 
 # Linearer Zukauf nur mit gespeichertem Schalter linear_zukauf.
 # Fenster: zehn Prozentpunkte über dem BMS-Sockel bis knapp darüber.
-# Auf oder unter dem Sockel bleibt der bestehende Sockel-Stopp.
+# Auf oder unter dem Sockel: voller Zukauf (100 % von install_max_import_w),
+# solange der Schalter an ist — Ziel ist, den SoC wieder über den Sockel zu heben.
 SOC_RAMP_MARGIN = 10
 # Nur Fallback, wenn kein Elektriker-Sockel (program_soc) lesbar ist.
 SOC_RAMP_DEFAULT_SOCKEL = 20
@@ -6373,7 +6395,8 @@ def netzbezug_soc_rampe_kw(
 
     Spitzenleistung ist der gespeicherte Max. Netzbezug, bei jeder Steuerung ein
     anderer Wert. Am oberen Rand 10 % davon, auf halbem Weg 50 %, am Sockel 100 %.
-    Auf oder unter dem Sockel None: dort schreibt diese Rechnung nichts.
+    Auf oder unter dem Sockel: voller Zukauf (100 % der Spitze), damit der Halt
+    den SoC wieder über den Sockel heben kann. Über dem Fenster None.
     """
     if soc is None:
         return None
@@ -6386,8 +6409,10 @@ def netzbezug_soc_rampe_kw(
         return None
     floor = _netzbezug_sockel_soc(sockel_soc)
     upper = floor + SOC_RAMP_MARGIN
-    if soc_f <= floor or soc_f > upper:
+    if soc_f > upper:
         return None
+    if soc_f <= floor:
+        return round(peak_w / 1000.0, 2)
     fraction = (upper - soc_f) / float(SOC_RAMP_MARGIN)
     fraction = min(1.0, max(SOC_RAMP_START_FRACTION, fraction))
     return round(peak_w * fraction / 1000.0, 2)
@@ -6398,7 +6423,7 @@ def _linear_window_kw(
     live: Optional[Dict[str, Any]] = None,
     now: Optional[datetime] = None,
 ) -> Optional[float]:
-    """Rampen-Soll, solange der Schalter an ist und der Ladestand im Fenster liegt."""
+    """Rampen-Soll, solange der Schalter an ist und der Ladestand im Fenster oder darunter liegt."""
     if not settings or not _flag_on(settings.get("linear_zukauf")):
         return None
     floor = _electrician_soc_limit(settings, now)
@@ -6444,12 +6469,13 @@ def apply_linear_zukauf(
     live: Optional[Dict[str, Any]] = None,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Schalter „Linearzukauf ab 10 Prozent“: Soll nur im Fenster über dem Sockel.
+    """Schalter „Linearzukauf ab 10 Prozent“: Rampe im Fenster, voller Zukauf darunter.
 
     Aus, oder Ladestand über dem Fenster: kein linearer Zukauf. Lief er vorher,
-    wird der Halt gelöst. Auf oder unter dem Sockel schreibt diese Funktion
-    keinen Soll und schaltet den Schreibmodus nicht wieder ein. Ausschalten
-    und Elektrikerwerte macht der bestehende Sockel-Stopp.
+    wird der Halt gelöst, ohne einen parallel laufenden Planungshalt auszuschalten.
+    Im Fenster und auf/unter dem Sockel: linear_hold an, real_mode an, soc_stop aus.
+    Unter dem Sockel gilt voller Zukauf aus install_max_import_w. Ein niedrigerer
+    planning_hold-Soll darf die Rampe nicht stehen lassen.
     Der berechnete Zukauf liegt nie unter dem empfohlenen Wert vom
     Grundverbrauchsrechner. Liegt die Gerade darunter, gilt der empfohlene Zukauf.
     """
@@ -6467,16 +6493,13 @@ def apply_linear_zukauf(
         if not _other_hold_active(settings):
             updates["real_mode"] = False
         return save_settings(updates)
-    if _soc_limit_blocks(settings, live, now):
-        if holding:
-            return save_settings({"linear_hold": False})
-        return settings
     floor = _electrician_soc_limit(settings, now)
     soc = _live_soc(live)
     if floor is None or soc is None:
         return settings
     kw = netzbezug_soc_rampe_kw(soc, floor, _gespeicherter_max_import_w(settings))
     if kw is None:
+        # Über dem Fenster: linearen Halt lösen, Planungshalt nicht anfassen.
         if not holding:
             return settings
         updates = {"linear_hold": False}
@@ -6533,7 +6556,7 @@ def soll_netzbezug_kw(
     Mit Planung oder wenn real_mode / ein Halt schon läuft: der gespeicherte
     target_grid_kw, auch negativ. Negativ ist Einspeisung und wird nicht auf 0 gezogen.
     Den linearen Zukauf setzt apply_linear_zukauf vorher dort hinein,
-    und nur solange der Schalter an ist und der Ladestand über dem Sockel liegt.
+    solange der Schalter an ist und der Ladestand im Fenster oder darunter liegt.
     Das Modbus-Schreiben bleibt an real_mode („Ins Register schreiben“) gebunden.
     """
     del live, now

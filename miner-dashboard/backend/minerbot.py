@@ -269,7 +269,9 @@ def _build_stromfluss_lines(flow: Dict[str, Any], soc: Any) -> list[str]:
     if "battery" not in hidden and vis.get("battery", True):
         soc_text = str(soc).strip() if soc not in (None, "") else ""
         if soc_text and soc_text.lower() != "n/a":
-            lines.extend(_battery_power_lines(soc))
+            lines.extend(
+                _battery_power_lines(soc, power_kw=flow.get("battery_power_kw"))
+            )
 
     for field_id, data in (flow.get("custom_fields") or {}).items():
         if not isinstance(data, dict):
@@ -291,12 +293,22 @@ def _alarm_row(active: bool, label: str, detail: str = "") -> str:
     return f"{icon} <b>{_esc(label)}</b>  <i>({state})</i>{extra}"
 
 
-def _battery_power_lines(soc: Any) -> list[str]:
-    """Rohwert aus Batteriescraper: + → laden, − → entladen."""
-    from dashboard_battery import load_battery_power_kw
-
+def _battery_power_lines(soc: Any, power_kw: Any = None) -> list[str]:
+    """Batterieleistung: + → laden, − → entladen. Optional schon gelieferter kW-Wert."""
     lines = [f"🔋 <b>Batterie</b>  <code>{_esc(soc)}%</code>"]
-    power = load_battery_power_kw()
+    power = None
+    if power_kw not in (None, ""):
+        try:
+            power = float(power_kw)
+        except (TypeError, ValueError):
+            power = None
+    if power is None:
+        try:
+            from dashboard_battery import load_battery_power_kw
+
+            power = load_battery_power_kw()
+        except Exception:
+            power = None
     laden_txt = "—"
     entladen_txt = "—"
     if power is not None:
@@ -307,6 +319,38 @@ def _battery_power_lines(soc: Any) -> list[str]:
     lines.append(f"⚡ <b>laden</b>  <code>{_esc(laden_txt)}</code>")
     lines.append(f"🔥 <b>entladen</b>  <code>{_esc(entladen_txt)}</code>")
     return lines
+
+
+def _apply_direct_stromfluss(flow: Dict[str, Any]) -> Dict[str, Any]:
+    """Wie Web-Dashboard: frische Solarman-Direktwerte statt totem HA-Cache."""
+    try:
+        from bms_handoff import direct_is_fresh, last_direct, prefer_direct_measurements
+        from miner_flow_data import (
+            _format_kw,
+            apply_direct_flow_tiles,
+            apply_direct_role_alignment,
+        )
+    except Exception:
+        return flow
+
+    sample = last_direct()
+    use_direct = False
+    try:
+        use_direct = prefer_direct_measurements() or direct_is_fresh(sample)
+    except Exception:
+        use_direct = direct_is_fresh(sample)
+    if not use_direct:
+        return flow
+
+    apply_direct_flow_tiles(flow, sample)
+    apply_direct_role_alignment(flow, sample)
+    sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else {}
+    verbrauch = sums.get("verbraucher")
+    if verbrauch is not None:
+        flow["verbrauch_gesamt"] = _format_kw(float(verbrauch))
+    elif _has_flow_value(flow.get("haus")):
+        flow["verbrauch_gesamt"] = flow.get("haus")
+    return flow
 
 
 def _format_monthly_peak_line(peak: dict) -> str:
@@ -338,7 +382,8 @@ def build_dashboard_status_html() -> str:
 
     bat = load_battery_data()
     flow = build_flow_response(str(BASE_DIR), battery_soc_loader=None, battery_power_kw=None)
-    soc = bat.get("soc") or flow.get("battery_soc") or load_battery_soc()
+    flow = _apply_direct_stromfluss(flow)
+    soc = flow.get("battery_soc") or bat.get("soc") or load_battery_soc()
 
     lines = [
         "⚡ <b>MINING DASHBOARD</b>",

@@ -1730,7 +1730,7 @@ class SocImportRampTests(unittest.TestCase):
         )
 
     def test_ramp_scales_with_the_saved_peak_inside_the_window(self):
-        """10 % am oberen Rand, 50 % in der Mitte, nichts auf oder unter dem Sockel."""
+        """10 % am oberen Rand, 50 % in der Mitte, voller Zukauf auf oder unter dem Sockel."""
         self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(30, 20, 12000), 1.2)
         self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(25, 20, 12000), 6.0)
         self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(21, 20, 12000), 10.8)
@@ -1739,8 +1739,8 @@ class SocImportRampTests(unittest.TestCase):
         self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(40, 30, 12000), 1.2)
         self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(35, 30, 12000), 6.0)
         self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(45, 35, 8000), 0.8)
-        self.assertIsNone(bms_seite.netzbezug_soc_rampe_kw(20, 20, 12000))
-        self.assertIsNone(bms_seite.netzbezug_soc_rampe_kw(19, 20, 12000))
+        self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(20, 20, 12000), 12.0)
+        self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(19, 20, 12000), 12.0)
         self.assertIsNone(bms_seite.netzbezug_soc_rampe_kw(31, 20, 12000))
         self.assertIsNone(bms_seite.netzbezug_soc_rampe_kw(46, 35, 8000))
 
@@ -1934,29 +1934,125 @@ class SocImportRampTests(unittest.TestCase):
         save.assert_called_once_with({"real_mode": True, "target_grid_kw": 6.0, "linear_hold": True})
         self.assertEqual(bought["target_grid_kw"], 6.0)
 
-    def test_at_or_below_floor_linear_does_not_write_a_setpoint(self):
+    def test_at_or_below_floor_linear_writes_full_peak(self):
         settings = self._settings_sockel(12000, sockel=20, target_kw=6.0)
         settings["linear_zukauf"] = True
         settings["linear_hold"] = True
         settings["real_mode"] = True
-        with mock.patch.object(bms_seite, "save_settings", side_effect=self._remember(settings)) as save:
-            stopped = bms_seite.apply_linear_zukauf(settings, {"soc_percent": 20})
-        save.assert_called_once_with({"linear_hold": False})
-        self.assertNotIn("target_grid_kw", save.call_args.args[0])
-        self.assertTrue(stopped["real_mode"])
-        self.assertNotEqual(stopped["target_grid_kw"], 12.0)
+        with mock.patch.object(bms_seite, "_grundverbrauch_floor_kw", return_value=None), mock.patch.object(
+            bms_seite, "save_settings", side_effect=self._remember(settings)
+        ) as save:
+            held = bms_seite.apply_linear_zukauf(settings, {"soc_percent": 20})
+        save.assert_called_once_with({"real_mode": True, "target_grid_kw": 12.0, "linear_hold": True})
+        self.assertTrue(held["real_mode"])
+        self.assertTrue(held["linear_hold"])
+        self.assertEqual(held["target_grid_kw"], 12.0)
 
-    def test_soc_gate_still_stops_when_linear_button_is_on(self):
+    def test_soc_gate_keeps_writing_when_linear_button_is_on_at_floor(self):
         settings = self._settings_sockel(12000, sockel=20, target_kw=6.0)
         settings["linear_zukauf"] = True
         settings["linear_hold"] = True
         settings["real_mode"] = True
         settings["soc_stop"] = False
         with mock.patch.object(bms_seite, "save_settings", side_effect=self._remember(settings)) as save:
-            stopped = bms_seite.apply_soc_gate(settings, {"soc_percent": 19})
+            kept = bms_seite.apply_soc_gate(settings, {"soc_percent": 19})
+        save.assert_not_called()
+        self.assertTrue(kept["real_mode"])
+        self.assertFalse(kept["soc_stop"])
+
+    def test_planning_hold_yields_to_ramp_inside_window(self):
+        """Sockel 15 %, SoC 19 %, Planung 0,75 kW: Linearzukauf hebt auf die Rampe (~4,8 kW)."""
+        settings = self._settings_sockel(8000, sockel=15, target_kw=0.75)
+        settings["linear_zukauf"] = True
+        settings["linear_hold"] = False
+        settings["planning_hold"] = True
+        settings["real_mode"] = True
+        ramp = bms_seite.netzbezug_soc_rampe_kw(19, 15, 8000)
+        self.assertEqual(ramp, 4.8)
+        with mock.patch.object(bms_seite, "_grundverbrauch_floor_kw", return_value=None), mock.patch.object(
+            bms_seite, "save_settings", side_effect=self._remember(settings)
+        ) as save:
+            held = bms_seite.apply_linear_zukauf(settings, {"soc_percent": 19})
+        save.assert_called_once_with({"real_mode": True, "target_grid_kw": 4.8, "linear_hold": True})
+        self.assertTrue(held["linear_hold"])
+        self.assertTrue(held["planning_hold"])
+        self.assertEqual(held["target_grid_kw"], 4.8)
+
+    def test_at_and_below_sockel_full_import_clears_soc_stop(self):
+        for soc in (15, 10):
+            settings = self._settings_sockel(8000, sockel=15, target_kw=0.75)
+            settings["linear_zukauf"] = True
+            settings["linear_hold"] = False
+            settings["planning_hold"] = True
+            settings["real_mode"] = False
+            settings["soc_stop"] = True
+            with mock.patch.object(bms_seite, "_grundverbrauch_floor_kw", return_value=None), mock.patch.object(
+                bms_seite, "save_settings", side_effect=self._remember(settings)
+            ):
+                gated = bms_seite.apply_soc_gate(settings, {"soc_percent": soc})
+                held = bms_seite.apply_linear_zukauf(gated, {"soc_percent": soc})
+            self.assertFalse(gated["soc_stop"], msg=f"soc={soc}")
+            self.assertTrue(held["real_mode"], msg=f"soc={soc}")
+            self.assertTrue(held["linear_hold"], msg=f"soc={soc}")
+            self.assertFalse(held["soc_stop"], msg=f"soc={soc}")
+            self.assertEqual(held["target_grid_kw"], 8.0, msg=f"soc={soc}")
+            self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(soc, 15, 8000), 8.0)
+
+    def test_below_sockel_without_linear_keeps_soc_stop(self):
+        settings = self._settings_sockel(8000, sockel=15, target_kw=0.75)
+        settings["linear_zukauf"] = False
+        settings["linear_hold"] = False
+        settings["real_mode"] = True
+        settings["soc_stop"] = False
+        with mock.patch.object(bms_seite, "save_settings", side_effect=self._remember(settings)) as save:
+            stopped = bms_seite.apply_soc_gate(settings, {"soc_percent": 10})
         save.assert_called_once_with({"real_mode": False, "soc_stop": True})
         self.assertFalse(stopped["real_mode"])
         self.assertTrue(stopped["soc_stop"])
+
+    def test_above_window_clears_linear_hold_keeps_planning(self):
+        settings = self._settings_sockel(8000, sockel=15, target_kw=0.75)
+        settings["linear_zukauf"] = True
+        settings["linear_hold"] = True
+        settings["planning_hold"] = True
+        settings["real_mode"] = True
+        with mock.patch.object(bms_seite, "save_settings", side_effect=self._remember(settings)) as save:
+            released = bms_seite.apply_linear_zukauf(settings, {"soc_percent": 33})
+        save.assert_called_once_with({"linear_hold": False})
+        self.assertFalse(released["linear_hold"])
+        self.assertTrue(released["planning_hold"])
+        self.assertTrue(released["real_mode"])
+        self.assertEqual(released["target_grid_kw"], 0.75)
+
+    def test_night_of_15_dec_ramp_then_full_under_sockel(self):
+        """Ablauf 01:52→03:20: Rampe im Fenster, unter 15 % voller Zukauf mit Schreiben an."""
+        steps = (
+            (25, 0.8),
+            (23, 1.6),
+            (21, 3.2),
+            (20, 4.0),
+            (19, 4.8),
+            (17, 6.4),
+            (15, 8.0),
+            (10, 8.0),
+        )
+        settings = self._settings_sockel(8000, sockel=15, target_kw=0.75)
+        settings["linear_zukauf"] = True
+        settings["linear_hold"] = False
+        settings["planning_hold"] = True
+        settings["real_mode"] = True
+        settings["soc_stop"] = False
+        with mock.patch.object(bms_seite, "_grundverbrauch_floor_kw", return_value=None), mock.patch.object(
+            bms_seite, "save_settings", side_effect=self._remember(settings)
+        ):
+            for soc, expected in steps:
+                gated = bms_seite.apply_soc_gate(settings, {"soc_percent": soc})
+                held = bms_seite.apply_linear_zukauf(gated, {"soc_percent": soc})
+                self.assertTrue(held["real_mode"], msg=f"soc={soc}")
+                self.assertTrue(held["linear_hold"], msg=f"soc={soc}")
+                self.assertFalse(held["soc_stop"], msg=f"soc={soc}")
+                self.assertEqual(held["target_grid_kw"], expected, msg=f"soc={soc}")
+                self.assertNotEqual(held["target_grid_kw"], 0.75, msg=f"soc={soc}")
 
 
 class ReleaseLoopAndTrackerTests(unittest.TestCase):
@@ -3134,8 +3230,11 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
             self.assertEqual(values[0x00AC], 1, soc)
             self.assertNotIn("Alle Haltewerte bestätigt", result["write_text"])
 
-    def test_at_sockel_does_not_raise_start_or_program_target(self):
+    def test_at_sockel_without_linear_does_not_raise_start_or_program_target(self):
+        """Ohne Linearzukauf: am Sockel stoppt Schreiben, Programmziel bleibt Elektrikerwert."""
         settings = self._settings(real_mode=True)
+        settings["linear_zukauf"] = False
+        settings["linear_hold"] = False
         settings["target_grid_kw"] = 2.45
         settings["planning_hold"] = True
         live = {"soc_percent": 14.0, "grid_kw": 0.01, "battery_kw": -1.55, "load_kw": 1.8}
@@ -3180,6 +3279,52 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         self.assertNotEqual(values.get(0x00A6), 100)
         self.assertNotEqual(values.get(0x007F), 15)
         self.assertFalse(saved.get("real_mode", True))
+
+    def test_at_sockel_with_linear_keeps_writing_full_import(self):
+        """Mit Linearzukauf: unter dem Sockel bleibt Schreiben an, Programmziel Zukauf."""
+        settings = self._settings(real_mode=True)
+        settings["target_grid_kw"] = 8.0
+        settings["planning_hold"] = True
+        live = {"soc_percent": 14.0, "grid_kw": 0.01, "battery_kw": -1.55, "load_kw": 1.8}
+        saved = {}
+
+        def remember(updates):
+            saved.update(updates)
+            settings.update(updates)
+            return dict(settings)
+
+        written = []
+
+        def fake_write(*args, **_kwargs):
+            written.append((int(args[5]), int(args[6])))
+
+        def fake_read(*args, **_kwargs):
+            address = int(args[5])
+            for addr, value in reversed(written):
+                if addr == address:
+                    return value
+            return 0
+
+        link = {"lookup": "sg04lp3", "model": "SUN-12K-SG04LP3", "serial": 5}
+        bms_seite._needs_release = False
+        with mock.patch.object(bms_seite, "save_settings", side_effect=remember), mock.patch.object(
+            bms_seite, "resolve_ha_link", return_value=link
+        ), mock.patch.object(bms_seite, "_read_peak_flags", return_value=0x2AEA), mock.patch.object(
+            bms_seite, "_persist_release_flag"
+        ), mock.patch.object(bms_seite, "_serial_for_logger", return_value=5), mock.patch(
+            "bms_seite.socket.create_connection", return_value=mock.Mock()
+        ), mock.patch.object(bms_seite, "_write_on_sock", side_effect=fake_write), mock.patch.object(
+            bms_seite, "_read_on_sock", side_effect=fake_read
+        ), mock.patch.object(bms_seite.time, "sleep"), mock.patch.object(
+            bms_seite, "_sync_ha_release", return_value=[]
+        ), mock.patch.object(bms_seite, "_device_forces_grid_charge", return_value=False):
+            result = bms_seite.apply_write(settings, {"target_grid_kw": 8.0}, live)
+        values = dict(written)
+        self.assertNotIn("real_mode", saved)
+        self.assertTrue(settings["real_mode"])
+        self.assertEqual(values.get(0x00A6), 100)
+        self.assertEqual(values.get(0x0082), 1)
+        self.assertTrue(result["command_sent"])
 
     def test_stale_sample_is_not_used_for_setpoint_or_start(self):
         settings = self._settings()
@@ -3227,10 +3372,25 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         mask = 1 << bms_seite.GRID_PEAK_ENABLE_BIT
         self.assertEqual(values[0x00B2] & ~mask, peak & ~mask)
 
-    def test_release_turns_purchase_enables_off_at_the_sockel(self):
+    def test_release_keeps_purchase_enables_at_sockel_while_linear_on(self):
+        """Unter dem Sockel mit Linearzukauf: Freigabe knipst Netzladen nicht aus."""
         peak = 0x2AEA | (1 << bms_seite.GRID_PEAK_ENABLE_BIT)
         values = self._release_writes(
             self._settings(real_mode=False, soc_stop=True),
+            self._live(0.01, soc=14.0),
+            peak,
+        )
+        self.assertEqual(values[0x0082], 1)
+        self.assertGreater(values[0x0080], 0)
+        self.assertEqual(values[0x00A6], 100)
+
+    def test_release_turns_purchase_enables_off_at_the_sockel_without_linear(self):
+        peak = 0x2AEA | (1 << bms_seite.GRID_PEAK_ENABLE_BIT)
+        settings = self._settings(real_mode=False, soc_stop=True)
+        settings["linear_zukauf"] = False
+        settings["linear_hold"] = False
+        values = self._release_writes(
+            settings,
             self._live(0.01, soc=14.0),
             peak,
         )
@@ -3239,7 +3399,7 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
 
 
 class GridPurchaseSurvivesTests(unittest.TestCase):
-    """Zukauf vom 5.12.: über dem Fenster schreiben, im Fenster halten, am Sockel stoppen."""
+    """Zukauf: über dem Fenster schreiben, im Fenster halten, am Sockel mit Linearzukauf voll zukaufen."""
 
     def setUp(self):
         _reset_hold(None)
@@ -3376,10 +3536,33 @@ class GridPurchaseSurvivesTests(unittest.TestCase):
         self.assertGreater(values[0x0080], 0)
         self.assertTrue(result["command_sent"])
 
-    def test_soc_13_stops(self):
-        """Am Programm-Sockel 13 % stoppt der Zukauf. Die Abschaltung selbst bleibt."""
+    def test_soc_13_full_import_while_linear_on(self):
+        """Am Programm-Sockel 13 % mit Linearzukauf: voller Zukauf, Schreiben bleibt an."""
         settings = self._settings(soc_stop=False, real_mode=True, target_kw=6.0)
         settings["linear_hold"] = True
+        live = {"soc_percent": 13.0, "grid_kw": 0.0, "battery_kw": -2.0, "load_kw": 2.0}
+        with mock.patch.object(bms_seite, "_grundverbrauch_floor_kw", return_value=None), mock.patch.object(
+            bms_seite, "save_settings", side_effect=self._remember(settings)
+        ):
+            gated = bms_seite.apply_soc_gate(settings, live)
+            held = bms_seite.apply_linear_zukauf(gated, live)
+        self.assertTrue(gated["real_mode"])
+        self.assertFalse(gated["soc_stop"])
+        self.assertTrue(held["linear_hold"])
+        self.assertTrue(held["real_mode"])
+        self.assertEqual(held["target_grid_kw"], 20.0)
+        self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(13, 13, 20000), 20.0)
+        written, result = self._written(held, live)
+        values = dict(written)
+        self.assertEqual(values[0x0082], 1)
+        self.assertGreater(values[0x0080], 0)
+        self.assertTrue(result["command_sent"])
+
+    def test_soc_13_stops_when_linear_off(self):
+        """Am Programm-Sockel 13 % ohne Linearzukauf stoppt der Zukauf."""
+        settings = self._settings(soc_stop=False, real_mode=True, target_kw=6.0)
+        settings["linear_zukauf"] = False
+        settings["linear_hold"] = False
         live = {"soc_percent": 13.0, "grid_kw": 0.0, "battery_kw": -2.0, "load_kw": 2.0}
         with mock.patch.object(bms_seite, "save_settings", side_effect=self._remember(settings)):
             stopped = bms_seite.apply_soc_gate(settings, live)
@@ -3388,8 +3571,6 @@ class GridPurchaseSurvivesTests(unittest.TestCase):
         self.assertTrue(stopped["soc_stop"])
         self.assertFalse(released["linear_hold"])
         self.assertFalse(released["real_mode"])
-        self.assertNotEqual(released["target_grid_kw"], 20.0)
-        self.assertIsNone(bms_seite.netzbezug_soc_rampe_kw(13, 13, 20000))
         bms_seite._needs_release = True
         bms_seite._release_sent = False
         released["release_pending"] = True

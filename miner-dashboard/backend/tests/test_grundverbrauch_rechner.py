@@ -507,14 +507,14 @@ class LockTests(unittest.TestCase):
         self.assertEqual(sunny["band_factor"], 0.5)
         self.assertEqual(sunny["kw"], 0.0)
 
-    def test_day_plan_ramps_when_soc_slips_and_not_to_grid_max(self):
-        """Unter dem SoC vom Tagesbeginn wird die Lücke bis zur Tageswende gekauft.
+    def test_day_plan_no_longer_forces_midnight_recovery(self):
+        """Unter dem Morgen-SoC gibt es keinen Mitternachts-Zukauf mehr.
 
-        10 Prozentpunkte unter dem Plan bei 40 kWh und 10 Stunden Rest sind 0,40 kW,
-        nicht der Cap und nicht 12 kW. PV-Gewichte und die Glättung bleiben.
-        Wieder auf dem Plan ist der Zusatz 0, und die Anzeige fährt schrittweise runter.
+        plan_recovery_kw bleibt als Hilfsfunktion prüfbar, fließt aber nicht
+        in Empfohlener Zukauf oder Rest. Der gleitende SoC-Soll steckt nur im
+        Wetterpuffer von new_risk_kw.
         """
-        from datetime import datetime, timedelta
+        from datetime import datetime
 
         from grundverbrauch_rechner import (
             FORWARD_PV_DAY_AFTER_W,
@@ -523,10 +523,12 @@ class LockTests(unittest.TestCase):
             FORWARD_REFRESH,
             FORWARD_SMOOTH_FAST_REL,
             FORWARD_SMOOTH_REL,
-            apply_forward_smooth,
+            REST_WEATHER_BUFFER_DEFAULT_KW,
             forward_purchase_kw,
             plan_recovery_kw,
             resolve_day_plan,
+            rest_of_recent_days_kw,
+            rest_weather_buffer_kw,
         )
 
         self.assertEqual(FORWARD_PV_TODAY_W, 1.0)
@@ -535,9 +537,9 @@ class LockTests(unittest.TestCase):
         self.assertEqual(FORWARD_SMOOTH_REL, 0.25)
         self.assertEqual(FORWARD_SMOOTH_FAST_REL, 0.70)
         self.assertEqual(int(FORWARD_REFRESH.total_seconds()), 60)
+        self.assertEqual(REST_WEATHER_BUFFER_DEFAULT_KW, 0.5)
         self.assertAlmostEqual(plan_recovery_kw(40, 50, 40, 10), 0.4)
         self.assertEqual(plan_recovery_kw(50, 50, 40, 10), 0.0)
-        self.assertEqual(plan_recovery_kw(55, 50, 40, 10), 0.0)
 
         common = dict(
             storage_kwh=40,
@@ -558,11 +560,11 @@ class LockTests(unittest.TestCase):
             soc_percent=40, plan_soc_percent=50, hours_until_plan=10, **common
         )
         self.assertEqual(on_plan["kw"], 0.0)
-        self.assertEqual(slipped["plan_recovery_kw"], 0.4)
+        self.assertEqual(slipped["plan_recovery_kw"], 0.0)
+        self.assertEqual(slipped["extra_kw"], 0.0)
+        # Niedriger SoC darf den Nachtboden heben — aber nicht die alte Plan-Recovery.
         self.assertEqual(slipped["kw"], 0.4)
-        self.assertIsNone(slipped["cap_kw"])
-        self.assertNotEqual(slipped["kw"], 12.0)
-        self.assertFalse(slipped["pull_down"])
+        self.assertAlmostEqual(slipped["night_bridge_kw"], 0.417, places=3)
         huge = forward_purchase_kw(
             soc_percent=30,
             plan_soc_percent=80,
@@ -571,37 +573,58 @@ class LockTests(unittest.TestCase):
             day_after_pv_kwh=0.0,
             **{key: value for key, value in common.items() if key not in {"tomorrow_pv_kwh", "day_after_pv_kwh"}},
         )
-        # Ohne Deckel: Plan-Recovery und Last fließen voll in den Zukauf.
-        self.assertEqual(huge["plan_recovery_kw"], 20.0)
-        self.assertEqual(huge["kw"], 20.65)
-        self.assertIsNone(huge["cap_kw"])
-        self.assertNotEqual(huge["kw"], 12.0)
+        self.assertEqual(huge["plan_recovery_kw"], 0.0)
+        self.assertNotEqual(huge["kw"], 20.0)
+        self.assertLess(huge["kw"], 5.0)
+        self.assertEqual(huge["kw"], 0.65)
 
-        opened = datetime(2026, 11, 17, 12, 0, 0)
-        shown = apply_forward_smooth({}, 0.0, 0.0, now=opened)
-        glimpse = apply_forward_smooth(
-            shown, slipped["p_raw"], 0.0, now=opened + timedelta(seconds=10)
+        # Schlechtes Wetter unter dem Soll: kleiner linearer Puffer, nie über den Soll.
+        bad = rest_weather_buffer_kw(
+            soc_percent=50.0,
+            storage_kwh=40.0,
+            soc_setpoint_percent=58.0,
+            load_kwh=24.0,
+            pv_credit_kwh=2.0,
+            total_risk_percent=100.0,
+            buffer_max_kw=REST_WEATHER_BUFFER_DEFAULT_KW,
         )
-        self.assertEqual(glimpse["kw"], 0.0)
-        step = apply_forward_smooth(
-            shown, slipped["p_raw"], 0.0, now=opened + timedelta(minutes=1)
+        self.assertGreater(bad, 0.0)
+        self.assertLessEqual(bad, REST_WEATHER_BUFFER_DEFAULT_KW)
+        room = (58.0 - 50.0) / 100.0 * 40.0 / 24.0
+        self.assertLessEqual(bad, room + 1e-9)
+        # Einstellbarer Deckel begrenzt den Puffer.
+        tiny = rest_weather_buffer_kw(
+            soc_percent=40.0,
+            storage_kwh=40.0,
+            soc_setpoint_percent=70.0,
+            load_kwh=24.0,
+            pv_credit_kwh=0.0,
+            total_risk_percent=100.0,
+            buffer_max_kw=0.2,
         )
-        self.assertGreater(step["kw"], 0.0)
-        self.assertLess(step["kw"], slipped["kw"])
-        state = dict(step)
-        for minute in range(2, 8):
-            state = apply_forward_smooth(
-                state,
-                slipped["p_raw"],
-                0.0,
-                now=opened + timedelta(minutes=minute),
-            )
-        self.assertEqual(state["kw"], slipped["kw"])
-        down = apply_forward_smooth(
-            state, 0.0, 0.0, now=opened + timedelta(minutes=8)
+        self.assertLessEqual(tiny, 0.2 + 1e-9)
+        # Schönes Wetter: kein Zuschlag, Speicher darf leerer werden.
+        good = rest_weather_buffer_kw(
+            soc_percent=50.0,
+            storage_kwh=40.0,
+            soc_setpoint_percent=58.0,
+            load_kwh=24.0,
+            pv_credit_kwh=24.0,
+            total_risk_percent=100.0,
+            buffer_max_kw=1.5,
         )
-        self.assertGreater(down["kw"], 0.0)
-        self.assertLess(down["kw"], state["kw"])
+        self.assertEqual(good, 0.0)
+        above = rest_of_recent_days_kw(
+            forward_kw=0.3,
+            soc_percent=60.0,
+            storage_kwh=40.0,
+            min_soc_percent=35.0,
+            load_kwh=24.0,
+            soc_setpoint_percent=58.0,
+            pv_credit_kwh=2.0,
+            weather_buffer_max_kw=1.5,
+        )
+        self.assertEqual(above, 0.3)
 
         noon = datetime(2026, 11, 17, 12, 0, 0)
         first, soc, hours = resolve_day_plan({}, noon.date(), noon, 62.0)
@@ -820,7 +843,8 @@ class LockTests(unittest.TestCase):
         self.assertEqual(in_band["kw"], 0.0)
         self.assertGreater(in_band["band_factor"], 0.0)
         self.assertEqual(in_band["plan_recovery_kw"], 0.0)
-        self.assertAlmostEqual(in_band["p_day"], in_band["extra_kw"], places=2)
+        self.assertEqual(in_band["extra_kw"], 0.0)
+        self.assertEqual(in_band["p_day"], 0.0)
         night = dict(common)
         night["daylight"] = False
         night["hours_until_sun"] = 2
@@ -1824,6 +1848,7 @@ class PvEstimateModeTests(unittest.TestCase):
                     "rest_bv_risk_tomorrow_percent": 15,
                     "rest_bv_risk_day_after_percent": 30,
                     "rest_total_risk_percent": 140,
+                    "rest_weather_buffer_max_kw": 0.75,
                     "purchase_min_soc_percent": 42,
                 },
             )
@@ -1832,6 +1857,7 @@ class PvEstimateModeTests(unittest.TestCase):
         self.assertEqual(captured["rest_bv_risk_tomorrow_percent"], 15)
         self.assertEqual(captured["rest_bv_risk_day_after_percent"], 30)
         self.assertEqual(captured["rest_total_risk_percent"], 140)
+        self.assertEqual(captured["rest_weather_buffer_max_kw"], 0.75)
         self.assertEqual(captured["purchase_min_soc_percent"], 42)
 
     def test_purchase_min_soc_is_separate_from_the_algorithm(self):
@@ -1867,7 +1893,14 @@ class PvEstimateModeTests(unittest.TestCase):
         self.assertEqual(high["headroom_kwh"], 0.0)
 
     def test_rest_sliders_scale_and_do_not_change_purchase(self):
-        from grundverbrauch_rechner import HOURS, forward_purchase_kw, rest_of_recent_days_kw
+        from grundverbrauch_rechner import (
+            HOURS,
+            REST_WEATHER_BUFFER_DEFAULT_KW,
+            forward_purchase_kw,
+            rest_of_recent_days_kw,
+            rest_pv_scarcity,
+            rest_weather_buffer_kw,
+        )
 
         base_args = dict(
             soc_percent=60.0,
@@ -1895,11 +1928,25 @@ class PvEstimateModeTests(unittest.TestCase):
         self.assertGreater(tuned["new_risk_kw"], plain["new_risk_kw"])
         scale = 2.0
         load = plain["load_kwh"]
+        credit = plain["pv_credit_kwh"]
         risk_kw = load * (0.6 * (0.50 * scale) + 0.4 * (0.25 * scale)) / HOURS
-        set_kw = (70.0 - 60.0) / 100.0 * 40.0 * scale / HOURS
+        buffer = rest_weather_buffer_kw(
+            soc_percent=60.0,
+            storage_kwh=40.0,
+            soc_setpoint_percent=70.0,
+            load_kwh=load,
+            pv_credit_kwh=credit,
+            total_risk_percent=200.0,
+            buffer_max_kw=REST_WEATHER_BUFFER_DEFAULT_KW,
+        )
+        scarcity = rest_pv_scarcity(load, credit)
+        self.assertGreater(scarcity, 0.0)
+        self.assertLessEqual(
+            buffer, REST_WEATHER_BUFFER_DEFAULT_KW * scarcity * scale + 1e-9
+        )
         self.assertAlmostEqual(
             tuned["new_risk_kw"],
-            round(plain["kw"] + risk_kw + set_kw, 3),
+            round(plain["kw"] + risk_kw + buffer, 3),
             places=3,
         )
         muted = rest_of_recent_days_kw(
@@ -1912,6 +1959,7 @@ class PvEstimateModeTests(unittest.TestCase):
             bv_risk_tomorrow_percent=50.0,
             bv_risk_day_after_percent=25.0,
             total_risk_percent=0.0,
+            pv_credit_kwh=credit,
         )
         self.assertEqual(muted, plain["kw"])
 

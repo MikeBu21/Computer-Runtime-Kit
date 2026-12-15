@@ -2140,6 +2140,7 @@ def api_grundverbrauch_ziele():
         "rest_bv_risk_tomorrow_percent",
         "rest_bv_risk_day_after_percent",
         "rest_total_risk_percent",
+        "rest_weather_buffer_max_kw",
         "purchase_min_soc_percent",
     ):
         if key in payload:
