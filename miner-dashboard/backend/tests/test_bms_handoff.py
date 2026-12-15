@@ -51,6 +51,29 @@ class HandoffRuleTests(unittest.TestCase):
             bms_handoff._persist()
         self.assertTrue(bms_handoff.register_writes_allowed())
 
+    def test_bms_hold_opens_direct_when_exclusive_path_is_clear(self) -> None:
+        """direct aus, HA/Legacy aus, Cutoff an → Linearzukauf öffnet den BMS-Weg."""
+        self.assertFalse(bms_handoff.register_writes_allowed())
+        settings = {
+            "linear_zukauf": True,
+            "planning_hold": True,
+            "real_mode": True,
+            "target_grid_kw": 0.75,
+        }
+        self.assertTrue(bms_handoff.ensure_direct_writes_for_bms(settings))
+        self.assertTrue(bms_handoff.register_writes_allowed())
+        self.assertTrue(bms_handoff.state()["direct_register_writes_enabled"])
+
+    def test_dual_write_stays_forbidden_when_ha_writes_are_on(self) -> None:
+        with bms_handoff._lock:
+            bms_handoff._state["ha_register_writes_enabled"] = True
+            bms_handoff._state["direct_register_writes_enabled"] = False
+            bms_handoff._persist()
+        settings = {"linear_zukauf": True, "real_mode": True, "planning_hold": True}
+        self.assertFalse(bms_handoff.ensure_direct_writes_for_bms(settings))
+        self.assertFalse(bms_handoff.register_writes_allowed())
+        self.assertFalse(bms_handoff.state()["direct_register_writes_enabled"])
+
     def test_removal_stays_closed_and_home_assistant_is_not_stopped(self) -> None:
         self.assertFalse(bms_handoff.removal_permitted())
         self.assertTrue(bms_handoff.ha_must_stay_running())

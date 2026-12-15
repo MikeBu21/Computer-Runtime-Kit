@@ -9,9 +9,10 @@ alle drei Punkte zugleich gelten:
 
 1. Die manuelle Trennung ist bestätigt.
 2. Der Home-Assistant-Schreibweg und der bisherige Programmschreibweg sind aus.
-3. Der neue direkte Schreibweg ist nach Prüfung freigegeben.
+3. Der direkte Schreibweg ist freigegeben — manuell oder automatisch, sobald
+   BMS Zukauf halten soll (Linearzukauf, Planung, real_mode) und Punkt 1–2 gelten.
 
-Solange Punkt 3 fehlt, schreibt niemand. Mitlesen auf der schon benutzten
+Solange Punkt 1 oder 2 fehlt, schreibt niemand. Mitlesen auf der schon benutzten
 Logger-Verbindung ist kein Schreiben. Eine zweite Verbindung wird nicht geöffnet.
 
 Home Assistant, die Bridge, die Solarman-Integration und der Entity-Sync
@@ -98,6 +99,58 @@ def state() -> Dict[str, Any]:
     with _lock:
         _load_disk()
         return dict(_state)
+
+
+def exclusive_write_path_clear() -> bool:
+    """Cutoff bestätigt und kein Home-Assistant- oder Legacy-Registerschreiben."""
+    with _lock:
+        _load_disk()
+        return bool(
+            _state.get("manual_cutoff_confirmed")
+            and not _state.get("ha_register_writes_enabled")
+            and not _state.get("legacy_register_writes_enabled")
+        )
+
+
+def bms_wants_register_writes(settings: Optional[Dict[str, Any]]) -> bool:
+    """True, wenn BMS Zukauf oder Schreiben halten bzw. anfordern soll."""
+    data = settings or {}
+    return bool(
+        data.get("real_mode")
+        or data.get("linear_zukauf")
+        or data.get("linear_hold")
+        or data.get("planning_hold")
+        or data.get("community_hold")
+        or data.get("exchange_hold")
+    )
+
+
+def ensure_direct_writes_for_bms(settings: Optional[Dict[str, Any]] = None) -> bool:
+    """Direkten BMS-Schreibweg freigeben, sobald er der einzige Weg ist.
+
+    Voraussetzung: manuelle Trennung bestätigt, HA- und Legacy-Registerschreiben aus,
+    und BMS will Zukauf halten (Linearzukauf, Planung, real_mode oder anderer Halt).
+    Parallel zu Home-Assistant-Schreiben bleibt aus. Messwerte aus HA sind davon
+    unberührt. Liefert True, wenn danach register_writes_allowed gilt.
+    """
+    if _test_allow_writes:
+        return True
+    if not bms_wants_register_writes(settings):
+        return register_writes_allowed()
+    with _lock:
+        _load_disk()
+        if not _state.get("manual_cutoff_confirmed"):
+            return False
+        if _state.get("ha_register_writes_enabled") or _state.get("legacy_register_writes_enabled"):
+            return False
+        if not _state.get("direct_register_writes_enabled"):
+            _state["direct_register_writes_enabled"] = True
+            _state["note"] = (
+                "Direkter BMS-Schreibweg freigegeben: alleiniger Weg, Cutoff bestätigt, "
+                "kein paralleles HA-/Legacy-Registerschreiben."
+            )
+            _persist()
+        return True
 
 
 def register_writes_allowed() -> bool:

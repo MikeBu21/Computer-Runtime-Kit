@@ -88,11 +88,6 @@ REST_SOC_SETPOINT_MAX = 95.0
 REST_BV_RISK_MAX = 100.0
 REST_TOTAL_RISK_DEFAULT = 100.0
 REST_TOTAL_RISK_MAX = 200.0
-# Schlechtes Wetter: linearer Sicherheitszuschlag auf den Rest, gleichmäßig über 24 h.
-# Deckel ist pro Steuerung einstellbar (targets.rest_weather_buffer_max_kw).
-# Nie höher als der Raum bis zum gleitenden SoC-Soll. Schönes Wetter: 0.
-REST_WEATHER_BUFFER_DEFAULT_KW = 0.5
-REST_WEATHER_BUFFER_LIMIT_KW = 5.0
 # Normal 50/35/15. Liegt die 48-Stunden-Last über dem 1,5-fachen des Wochentags: 70/20/10.
 FORWARD_RECENT_WEIGHT = 0.50
 FORWARD_WEEKDAY_WEIGHT = 0.35
@@ -177,7 +172,6 @@ def default_targets() -> Dict[str, Any]:
         "rest_bv_risk_tomorrow_percent": 0.0,
         "rest_bv_risk_day_after_percent": 0.0,
         "rest_total_risk_percent": REST_TOTAL_RISK_DEFAULT,
-        "rest_weather_buffer_max_kw": REST_WEATHER_BUFFER_DEFAULT_KW,
         # None = Mindest-SoC der Steuerung. Eine Zahl gilt nur für diesen Rechner.
         "purchase_min_soc_percent": None,
     }
@@ -289,9 +283,6 @@ def _load_state(path) -> Dict[str, Any]:
     )
     targets["rest_total_risk_percent"] = normalize_rest_total_risk(
         targets.get("rest_total_risk_percent")
-    )
-    targets["rest_weather_buffer_max_kw"] = normalize_rest_weather_buffer_max_kw(
-        targets.get("rest_weather_buffer_max_kw")
     )
     targets["purchase_min_soc_percent"] = normalize_purchase_min_soc(
         targets.get("purchase_min_soc_percent")
@@ -1794,17 +1785,6 @@ def normalize_rest_total_risk(raw: Any) -> float:
     return max(0.0, min(REST_TOTAL_RISK_MAX, value))
 
 
-def normalize_rest_weather_buffer_max_kw(raw: Any) -> float:
-    """Deckel des Wetterpuffers in kW. Default 0,5; Spanne 0 … 5."""
-    try:
-        value = float(
-            REST_WEATHER_BUFFER_DEFAULT_KW if raw is None or raw == "" else raw
-        )
-    except (TypeError, ValueError):
-        value = REST_WEATHER_BUFFER_DEFAULT_KW
-    return round(max(0.0, min(REST_WEATHER_BUFFER_LIMIT_KW, value)), 3)
-
-
 def socmin_wall_boundary_percent(min_soc_percent: float) -> float:
     """Oberkante des Linearbands. Darunter beginnt die Gegenregelung."""
     return float(min_soc_percent) + FORWARD_BUFFER_BAND_PCT
@@ -1830,54 +1810,6 @@ def socmin_wall_kw(
     return gap_kwh / HOURS
 
 
-def rest_pv_scarcity(
-    load_kwh: Optional[float],
-    pv_credit_kwh: Optional[float],
-) -> float:
-    """0 = genug PV-Gutschrift (schönes Wetter), 1 = Last ungedeckt (schlecht)."""
-    load = max(0.0, _f(load_kwh))
-    if load <= 0.0:
-        return 0.0
-    credit = max(0.0, _f(pv_credit_kwh))
-    return max(0.0, min(1.0, 1.0 - credit / load))
-
-
-def rest_weather_buffer_kw(
-    *,
-    soc_percent: float,
-    storage_kwh: float,
-    soc_setpoint_percent: float,
-    load_kwh: Optional[float],
-    pv_credit_kwh: Optional[float],
-    total_risk_percent: float = REST_TOTAL_RISK_DEFAULT,
-    buffer_max_kw: float = REST_WEATHER_BUFFER_DEFAULT_KW,
-) -> float:
-    """Gleichmäßiger Wetterpuffer bis zum gleitenden SoC-Soll.
-
-    Der Sollwert (z. B. 58 %) ist der Tages-Mittelwert, kein Mitternachtsziel.
-    Viel PV: Puffer 0 — Speicher darf vor dem Morgen leerer werden.
-    Wenig PV: bis buffer_max_kw extra (skaliert mit Gesamtrisiko und Knappheit),
-    aber nie mehr als der über 24 h verteilte Raum bis zum Soll.
-    buffer_max_kw kommt aus targets.rest_weather_buffer_max_kw.
-    """
-    scale = normalize_rest_total_risk(total_risk_percent) / 100.0
-    if scale <= 0.0:
-        return 0.0
-    setpoint = normalize_rest_soc_setpoint(soc_setpoint_percent)
-    storage = max(0.0, _f(storage_kwh))
-    soc = _f(soc_percent)
-    if storage <= 0.0 or soc + 1e-9 >= setpoint:
-        return 0.0
-    scarcity = rest_pv_scarcity(load_kwh, pv_credit_kwh)
-    if scarcity <= 0.0:
-        return 0.0
-    room_kw = (setpoint - soc) / 100.0 * storage / HOURS * scale
-    capped = (
-        normalize_rest_weather_buffer_max_kw(buffer_max_kw) * scarcity * scale
-    )
-    return max(0.0, min(room_kw, capped))
-
-
 def rest_of_recent_days_kw(
     *,
     forward_kw: Optional[float],
@@ -1889,16 +1821,12 @@ def rest_of_recent_days_kw(
     bv_risk_tomorrow_percent: float = 0.0,
     bv_risk_day_after_percent: float = 0.0,
     total_risk_percent: float = REST_TOTAL_RISK_DEFAULT,
-    pv_credit_kwh: Optional[float] = None,
-    weather_buffer_max_kw: float = REST_WEATHER_BUFFER_DEFAULT_KW,
 ) -> Optional[float]:
     """Rest der letzten Tage. Der empfohlene Zukauf bleibt außen vor.
 
-    forward_kw ist der geglättete Empfohlene-Zukauf-Wert. Darauf liegen
-    BV-Risiko und ein linearer Wetterpuffer bis zum gleitenden SoC-Soll.
-    Keine Mitternachts-Erholung auf den Morgen-SoC.
-    Rutscht das Ergebnis unter die Bandoberkante, hält die Gegenregelung
-    es exakt auf dieser Grenze. Socmin wird nicht angefahren.
+    Gesamtrisiko skaliert Sollwert, BV-Risiko morgen und BV-Risiko übermorgen.
+    Rutscht das Ergebnis in den Linearbereich unter der Bandoberkante, hält
+    die Gegenregelung es exakt auf dieser Grenze. Socmin wird nicht angefahren.
     """
     if forward_kw is None or soc_percent is None or storage_kwh is None:
         return None
@@ -1909,18 +1837,11 @@ def rest_of_recent_days_kw(
     risk_kw = load * (
         FORWARD_PV_TOMORROW_W * tomorrow + FORWARD_PV_DAY_AFTER_W * day_after
     ) / HOURS
+    setpoint = normalize_rest_soc_setpoint(soc_setpoint_percent)
     storage = max(0.0, _f(storage_kwh))
     soc = _f(soc_percent)
-    buffer_kw = rest_weather_buffer_kw(
-        soc_percent=soc,
-        storage_kwh=storage,
-        soc_setpoint_percent=soc_setpoint_percent,
-        load_kwh=load_kwh,
-        pv_credit_kwh=pv_credit_kwh,
-        total_risk_percent=total_risk_percent,
-        buffer_max_kw=weather_buffer_max_kw,
-    )
-    raw = max(0.0, _f(forward_kw)) + risk_kw + buffer_kw
+    setpoint_kwh = max(0.0, setpoint - soc) / 100.0 * storage * scale
+    raw = max(0.0, _f(forward_kw)) + risk_kw + setpoint_kwh / HOURS
     wall = socmin_wall_kw(soc, storage, min_soc_percent)
     if wall > 0.0 and raw + 1e-9 < wall:
         return round(wall, 3)
@@ -2446,20 +2367,23 @@ def forward_purchase_kw(
     bv_risk_tomorrow_percent: float = 0.0,
     bv_risk_day_after_percent: float = 0.0,
     total_risk_percent: float = REST_TOTAL_RISK_DEFAULT,
-    weather_buffer_max_kw: float = REST_WEATHER_BUFFER_DEFAULT_KW,
+    day_production_kwh: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Dauer-Zukauf mit PV-Wetterprognose (Open-Meteo über morgen/übermorgen).
 
-    Die Rest-Regler ändern kw nicht. Sie stecken nur in new_risk_kw.
+    Die vier Rest-Regler ändern kw nicht. Sie stecken nur in new_risk_kw.
 
     Last = Mischung aus 48 Stunden, Wochentag und 7-Tage-Mittel, mal base_load_scale.
     Zukauf = (Last − PV-Gutschrift − Speicher über dem Pufferband) / 24, Tag und Nacht.
-    PV-Gutschrift = (1,0×Rest heute nur am Tag + 0,6×morgen + 0,4×übermorgen) × forecast_trust,
+    Am Tag mit day_production_kwh (Ertrag heute geschätzt aus der Rollenübersicht)
+    ist die PV-Gutschrift genau dieser Tageswert. Sonst: Horizonte-Mischung
+    (1,0×Rest heute nur am Tag + 0,6×morgen + 0,4×übermorgen) × forecast_trust,
     gedeckelt bei der Last. Deckt die Prognose die Last (oder füllt bis Max-SoC), sinkt
     der Soll Richtung 0. today_shortfall_kwh erhöht nur am Tag den Zukauf.
-    Keine Mitternachts-Erholung auf den Morgen-SoC — der gleitende SoC-Soll
-    und der Wetterpuffer gehören nur zum Rest der letzten Tage. Nachts hält der
-    Nachtboden den Abstand zum 35-Prozent-Boden:
+    Liegt der Speicher unter dem SoC vom Tagesbeginn, kommt die fehlende Energie
+    geteilt durch die Stunden bis zur nächsten Tageswende dazu. Die Anzeige fährt
+    diesen Zusatz über die Glättung hoch und wieder runter, ohne auf das Maximum
+    zu springen. Nachts hält der Nachtboden den Abstand zum 35-Prozent-Boden:
     reicht der Puffer für die erwartete Nachtlast nicht, steigt der Zukauf schon
     vorher. PV von morgen deckt das nicht. Einspeisung/Überschuss bleibt Sache
     des Steuerungsalgorithmus.
@@ -2515,8 +2439,14 @@ def forward_purchase_kw(
     today_kwh = 0.0 if today_pv_kwh is None else max(0.0, _f(today_pv_kwh))
     # Heutiger Rest nur am Tag. Nachts zählen nur morgen/übermorgen aus der Wetterprognose.
     shortfall_kwh = max(0.0, _f(today_shortfall_kwh)) if daylight else 0.0
-    pv_blend = forward_blend + (FORWARD_PV_TODAY_W * today_kwh if daylight else 0.0)
-    pv_credit = min(load_kwh, pv_blend * trust)
+    day_prod = None if day_production_kwh is None else max(0.0, _f(day_production_kwh))
+    # Ertrag heute geschätzt (Rollenübersicht) ersetzt am Tag die Horizonte-Gutschrift.
+    if daylight and day_prod is not None:
+        pv_blend = day_prod
+        pv_credit = day_prod
+    else:
+        pv_blend = forward_blend + (FORWARD_PV_TODAY_W * today_kwh if daylight else 0.0)
+        pv_credit = min(load_kwh, pv_blend * trust)
     storage = float(storage_kwh)
     soc = float(soc_percent)
     # Abstand zum Boden bleibt vorzeichenbehaftet. Nur die Entlastung über
@@ -2554,9 +2484,11 @@ def forward_purchase_kw(
         # PV-Gutschrift und der Volllade-Deckel rechnen ihn nicht auf 0.
         if shortfall_kwh > 0.0:
             p_day = min(room_to_max, p_day + shortfall_kwh / HOURS)
-    # Keine Mitternachts-Erholung auf den Morgen-SoC. Der gleitende SoC-Soll
-    # und der Wetterpuffer stecken nur in new_risk_kw (Rest der letzten Tage).
     recovery = 0.0
+    if not pv_fills and room_to_max > 0:
+        recovery = plan_recovery_kw(soc, plan_soc_percent, storage, hours_until_plan)
+        if recovery > 0:
+            p_day = min(room_to_max, p_day + recovery)
     horizon = max(1.0, float(hours_until_sun))
     bridge = night_bridge_kw(
         load_kwh=load_kwh,
@@ -2590,6 +2522,7 @@ def forward_purchase_kw(
     # Der Nachtboden bleibt davon unberührt: PV von morgen hilft der Restnacht nicht.
     pull_down = bool(
         bridge <= 0.0
+        and plan_soc_percent is None
         and (
             (pv_credit + 1e-9 >= load_kwh)
             or (stored_kwh + pv_blend + 1e-9 >= max_kwh)
@@ -2619,10 +2552,10 @@ def forward_purchase_kw(
         "headroom_kwh": round(headroom, 2),
         "min_soc_percent": round(min_soc, 1),
         "hours_until_sun": round(horizon, 2),
-        "short": bool(bridge > 0.02),
-        "extra_kw": 0.0,
+        "short": bool(recovery > 0.02 or bridge > 0.02),
+        "extra_kw": round(recovery, 3),
         "plan_soc_percent": None if plan_soc_percent is None else round(float(plan_soc_percent), 2),
-        "plan_recovery_kw": 0.0,
+        "plan_recovery_kw": round(recovery, 3),
         "night_bridge_kw": round(bridge, 3),
         "night_kwh": None if night_kwh is None else round(max(0.0, _f(night_kwh)), 2),
         "band_factor": round(buffer_band_factor(soc, min_soc), 3),
@@ -2640,7 +2573,7 @@ def forward_purchase_kw(
             safety_bridge,
         ),
         "safety_house_kwh": None if house_kwh is None else round(max(0.0, _f(house_kwh)), 2),
-        # Vorläufig; _forward_for_report setzt new_risk_kw nach der Glättung neu.
+        # Rest der letzten Tage. kw bleibt der ungeregelte empfohlene Zukauf.
         "new_risk_kw": rest_of_recent_days_kw(
             forward_kw=shown,
             soc_percent=soc_percent,
@@ -2651,8 +2584,6 @@ def forward_purchase_kw(
             bv_risk_tomorrow_percent=bv_risk_tomorrow_percent,
             bv_risk_day_after_percent=bv_risk_day_after_percent,
             total_risk_percent=total_risk_percent,
-            pv_credit_kwh=round(applied_credit, 2),
-            weather_buffer_max_kw=weather_buffer_max_kw,
         ),
         "today_pv_kwh": None if today_pv_kwh is None else round(today_kwh, 2),
         "tomorrow_pv_kwh": None if tomorrow_pv_kwh is None else round(pv_tom, 2),
@@ -3174,6 +3105,40 @@ def _forward_for_report(
                 house_kwh = 0.0
     except Exception:
         return {"kw": None, "short": False, "parts": {}, "lock": {}, "days_used": 0}
+    # Ertrag heute geschätzt = Rollenübersicht (assumed_today_kwh), sonst Steuerungs-PV.
+    algo_today = None
+    try:
+        overlay = dashboard_yield_anomaly(algo, cfg, anomaly_latch)
+        if overlay.get("anomaly_zero"):
+            algo_today = 0.0
+    except Exception:
+        pass
+    if algo_today is None:
+        try:
+            from control_algorithm.pv_pattern_estimate import role_overview_yields
+
+            role_pv = role_overview_yields(algo, cfg)
+            raw_assumed = role_pv.get("assumed_today_kwh")
+            if raw_assumed is not None and raw_assumed != "":
+                algo_today = round(max(0.0, float(raw_assumed)), 2)
+        except Exception:
+            algo_today = None
+    if algo_today is None:
+        for raw in (
+            algo.get("pv_yield_today_kwh"),
+            algo.get("pv_effective_today_kwh"),
+            algo.get("morning_pv_forecast_kwh"),
+            (pv_in or {}).get("oms_today_kwh") if isinstance(pv_in, dict) else None,
+            (pv_in or {}).get("today_kwh") if isinstance(pv_in, dict) else None,
+        ):
+            if raw is None or raw == "":
+                continue
+            try:
+                algo_today = round(max(0.0, float(raw)), 2)
+            except (TypeError, ValueError):
+                algo_today = None
+            if algo_today is not None:
+                break
     parts = forward_purchase_kw(
         soc_percent=current_soc,
         storage_kwh=storage_kwh,
@@ -3206,33 +3171,13 @@ def _forward_for_report(
         total_risk_percent=(rest_controls or {}).get(
             "rest_total_risk_percent", REST_TOTAL_RISK_DEFAULT
         ),
-        weather_buffer_max_kw=(rest_controls or {}).get(
-            "rest_weather_buffer_max_kw", REST_WEATHER_BUFFER_DEFAULT_KW
-        ),
+        day_production_kwh=algo_today,
     )
     parts = dict(parts)
     parts["pv_estimate_mode"] = pv_in.get("mode") if isinstance(pv_in, dict) else normalize_pv_estimate_mode(pv_estimate_mode)
     parts["pv_estimate_source"] = pv_in.get("source") if isinstance(pv_in, dict) else None
     parts["pv_estimate_ratio"] = pv_in.get("ratio") if isinstance(pv_in, dict) else None
-    # Ausgewiesene Tagesproduktion = dieselbe Prognose wie die Hauptsteuerung.
-    # Reihenfolge: pv_yield_today_kwh → effektiv → Morgenprognose → OMS-Stunden.
-    # pv_credit_kwh bleibt die interne Horizonte-Gutschrift und ist keine Tagesproduktion.
-    algo_today = None
-    for raw in (
-        algo.get("pv_yield_today_kwh"),
-        algo.get("pv_effective_today_kwh"),
-        algo.get("morning_pv_forecast_kwh"),
-        (pv_in or {}).get("oms_today_kwh") if isinstance(pv_in, dict) else None,
-        (pv_in or {}).get("today_kwh") if isinstance(pv_in, dict) else None,
-    ):
-        if raw is None or raw == "":
-            continue
-        try:
-            algo_today = round(max(0.0, float(raw)), 2)
-        except (TypeError, ValueError):
-            algo_today = None
-        if algo_today is not None:
-            break
+    # Ausgewiesene Tagesproduktion und PV-Gutschrift am Tag = Ertrag heute geschätzt.
     parts["algo_today_kwh"] = algo_today
     parts["day_production_kwh"] = algo_today
     if isinstance(pv_in, dict):
@@ -3261,34 +3206,6 @@ def _forward_for_report(
         parts["smoothed_kw"] = lock.get("smoothed_kw")
         parts["floored"] = lock.get("floored")
         parts["days_used"] = len(bases)
-    # Rest der letzten Tage rechnet mit dem geglätteten Zukauf, nicht dem Rohwert.
-    smoothed_forward = parts.get("kw")
-    if smoothed_forward is not None and current_soc is not None and storage_kwh is not None:
-        parts["new_risk_kw"] = rest_of_recent_days_kw(
-            forward_kw=smoothed_forward,
-            soc_percent=current_soc,
-            storage_kwh=storage_kwh,
-            min_soc_percent=min_soc,
-            load_kwh=parts.get("load_kwh"),
-            soc_setpoint_percent=(rest_controls or {}).get(
-                "rest_soc_setpoint_percent", REST_SOC_SETPOINT_DEFAULT
-            ),
-            bv_risk_tomorrow_percent=(rest_controls or {}).get(
-                "rest_bv_risk_tomorrow_percent", 0.0
-            ),
-            bv_risk_day_after_percent=(rest_controls or {}).get(
-                "rest_bv_risk_day_after_percent", 0.0
-            ),
-            total_risk_percent=(rest_controls or {}).get(
-                "rest_total_risk_percent", REST_TOTAL_RISK_DEFAULT
-            ),
-            pv_credit_kwh=parts.get("pv_credit_kwh"),
-            weather_buffer_max_kw=(rest_controls or {}).get(
-                "rest_weather_buffer_max_kw", REST_WEATHER_BUFFER_DEFAULT_KW
-            ),
-        )
-    else:
-        parts["new_risk_kw"] = None
     return {
         "kw": lock.get("kw"),
         "short": bool(parts.get("short")),
@@ -3863,25 +3780,26 @@ def get_report(base_dir: str) -> Dict[str, Any]:
             if algo_txt is None and isinstance(forward.get("parts"), dict):
                 algo_txt = forward["parts"].get("algo_today_kwh")
             algo_note = (
-                f"Ausgewiesene Tagesproduktion = {algo_txt} kWh (wie Hauptsteuerung pv_yield_today_kwh). "
+                f"PV-Gutschrift am Tag = Ertrag heute geschätzt {algo_txt} kWh "
+                "(Rollenübersicht assumed_today_kwh). "
                 if algo_txt is not None
-                else "Ausgewiesene Tagesproduktion = pv_yield_today_kwh der Hauptsteuerung. "
+                else "PV-Gutschrift am Tag = Ertrag heute geschätzt aus der Rollenübersicht. "
             )
             report["formula"] = (
                 "Empfohlener Zukauf: Last aus den letzten 48 Stunden, dem gleichen Wochentag "
                 "und dem 7-Tage-Mittel, mal base_load_scale. "
                 + algo_note
-                + "Intern für den Zukauf: Horizonte-Gutschrift aus Rest heute plus 0,6×morgen und 0,4×übermorgen, "
-                "mal forecast_trust, gedeckelt bei der Last (nicht die ausgewiesene Tagesproduktion). "
-                "Nachts Last/24 ohne PV. Tags (Last minus interne Mischung "
-                "minus Speicher über dem Pufferband) / 24. "
+                + "Nachts Last/24 ohne PV-Tagesgutschrift (nur Horizont morgen/übermorgen). "
+                "Tags (Last minus Ertrag heute geschätzt minus Speicher über dem Pufferband) / 24. "
                 "Schon erzeugte kWh von heute stecken nicht noch einmal in der Gutschrift. "
                 "Liegt das Ist hinter der Prognose der vergangenen Stunden, erhöht dieser "
                 "Fehlbetrag den Tag-Zukauf und zählt nicht als zusätzliche PV. "
-                "Keine Mitternachts-Erholung auf den Morgen-SoC. Der Rest der letzten Tage "
-                "nutzt den geglätteten Zukauf plus einen linearen Wetterpuffer bis zum "
-                "gleitenden SoC-Soll (schönes Wetter: 0, schlechtes Wetter: bis zum "
-                "einstellbaren Deckel rest_weather_buffer_max_kw, gedeckelt am Soll). "
+                "Der SoC am Tagesbeginn ist der Soll-Prozentsatz. Fällt der Speicher darunter, "
+                "gilt das als Mehrverbrauch. Der Zukauf steigt um die fehlenden Kilowattstunden "
+                "geteilt durch die Stunden bis zur nächsten Tageswende. Die Glättung fährt "
+                "diesen Wert schrittweise hoch und, wenn der Verbrauch wieder normal ist, "
+                "wieder runter, sodass der geplante Prozentwert zur Tageswende erreicht wird. "
+                "Kein Sprung auf den maximalen Netzbezug. "
                 "Nahe am maximalen SoC ist der Tagwert 0. "
                 "Abweichungen unter 0,05 kW bleiben liegen. Ein Zielwert, der zum ersten Mal "
                 "auftaucht, nimmt nur einen Teil der Lücke mit. Liegt derselbe Soll schon an, "
@@ -4082,14 +4000,6 @@ def save_targets(base_dir: str, updates: Dict[str, Any]) -> Dict[str, Any]:
                 raise ValueError("Ungültiges Gesamtrisiko")
             targets["rest_total_risk_percent"] = normalize_rest_total_risk(
                 updates["rest_total_risk_percent"]
-            )
-        if "rest_weather_buffer_max_kw" in updates:
-            try:
-                float(updates["rest_weather_buffer_max_kw"])
-            except (TypeError, ValueError):
-                raise ValueError("Ungültiger Wetterpuffer-Deckel")
-            targets["rest_weather_buffer_max_kw"] = normalize_rest_weather_buffer_max_kw(
-                updates["rest_weather_buffer_max_kw"]
             )
         state["targets"] = targets
         _save_state(path, state)

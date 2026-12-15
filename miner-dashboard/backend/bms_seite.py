@@ -84,6 +84,8 @@ SAMPLE_GAP_SEC = 6
 WRITE_TICK_BUDGET_SEC = 20
 WRITE_TICK_LIMIT_SEC = 40
 RELAUNCH_COOLDOWN_SEC = 90
+# BMS-Register-Snapshot (inkl. sampled_at) ohne Änderung: echter Hänger, nicht Lastschwankung.
+REGISTER_STALE_TICKS = 30
 # Fehlgeschlagenes Elektriker-Lesen: ein späterer Nachzug, nicht jeder Writer-Tick.
 AUTOCAPTURE_RETRY_SEC = 900
 # Rechnung alle 3 s aus dem RAM. Die schnellen Werte bleiben dort und gehen nicht auf die SD-Karte.
@@ -5671,8 +5673,9 @@ def apply_write(
     global _needs_release, _tou_hold_applied, _tou_soc_applied, _release_sent, _release_attempts
     global _release_pause_until, _soc_floor_released, _hold_mode, _force_purchase_charge
     global _purchase_locked, _peak_trim_w
-    from bms_handoff import register_writes_allowed
+    from bms_handoff import ensure_direct_writes_for_bms, register_writes_allowed
 
+    ensure_direct_writes_for_bms(settings)
     if not register_writes_allowed():
         return _write_result(False, "Schreiben aus. Kein zweiter Schreiber, direkter Weg nicht freigegeben.")
     commanded_export = False
@@ -6922,6 +6925,18 @@ def _read_sensor_words(link: _LoggerRead) -> tuple:
 _tick_began = 0.0
 _tick_finished = 0.0
 _relaunch_lock = threading.Lock()
+_REGISTER_UNSEEN = object()
+_last_register_fingerprint: Any = _REGISTER_UNSEEN
+_register_stale_ticks = 0
+_last_recovery_reason = ""
+
+
+def reset_bms_recovery_state() -> None:
+    """Zähler der automatischen BMS-Wiederherstellung zurücksetzen (Tests)."""
+    global _last_register_fingerprint, _register_stale_ticks, _last_recovery_reason
+    _last_register_fingerprint = _REGISTER_UNSEEN
+    _register_stale_ticks = 0
+    _last_recovery_reason = ""
 
 
 def _writer_tick_stalled(now: Optional[float] = None) -> bool:
@@ -6935,6 +6950,126 @@ def _writer_tick_stalled(now: Optional[float] = None) -> bool:
         return False
     clock = time.monotonic() if now is None else float(now)
     return clock - began > WRITE_TICK_LIMIT_SEC
+
+
+def _purchase_hold_for_recovery(settings: Optional[Dict[str, Any]]) -> bool:
+    """Zukauf-Halt: Elektrikerwerte dürfen bei der Wiederherstellung nicht angefasst werden."""
+    data = settings or {}
+    if data.get("manual_off"):
+        return False
+    if data.get("linear_hold") or data.get("planning_hold") or data.get("community_hold") or data.get("exchange_hold"):
+        return True
+    return _purchase_hold_active(data)
+
+
+def _bms_recovery_watch_active(settings: Optional[Dict[str, Any]]) -> bool:
+    """Überwachung nur, wenn BMS schreiben oder Zukauf halten soll."""
+    data = settings or {}
+    if data.get("manual_off"):
+        return False
+    return bool(
+        data.get("real_mode")
+        or data.get("linear_hold")
+        or data.get("planning_hold")
+        or data.get("community_hold")
+        or data.get("exchange_hold")
+        or _flag_on(data.get("linear_zukauf"))
+    )
+
+
+def _bms_register_fingerprint(regs: Optional[Dict[str, Any]] = None) -> Optional[tuple]:
+    """Frischheit des BMS-Registerstands. sampled_at ändert sich bei jedem erfolgreichen Lesen."""
+    data = regs
+    if data is None:
+        with _direct_registers_lock:
+            data = dict(_direct_registers)
+    if not data:
+        return None
+    stamp = data.get("sampled_at")
+    if stamp is None:
+        return None
+    try:
+        return ("t", float(stamp))
+    except (TypeError, ValueError):
+        return None
+
+
+def note_register_hang_check(
+    settings: Optional[Dict[str, Any]],
+    regs: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Echter Hänger: BMS-Register-Snapshot über viele Takte ohne Aktualisierung.
+
+    Lastschwankungen und Soll/Grundverbrauch gegen Register zählen nicht.
+    Liefert den Neustartgrund nach REGISTER_STALE_TICKS unveränderten Takten.
+    """
+    global _last_register_fingerprint, _register_stale_ticks, _last_recovery_reason
+    if not _bms_recovery_watch_active(settings):
+        _last_register_fingerprint = _REGISTER_UNSEEN
+        _register_stale_ticks = 0
+        return None
+    fp = _bms_register_fingerprint(regs)
+    if _last_register_fingerprint is _REGISTER_UNSEEN:
+        if fp is None:
+            return None
+        _last_register_fingerprint = fp
+        _register_stale_ticks = 0
+        return None
+    if fp is not None and fp != _last_register_fingerprint:
+        _last_register_fingerprint = fp
+        _register_stale_ticks = 0
+        return None
+    # Gleicher Stand (oder kurz kein neuer Snapshot nach bekanntem Stand).
+    if fp is None and _last_register_fingerprint is _REGISTER_UNSEEN:
+        return None
+    _register_stale_ticks += 1
+    if _register_stale_ticks < REGISTER_STALE_TICKS:
+        return None
+    reason = f"BMS-Register seit {REGISTER_STALE_TICKS} Takten unverändert"
+    _last_recovery_reason = reason
+    return reason
+
+
+def prepare_bms_recovery(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Vor dem Neustart: Schreibmerker löschen, Elektrikerwerte bei Zukauf-Halt unangetastet.
+
+    Kein Freigabe-Schreiben, kein Zurücksetzen von real_mode / linear_hold / planning_hold.
+    """
+    global _register_stale_ticks, _last_register_fingerprint
+    holding = _purchase_hold_for_recovery(settings)
+    _forget_confirmed()
+    _register_stale_ticks = 0
+    _last_register_fingerprint = _REGISTER_UNSEEN
+    try:
+        base = INVERTERS.get((settings or {}).get("inverter"), INVERTERS[DEFAULT_INVERTER])
+        link = resolve_ha_link(str((settings or {}).get("inverter") or ""), (settings or {}).get("known_entry_ids") or [])
+        item = _control_item(base, link)
+        _drop_hold_confirmed(item)
+    except Exception:
+        pass
+    return {
+        "purchase_hold": holding,
+        "electrician_untouched": True,
+        "real_mode": bool((settings or {}).get("real_mode")),
+        "linear_hold": bool((settings or {}).get("linear_hold")),
+        "planning_hold": bool((settings or {}).get("planning_hold")),
+    }
+
+
+def recover_bms_service(reason: str, settings: Optional[Dict[str, Any]] = None) -> bool:
+    """BMS-Dienst neu laden: hängender Schreibpfad oder eingefrorener Register-Stand.
+
+    Bei aktivem Zukauf-Halt bleiben Elektrikerwerte stehen. Der Prozessstart schreibt
+    den Zukauf-Soll erneut, ohne Freigabe dazwischen.
+    """
+    global _last_recovery_reason
+    data = settings if settings is not None else load_settings()
+    prepared = prepare_bms_recovery(data)
+    _last_recovery_reason = str(reason or "")
+    hold_note = " Zukauf-Halt bleibt, Elektrikerwerte unangetastet." if prepared["purchase_hold"] else ""
+    print(f"bms-recovery: {reason}.{hold_note}", flush=True)
+    _relaunch_app(reason)
+    return True
 
 
 def _relaunch_app(reason: str) -> None:
@@ -6993,50 +7128,73 @@ def _relaunch_app(reason: str) -> None:
     os._exit(75)
 
 
+def _apply_hold_tick(settings: Dict[str, Any], live: Dict[str, Any]) -> Dict[str, Any]:
+    """Sockel, Planung und Linearzukauf setzen den Soll — unabhängig vom Schreib-Gate.
+
+    Die Schreibsperre darf den Linearzukauf im Fenster nicht still verwerfen.
+    Register-Schreiben folgt danach nur bei freigegebenem direktem Weg.
+    """
+    settings = maybe_autocapture_install(settings)
+    settings = apply_soc_gate(settings, live)
+    settings = apply_community_hold(settings)
+    if not settings.get("community_hold"):
+        settings = apply_exchange_hold(settings)
+    # Planung prüft den Grundverbrauchsrechner bei jedem Tick. Ab 0,2 kW
+    # setzt sie target_grid_kw und schaltet real_mode ein, auch wenn beides
+    # vorher aus war. Ausgeschalteter Schalter „keine Netzspitzen“ gibt frei.
+    if not settings.get("community_hold") and not settings.get("exchange_hold"):
+        settings = apply_planning_hold(settings, live)
+    settings = apply_linear_zukauf(settings, live)
+    return settings
+
+
 def _read_loop() -> None:
     global _tick_began, _tick_finished
     while True:
         _tick_began = time.monotonic()
         try:
-            from bms_handoff import ha_must_stay_running, register_writes_allowed, touch_read_heartbeat
+            from bms_handoff import (
+                ensure_direct_writes_for_bms,
+                ha_must_stay_running,
+                register_writes_allowed,
+                touch_read_heartbeat,
+            )
 
             touch_read_heartbeat()
             ha_must_stay_running()
             settings = load_settings()
             _shadow_read_measurements(settings)
-            if not register_writes_allowed():
-                time.sleep(SAMPLE_GAP_SEC)
-                continue
             live = read_live()
             if _sample_is_stale(live):
                 time.sleep(SAMPLE_GAP_SEC)
                 continue
-            settings = maybe_autocapture_install(settings)
-            settings = apply_soc_gate(settings, live)
-            settings = apply_community_hold(settings)
-            if not settings.get("community_hold"):
-                settings = apply_exchange_hold(settings)
-            # Planung prüft den Grundverbrauchsrechner bei jedem Tick. Ab 0,2 kW
-            # setzt sie target_grid_kw und schaltet real_mode ein, auch wenn beides
-            # vorher aus war. Ausgeschalteter Schalter „keine Netzspitzen“ gibt frei.
-            if not settings.get("community_hold") and not settings.get("exchange_hold"):
-                settings = apply_planning_hold(settings, live)
-            settings = apply_linear_zukauf(settings, live)
-            if settings.get("real_mode"):
-                reapply_dauerzukauf_test()
-            # Linearer Zukauf steht nur bei angeschaltetem Schalter in target_grid_kw.
-            target_kw = soll_netzbezug_kw(settings, live, _planning_enabled())
-            plan = simulate(
-                live.get("grid_kw"),
-                live.get("battery_kw"),
-                target_kw,
-                settings["peak_cap_kw"],
-            )
-            item = INVERTERS[settings["inverter"]]
-            write = runner_write(settings, plan, live)
-            text = write.get("write_text") or ""
-            if settings.get("real_mode") or write.get("command_sent") or "Abweichung" in text:
-                _remember(live, plan, write, item["label"])
+            # Holds zuerst: Linearzukauf/Planung setzen den Soll auch dann,
+            # wenn der direkte Schreibweg noch nicht freigegeben war.
+            settings = _apply_hold_tick(settings, live)
+            # Alleiniger BMS-Weg: Cutoff an, HA-/Legacy-Schreiben aus → direct frei.
+            ensure_direct_writes_for_bms(settings)
+            if register_writes_allowed():
+                if settings.get("real_mode"):
+                    reapply_dauerzukauf_test()
+                # Linearer Zukauf steht nur bei angeschaltetem Schalter in target_grid_kw.
+                target_kw = soll_netzbezug_kw(settings, live, _planning_enabled())
+                plan = simulate(
+                    live.get("grid_kw"),
+                    live.get("battery_kw"),
+                    target_kw,
+                    settings["peak_cap_kw"],
+                )
+                item = INVERTERS[settings["inverter"]]
+                write = runner_write(settings, plan, live)
+                text = write.get("write_text") or ""
+                if settings.get("real_mode") or write.get("command_sent") or "Abweichung" in text:
+                    _remember(live, plan, write, item["label"])
+            # Einmal pro Takt: echter Hänger, wenn der Register-Snapshot nicht mehr
+            # aktualisiert wird (nicht Soll/Last-Abweichung). Bei Zukauf-Halt bleiben
+            # Elektrikerwerte unangetastet.
+            hang_reason = note_register_hang_check(settings)
+            if hang_reason:
+                recover_bms_service(hang_reason, settings)
         except Exception:
             pass
         finally:
@@ -7058,13 +7216,19 @@ def _supervise_read_thread() -> None:
 
     Ein lebendiger Thread, der im Logger-Aufruf steckt, schreibt keinen Herzschlag mehr
     und lässt sich nicht einzeln abbrechen. Dann startet das Dashboard neu.
+    Eingefrorene BMS-Register über viele Takte prüft die Schreibschleife selbst.
     """
     while True:
         time.sleep(5)
         alive = _writer_thread is not None and _writer_thread.is_alive()
         if alive and _writer_tick_stalled():
-            _relaunch_app(
-                f"Schreibpfad hängt seit über {int(WRITE_TICK_LIMIT_SEC)} Sekunden"
+            try:
+                settings = load_settings()
+            except Exception:
+                settings = None
+            recover_bms_service(
+                f"Schreibpfad hängt seit über {int(WRITE_TICK_LIMIT_SEC)} Sekunden",
+                settings,
             )
             continue
         if alive:

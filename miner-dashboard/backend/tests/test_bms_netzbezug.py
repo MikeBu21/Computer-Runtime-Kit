@@ -2054,6 +2054,74 @@ class SocImportRampTests(unittest.TestCase):
                 self.assertEqual(held["target_grid_kw"], expected, msg=f"soc={soc}")
                 self.assertNotEqual(held["target_grid_kw"], 0.75, msg=f"soc={soc}")
 
+    def test_soc_22_ramp_overrides_planning_075_and_rest_039(self):
+        """Live 15.12. ~10:15: SoC 22 %, Sockel 15 %, Planung 0,75 / Rest 0,39 → Rampe 2,4 kW."""
+        self.assertEqual(bms_seite.netzbezug_soc_rampe_kw(22, 15, 8000), 2.4)
+        settings = self._settings_sockel(8000, sockel=15, target_kw=0.75)
+        settings["linear_zukauf"] = True
+        settings["linear_hold"] = False
+        settings["planning_hold"] = True
+        settings["real_mode"] = True
+        settings["soc_stop"] = False
+        live = {"soc_percent": 22}
+        with mock.patch.object(bms_seite, "_grundverbrauch_floor_kw", return_value=0.39), mock.patch(
+            "energie_steuerung.load_settings", return_value={"algorithmische_planung": True}
+        ), mock.patch(
+            "grundverbrauch_rechner.recommended_import_kw", return_value=0.393
+        ), mock.patch.object(bms_seite, "save_settings", side_effect=self._remember(settings)):
+            held = bms_seite._apply_hold_tick(settings, live)
+        self.assertTrue(held["linear_hold"])
+        self.assertTrue(held["real_mode"])
+        self.assertEqual(held["target_grid_kw"], 2.4)
+        self.assertNotEqual(held["target_grid_kw"], 0.75)
+        self.assertNotEqual(held["target_grid_kw"], 0.39)
+        self.assertEqual(
+            bms_seite.soll_netzbezug_kw(held, live, planning_on=True),
+            2.4,
+        )
+
+    def test_hold_tick_updates_ramp_even_when_write_gate_was_closed(self):
+        """Früher continue bei register_writes_allowed False: Soll wurde still verworfen.
+
+        Holds laufen jetzt vor dem Gate; ensure öffnet den alleinigen BMS-Weg.
+        """
+        import bms_handoff
+
+        saved_handoff = bms_handoff.STATE_PATH.read_text(encoding="utf-8") if bms_handoff.STATE_PATH.is_file() else None
+        bms_handoff.testing_allow_register_writes(False)
+        try:
+            with bms_handoff._lock:
+                bms_handoff._state.update(
+                    {
+                        "manual_cutoff_confirmed": True,
+                        "ha_register_writes_enabled": False,
+                        "legacy_register_writes_enabled": False,
+                        "direct_register_writes_enabled": False,
+                    }
+                )
+                bms_handoff._persist()
+            self.assertFalse(bms_handoff.register_writes_allowed())
+            settings = self._settings_sockel(8000, sockel=15, target_kw=0.75)
+            settings["linear_zukauf"] = True
+            settings["linear_hold"] = False
+            settings["planning_hold"] = True
+            settings["real_mode"] = True
+            live = {"soc_percent": 22}
+            with mock.patch.object(bms_seite, "_grundverbrauch_floor_kw", return_value=None), mock.patch.object(
+                bms_seite, "save_settings", side_effect=self._remember(settings)
+            ), mock.patch.object(bms_seite, "maybe_autocapture_install", side_effect=lambda s: s):
+                held = bms_seite._apply_hold_tick(settings, live)
+                opened = bms_handoff.ensure_direct_writes_for_bms(held)
+            self.assertTrue(held["linear_hold"])
+            self.assertEqual(held["target_grid_kw"], 2.4)
+            self.assertTrue(opened)
+            self.assertTrue(bms_handoff.register_writes_allowed())
+        finally:
+            bms_handoff.testing_allow_register_writes(False)
+            if saved_handoff is not None:
+                bms_handoff.STATE_PATH.write_text(saved_handoff, encoding="utf-8")
+                bms_handoff._load_disk()
+
 
 class ReleaseLoopAndTrackerTests(unittest.TestCase):
     def tearDown(self):
