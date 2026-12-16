@@ -162,12 +162,43 @@ class SensorDecodeTests(unittest.TestCase):
                 {"name": "Battery SOC", "value": 50, "unit": "%"},
                 {"name": "Battery Power", "value": 0, "unit": "W"},
                 {"name": "Total Grid Power", "value": 0, "unit": "W"},
-                {"name": "Total Load Power", "value": 0, "unit": "W"},
+                {"name": "Total Beispiel", "value": 0, "unit": "W"},
             ]
         }
         bound = direct_flow_tile_binding(sample)
         self.assertEqual(bound["pv"], "1")
         self.assertIn("Microinverter Power", bound["sensors"]["pv"])
+
+    def test_load_ups_and_load_power_come_from_solarman_direct(self) -> None:
+        from miner_flow_data import direct_flow_tile_binding
+
+        words = {
+            0x0283: 1200,
+            0x02BB: 0,
+            0x028D: 800,
+            0x0293: 0,
+        }
+        rows = {row["name"]: row for row in decode_sensors(words)}
+        self.assertEqual(rows["Beispiel"]["value"], 1200)
+        self.assertEqual(rows["Beispiel"]["group"], "UPS")
+        self.assertEqual(rows["Beispiel"]["source"], "Solarman direkt")
+        self.assertEqual(rows["Beispiel"]["value"], 800)
+        self.assertEqual(rows["Beispiel"]["group"], "Load")
+        bound = direct_flow_tile_binding(
+            {
+                "sensors": [
+                    {"name": "PV1 Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                    {"name": "PV2 Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                    {"name": "Battery SOC", "value": 50, "unit": "%", "source": "Solarman direkt"},
+                    {"name": "Battery Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                    {"name": "Total Grid Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                    {"name": "Beispiel", "value": 1200, "unit": "W", "source": "Solarman direkt"},
+                    {"name": "Beispiel", "value": 800, "unit": "W", "source": "Solarman direkt"},
+                ]
+            }
+        )
+        self.assertEqual(bound["haus"], "2")
+        self.assertEqual(bound["sensors"]["haus"], ["Beispiel", "Beispiel"])
 
     def test_every_sensor_keeps_its_value_for_one_minute_then_shows_na(self) -> None:
         from solarman_sensors import clear_sensor_hold, hold_sensor_rows
@@ -201,7 +232,7 @@ class SensorDecodeTests(unittest.TestCase):
                     {"name": "Total Grid Power", "value": "NA", "unit": "W"},
                     {"name": "Battery SOC", "value": 50, "unit": "%"},
                     {"name": "Battery Power", "value": 0, "unit": "W"},
-                    {"name": "Total Load Power", "value": 100, "unit": "W"},
+                    {"name": "Total Beispiel", "value": 100, "unit": "W"},
                 ]
             }
         )

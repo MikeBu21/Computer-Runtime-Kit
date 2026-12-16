@@ -2788,17 +2788,17 @@ class SharedMachineRuleTests(unittest.TestCase):
             result = bms_seite._send_verified(self._settings(), 5, [(0x0068, "Zero Export", 20)], 20)
         connect.assert_not_called()
         self.assertIn("nichts neu geschrieben", result["write_text"])
-        reads = iter([7, 20])
-
-        def fake_read(*_args, **_kwargs):
-            return next(reads)
-
         writes = {"n": 0}
 
         def fake_write(*_args, **_kwargs):
             writes["n"] += 1
 
         bms_seite._confirmed.clear()
+        reads = iter([7, 20, 20])
+
+        def fake_read(*_args, **_kwargs):
+            return next(reads)
+
         with mock.patch("bms_seite.socket.create_connection", return_value=mock.Mock()), mock.patch.object(
             bms_seite, "_serial_for_logger", return_value=5
         ), mock.patch.object(bms_seite, "_write_on_sock", side_effect=fake_write), mock.patch.object(
@@ -2826,13 +2826,18 @@ class SharedMachineRuleTests(unittest.TestCase):
             bms_seite._confirmed[address] = value
             return True, ""
 
+        def final_read(*args, **_kwargs):
+            return int(bms_seite._confirmed.get(int(args[5]), 0))
+
         bms_seite._confirmed.clear()
         rows = [(0x0068, "Zero Export", 20), (0x006C, "Charge", 240), (0x00BF, "Peak", 390)]
         with mock.patch("bms_seite.socket.create_connection", return_value=mock.Mock()), mock.patch.object(
             bms_seite, "_serial_for_logger", return_value=5
         ), mock.patch.object(bms_seite, "_verify_register", side_effect=verify), mock.patch.object(
-            bms_seite.time, "monotonic", side_effect=mono
-        ), mock.patch.object(bms_seite.time, "sleep"):
+            bms_seite, "_read_on_sock", side_effect=final_read
+        ), mock.patch.object(bms_seite.time, "monotonic", side_effect=mono), mock.patch.object(
+            bms_seite.time, "sleep"
+        ):
             result = bms_seite._send_verified(self._settings(), 5, rows, 20)
         self.assertTrue(result["command_sent"])
         self.assertNotIn("Timeout", result["write_text"])
@@ -2864,6 +2869,8 @@ class SharedMachineRuleTests(unittest.TestCase):
             bms_seite, "_serial_for_logger", return_value=5
         ), mock.patch.object(bms_seite, "_verify_register", side_effect=verify), mock.patch.object(
             bms_seite, "_write_on_sock", side_effect=write
+        ), mock.patch.object(
+            bms_seite, "_read_on_sock", return_value=30
         ), mock.patch.object(bms_seite.time, "monotonic", side_effect=mono), mock.patch.object(
             bms_seite.time, "sleep"
         ):
@@ -2873,6 +2880,53 @@ class SharedMachineRuleTests(unittest.TestCase):
         self.assertEqual(restored, [(0x0068, 20)])
         self.assertEqual(bms_seite._confirmed[0x0068], 20)
         self.assertNotIn(0x00BF, bms_seite._confirmed)
+
+    def test_final_pass_rewrites_max_charge_and_grid_charge_after_sequence(self):
+        """Abschluss nach der Folge: 86 A / Netzladen AN werden erkannt und nachgeschrieben."""
+        bms_seite._confirmed.clear()
+        rewritten = []
+
+        def verify(*args, **_kwargs):
+            address, value = int(args[5]), int(args[7])
+            bms_seite._confirmed[address] = value
+            rewritten.append(address)
+            return True, ""
+
+        # Erste Abschlussrunde: Max-Laden/Netzladen wieder auf BMS-Wert. Danach Soll.
+        sequences = {
+            0x0068: [20, 20],
+            0x006C: [86, 240],
+            0x0082: [1, 0],
+        }
+        seen = {}
+
+        def fake_read(*args, **_kwargs):
+            address = int(args[5])
+            index = seen.get(address, 0)
+            seen[address] = index + 1
+            values = sequences.get(address, [0])
+            return values[min(index, len(values) - 1)]
+
+        rows = [
+            (0x0068, "Zero Export", 20),
+            (0x006C, "Battery Max Charging Current", 240),
+            (0x0082, "Battery Grid Charging", 0),
+            (0x00BF, "Peak", 390),
+        ]
+        with mock.patch("bms_seite.socket.create_connection", return_value=mock.Mock()), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ), mock.patch.object(bms_seite, "_verify_register", side_effect=verify), mock.patch.object(
+            bms_seite, "_read_on_sock", side_effect=fake_read
+        ), mock.patch.object(bms_seite.time, "sleep"):
+            result = bms_seite._send_verified(self._settings(), 5, rows, 20)
+        self.assertTrue(result["command_sent"])
+        # Erste Folge + Nachschreib für die beiden verworfenen Elektrikerwerte.
+        self.assertIn(0x006C, rewritten)
+        self.assertIn(0x0082, rewritten)
+        self.assertGreaterEqual(rewritten.count(0x006C), 2)
+        self.assertGreaterEqual(rewritten.count(0x0082), 2)
+        self.assertEqual(bms_seite._confirmed[0x006C], 240)
+        self.assertEqual(bms_seite._confirmed[0x0082], 0)
 
     def test_discarded_frame_is_sent_again(self):
         calls = {"n": 0}

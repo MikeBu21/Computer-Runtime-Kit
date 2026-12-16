@@ -459,7 +459,9 @@ _DIRECT_FLOW_SENSOR_NAMES = (
     "Battery SOC",
     "Battery Power",
     "Total Grid Power",
-    "Total Load Power",
+    "Total Beispiel",
+    "Beispiel",
+    "Beispiel",
 )
 
 
@@ -490,8 +492,9 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
 
     Dieselbe Liste wie GET /api/energie/datenquelle, Feld sensors.
     Batterie- und Netzvorzeichen folgen den Steuerkarten: Batterie ist
-    negierte Watt/1000, Netz ist Watt/1000. PV ist PV1+PV2 plus Microinverter Power, Wohnhaus ist
-    Total Load Power. Home Assistant und der HA-Cache werden nicht gelesen.
+    negierte Watt/1000, Netz ist Watt/1000. PV ist PV1+PV2 plus Microinverter Power.
+    Wohnhaus ist Beispiel + Beispiel (früher über HA), Fallback Total Beispiel.
+    Home Assistant und der HA-Cache werden nicht gelesen.
     """
     if sample is None:
         try:
@@ -542,11 +545,33 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
             pv_kw += float(micro) / 1000.0
         pv_text = None
     grid_w = _direct_sensor_number(by_name.get("Total Grid Power"))
-    load_w = _direct_sensor_number(by_name.get("Total Load Power"))
+    ups_w = _state("Beispiel")
+    load_w = _state("Beispiel")
+    total_load_w = _state("Total Beispiel")
+    haus_sensors: List[str] = []
+    if ups_w == "NA" or load_w == "NA" or total_load_w == "NA":
+        haus_kw = None
+        haus_text = "NA"
+    elif isinstance(ups_w, (int, float)) or isinstance(load_w, (int, float)):
+        haus_w = 0.0
+        if isinstance(ups_w, (int, float)):
+            haus_w += float(ups_w)
+            haus_sensors.append("Beispiel")
+        if isinstance(load_w, (int, float)):
+            haus_w += float(load_w)
+            haus_sensors.append("Beispiel")
+        haus_kw = haus_w / 1000.0
+        haus_text = None
+    elif isinstance(total_load_w, (int, float)):
+        haus_kw = float(total_load_w) / 1000.0
+        haus_sensors = ["Total Beispiel"]
+        haus_text = None
+    else:
+        haus_kw = None
+        haus_text = None
     soc = _direct_sensor_number(by_name.get("Battery SOC"))
     battery_w = _direct_sensor_number(by_name.get("Battery Power"))
     grid_kw = None if grid_w is None else grid_w / 1000.0
-    haus_kw = None if load_w is None else load_w / 1000.0
     # Steuerkarte Batterie: negierte Watt/1000. Die Kachel zeigte bisher
     # denselben HA-Wert (relativ zum Register bereits negiert).
     battery_kw = None if battery_w is None else -battery_w / 1000.0
@@ -564,7 +589,7 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
         "source": source,
         "pv": pv_text or _format_direct_kw(pv_kw),
         "grid": "NA" if _state("Total Grid Power") == "NA" else _format_direct_kw(grid_kw),
-        "haus": "NA" if _state("Total Load Power") == "NA" else _format_direct_kw(haus_kw),
+        "haus": haus_text or _format_direct_kw(haus_kw),
         "battery_soc": "NA" if _state("Battery SOC") == "NA" else (None if soc is None else _format_soc(soc)),
         "battery_power_kw": None if battery_kw is None else round(battery_kw, 3),
         "battery_mode": battery_mode,
@@ -574,7 +599,7 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
             "battery_soc": "Battery SOC",
             "battery_power": "Battery Power",
             "grid": "Total Grid Power",
-            "haus": "Total Load Power",
+            "haus": haus_sensors or ["Total Beispiel"],
         },
     }
 
@@ -592,7 +617,7 @@ def direct_role_numbers(sample: Optional[Dict[str, Any]] = None) -> Optional[Dic
     """Dieselben vier Direktwerte wie die Stromfluss-Kacheln, in kW bzw. Prozent.
 
     Erzeugung ist PV1+PV2 plus Microinverter Power, Netz ist Total Grid Power, Verbraucher ist
-    Total Load Power, Speicher ist die Batterieleistung mit dem Kachelvorzeichen.
+    Total Beispiel, Speicher ist die Batterieleistung mit dem Kachelvorzeichen.
     Ein gewählter Name, der wie eine Home-Assistant-Entität gespeichert ist,
     wird hier nicht im HA-Snapshot gesucht.
     """

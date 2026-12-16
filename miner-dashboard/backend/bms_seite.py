@@ -3600,7 +3600,7 @@ def _choose_import_mode(
 
 
 def _configured_house_kw() -> Optional[float]:
-    """Hauslast: Total Load Power der direkten Lesung, sonst die Verbrauchersumme."""
+    """Hauslast: Total Beispiel der direkten Lesung, sonst die Verbrauchersumme."""
     try:
         from bms_handoff import direct_is_fresh, last_direct
         from miner_flow_data import direct_role_numbers
@@ -5004,6 +5004,20 @@ WRITE_ATTEMPTS = 3
 # in einer langen Schreibfolge steht danach wieder der alte Wert (100 statt 15).
 SOC_STABLE_READS = 3
 SOC_STABLE_GAP_SEC = 0.6
+# Dieselben frühen Elektrikerregister: ein Treffer mitten in der Folge reicht nicht.
+# Spätere Schreibvorgänge setzen Max-Laden und Netzladen wieder auf den BMS-Wert
+# (gesehen: 86 A statt 240 A, Netzladen AN statt AUS). Abschluss erst nach dem letzten Schreiben.
+_FINAL_PASS_REGS = frozenset(
+    {
+        0x0068,  # Zero Export
+        REG_MAX_CHARGE,  # 0x006C Max A Laden
+        REG_MAX_DISCHARGE,  # 0x006D Max A Entladen
+        0x0080,  # Netzladestrom
+        0x0082,  # Netzladen
+        0x008F,  # Max. Verkaufsleistung
+        REG_SOLAR_SELL,  # 0x0091
+    }
+)
 _confirmed: Dict[int, int] = {}
 _confirmed_at = 0.0
 # Nach einem fehlgeschlagenen Rücklesen von 0x006D nur ein Nachschreibversuch, nicht jeder Takt.
@@ -5113,6 +5127,11 @@ def _program_soc_register(address: int) -> bool:
     return REG_PROGRAM_SOC <= int(address) < REG_PROGRAM_SOC + PROGRAM_SLOTS
 
 
+def _final_pass_register(address: int) -> bool:
+    """True für Register, die erst nach der ganzen Schreibfolge als bestätigt gelten."""
+    return _program_soc_register(address) or int(address) in _FINAL_PASS_REGS
+
+
 def _read_settled(
     sock: socket.socket,
     host: str,
@@ -5175,7 +5194,7 @@ def _verify_register(
     return False, diff
 
 
-def _reread_program_soc(
+def _reread_pass_rows(
     sock: socket.socket,
     host: str,
     port: int,
@@ -5184,9 +5203,10 @@ def _reread_program_soc(
     rows: List[tuple],
     solarman: bool,
 ) -> List[str]:
-    """Nach der ganzen Schreibfolge die Programm-Sock% noch einmal lesen.
+    """Nach der ganzen Schreibfolge kritische Register noch einmal lesen.
 
-    Was dazwischen verworfen wurde, ist nicht bestätigt und wird neu geschrieben.
+    Was dazwischen verworfen wurde (Sock%, Max-Laden, Netzladen, …), ist nicht
+    bestätigt und wird neu geschrieben. Ein Treffer mitten in der Folge zählt nicht.
     """
     missed: List[str] = []
     for address, name, value in rows:
@@ -5203,6 +5223,47 @@ def _reread_program_soc(
         else:
             _confirmed[int(address)] = actual
     return missed
+
+
+def _reread_program_soc(
+    sock: socket.socket,
+    host: str,
+    port: int,
+    unit: int,
+    serial: int,
+    rows: List[tuple],
+    solarman: bool,
+) -> List[str]:
+    """Alias: Abschluss-Lesen für Programm-Sock% (und kompatible Aufrufer)."""
+    return _reread_pass_rows(sock, host, port, unit, serial, rows, solarman)
+
+
+def _rewrite_fallen_rows(
+    sock: socket.socket,
+    host: str,
+    port: int,
+    unit: int,
+    serial: int,
+    rows: List[tuple],
+    solarman: bool,
+    done: List[str],
+    missed: List[str],
+) -> None:
+    """Abweichende Abschluss-Register erneut schreiben und danach noch einmal lesen."""
+    for address, name, value in rows:
+        if _confirmed.get(int(address)) == _u16(value):
+            continue
+        ok, diff = _verify_register(
+            sock, host, int(port), int(unit), serial, int(address), name, int(value), solarman
+        )
+        if ok:
+            done.append(_phrase(address, name, value))
+        else:
+            missed.append(diff or _phrase(address, name, value))
+    if missed:
+        return
+    time.sleep(SOC_STABLE_GAP_SEC)
+    missed.extend(_reread_pass_rows(sock, host, int(port), int(unit), serial, rows, solarman))
 
 
 def _gate_max_discharge(
@@ -5319,39 +5380,27 @@ def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], r
             )
             missed.append("Schreibpfad-Timeout, angefangene Register zurückgesetzt")
             done = []
-        soc_rows = [row for row in prepared if _program_soc_register(row[0])]
-        if soc_rows and not missed and not aborted:
+        # Abschluss erst nach dem letzten Schreiben: Sock% und kritische Elektrikerwerte
+        # (Max-Laden, Netzladen, …). Ein ok mitten in der Folge zählt nicht als fertig.
+        final_rows = [row for row in prepared if _final_pass_register(row[0])]
+        if final_rows and not missed and not aborted:
             time.sleep(SOC_STABLE_GAP_SEC)
-            fallen = _reread_program_soc(
-                sock, host, int(port), int(unit), block_serial, soc_rows, solarman
+            fallen = _reread_pass_rows(
+                sock, host, int(port), int(unit), block_serial, final_rows, solarman
             )
             if fallen:
-                # Kurze zweite Folge nur für die Sock%, die der erste Durchgang verloren hat.
-                for address, name, value in soc_rows:
-                    if _confirmed.get(int(address)) == _u16(value):
-                        continue
-                    ok, diff = _verify_register(
-                        sock,
-                        host,
-                        int(port),
-                        int(unit),
-                        block_serial,
-                        int(address),
-                        name,
-                        int(value),
-                        solarman,
-                    )
-                    if ok:
-                        done.append(_phrase(address, name, value))
-                    else:
-                        missed.append(diff or _phrase(address, name, value))
-                if not missed:
-                    time.sleep(SOC_STABLE_GAP_SEC)
-                    missed.extend(
-                        _reread_program_soc(
-                            sock, host, int(port), int(unit), block_serial, soc_rows, solarman
-                        )
-                    )
+                # Kurze zweite Folge nur für Register, die der erste Durchgang verloren hat.
+                _rewrite_fallen_rows(
+                    sock,
+                    host,
+                    int(port),
+                    int(unit),
+                    block_serial,
+                    final_rows,
+                    solarman,
+                    done,
+                    missed,
+                )
     finally:
         try:
             sock.close()
@@ -7320,6 +7369,7 @@ def _format_status_map(values: Dict[int, int]) -> Dict[str, Any]:
         "peak_w": str(values[0x00BF]),
         "grid_charge": _on_off_label(values[0x0082]),
         "grid_charge_a": str(values[0x0080]),
+        "max_charge_a": str(values[0x006C]),
         "max_discharge_a": str(values[0x006D]),
         "program_soc": str(values[0x00AA]),
         "program_charging": _program_charge_label(values[0x00B0]),
@@ -7376,6 +7426,7 @@ def _read_register_state_ha(settings: Dict[str, Any]) -> Dict[str, Any]:
         "peak_w": read_ha_entity_state(f"number.{prefix}_grid_peak_shaving"),
         "grid_charge": read_ha_entity_state(f"switch.{prefix}_battery_grid_charging"),
         "grid_charge_a": read_ha_entity_state(f"number.{prefix}_battery_grid_charging_current"),
+        "max_charge_a": read_ha_entity_state(f"number.{prefix}_battery_max_charging_current"),
         "max_discharge_a": read_ha_entity_state(f"number.{prefix}_battery_max_discharging_current"),
         "program_soc": read_ha_entity_state(f"number.{prefix}_program_5_soc"),
         "program_charging": read_ha_entity_state(f"select.{prefix}_program_5_charging"),

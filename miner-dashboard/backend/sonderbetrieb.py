@@ -704,7 +704,12 @@ def _blank_register(raw: Any) -> bool:
 
 def electrician_targets(settings: Dict[str, Any]) -> Dict[str, int]:
     """Elektriker-Stand, der bei ausgeschaltetem Schreiben im Wechselrichter stehen muss."""
-    from bms_seite import _idle_grid_w, _install_solar_sell, _install_value
+    from bms_seite import (
+        _idle_grid_w,
+        _install_grid_charge,
+        _install_solar_sell,
+        _install_value,
+    )
 
     powers = settings.get("program_power") or []
     charges = settings.get("program_charging") or []
@@ -720,18 +725,28 @@ def electrician_targets(settings: Dict[str, Any]) -> Dict[str, int]:
         "zero_export_w": int(_idle_grid_w(settings)),
         "solar_sell": int(_install_solar_sell(settings)),
         "max_export_w": int(_install_value(settings, "install_max_sell_w")),
+        "max_charge_a": int(_install_value(settings, "install_max_charge_a")),
+        "grid_charge": int(_install_grid_charge(settings)),
         "program5_power": power5,
         "program5_charge": charge5,
     }
 
 
 def electrician_registers_differ(settings: Dict[str, Any], registers: Any) -> bool:
-    """real_mode aus und Zero Export, Solar Sell, Einspeisegrenze oder Programm 5 weichen ab."""
+    """real_mode aus und kritische Elektrikerwerte weichen ab (inkl. Max-Laden, Netzladen)."""
     if not settings or settings.get("real_mode"):
         return False
     if not isinstance(registers, dict):
         return False
-    needed = ("zero_export_w", "solar_sell", "max_export_w", "program_power", "program_charging")
+    needed = (
+        "zero_export_w",
+        "solar_sell",
+        "max_export_w",
+        "max_charge_a",
+        "grid_charge",
+        "program_power",
+        "program_charging",
+    )
     if any(_blank_register(registers.get(key)) for key in needed):
         return False
     targets = electrician_targets(settings)
@@ -739,16 +754,21 @@ def electrician_registers_differ(settings: Dict[str, Any], registers: Any) -> bo
         zero = int(round(float(str(registers["zero_export_w"]).replace(",", "."))))
         export = int(round(float(str(registers["max_export_w"]).replace(",", "."))))
         power = int(round(float(str(registers["program_power"]).replace(",", "."))))
+        max_charge = int(round(float(str(registers["max_charge_a"]).replace(",", "."))))
     except (TypeError, ValueError):
         return False
     sell = str(registers["solar_sell"]).strip().lower()
     sell_on = sell in {"1", "on", "an", "ein"}
+    grid = str(registers["grid_charge"]).strip().lower()
+    grid_on = grid in {"1", "on", "an", "ein"}
     charge = str(registers["program_charging"]).strip().lower()
     charge_grid = charge == "grid" or charge.startswith("grid") or charge == "1"
     return (
         zero != targets["zero_export_w"]
         or sell_on != (targets["solar_sell"] == 1)
         or export != targets["max_export_w"]
+        or max_charge != targets["max_charge_a"]
+        or grid_on != (targets["grid_charge"] == 1)
         or power != targets["program5_power"]
         or charge_grid != bool(int(targets["program5_charge"]) & 1)
     )
@@ -757,8 +777,9 @@ def electrician_registers_differ(settings: Dict[str, Any], registers: Any) -> bo
 def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None) -> Dict[str, Any]:
     """Einmal beim Ausschalten prüfen. Danach bleiben manuelle Befehle unangetastet.
 
-    Passen Zero Export, Solar Sell, Einspeisegrenze und Programm 5, wird nichts
-    geschrieben. Weichen sie ab, ein Schreibvorgang mit Verifikation, dann Stopp.
+    Passen die kritischen Elektrikerwerte inkl. Max-Laden und Netzladen, wird nichts
+    geschrieben. Weichen sie ab, ein Schreibvorgang mit Abschluss-Verifikation.
+    Erst nach erfolgreichem Schreiben (oder wenn nichts nötig war) gilt die Freigabe als erledigt.
     """
     if not settings or settings.get("real_mode"):
         if isinstance(settings, dict):
@@ -770,20 +791,29 @@ def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None)
         from bms_seite import read_register_state
 
         registers = read_register_state()
-    needed = ("zero_export_w", "solar_sell", "max_export_w", "program_power", "program_charging")
+    needed = (
+        "zero_export_w",
+        "solar_sell",
+        "max_export_w",
+        "max_charge_a",
+        "grid_charge",
+        "program_power",
+        "program_charging",
+    )
     if not isinstance(registers, dict) or any(_blank_register(registers.get(key)) for key in needed):
         return {"ok": True, "wrote": False, "message": ""}
     from bms_seite import save_settings
 
-    settings["electrician_restore_done"] = True
-    save_settings({"electrician_restore_done": True})
     if not electrician_registers_differ(settings, registers):
+        settings["electrician_restore_done"] = True
+        save_settings({"electrician_restore_done": True})
         return {"ok": True, "wrote": False, "message": ""}
     from bms_seite import (
         DEFAULT_INVERTER,
         INVERTERS,
         _clear_release_pending,
         _control_item,
+        _forget_confirmed,
         _idle_grid_w,
         _release_writes,
         _send_verified,
@@ -798,6 +828,7 @@ def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None)
     serial = int(link.get("serial") or 0) if isinstance(link, dict) else 0
     if not host or not writes:
         return {"ok": False, "wrote": False, "message": "Elektrikerwerte nicht geschrieben."}
+    _forget_confirmed()
     result = _send_verified(settings, serial, writes, _idle_grid_w(settings))
     if result.get("command_sent"):
         import bms_seite as bms
@@ -805,6 +836,8 @@ def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None)
         bms._needs_release = False
         bms._release_sent = True
         _clear_release_pending(settings)
+        settings["electrician_restore_done"] = True
+        save_settings({"electrician_restore_done": True})
     return {
         "ok": bool(result.get("command_sent")),
         "wrote": True,

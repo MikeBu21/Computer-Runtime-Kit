@@ -25,9 +25,13 @@ SENSOR_SPANS: Tuple[Tuple[int, int], ...] = (
     (0x0202, 0x022E - 0x0202 + 1),
     (0x024A, 0x024F - 0x024A + 1),
     (0x0256, 0x027C - 0x0256 + 1),
-    (0x0284, 0x028D - 0x0284 + 1),
+    # UPS-Last 0x0280–0x0283, danach Load 0x0284–0x028D (wie Deye-P3).
+    (0x0280, 0x028D - 0x0280 + 1),
+    # High-Words für 32-Bit-Last (Beispiel / Beispiel).
+    (0x0290, 0x0293 - 0x0290 + 1),
     (0x0295, 0x029F - 0x0295 + 1),
     (0x02A0, 0x02A7 - 0x02A0 + 1),
+    (0x02B8, 0x02BB - 0x02B8 + 1),
 )
 
 # Anschluss Generator / Smart Load / Mikroinverter, Register wie im Deye-P3-Profil.
@@ -42,6 +46,17 @@ _PORT_SENSORS: Tuple[Tuple[str, str, float, bool, Tuple[int, ...]], ...] = (
     ("L2 Power", "W", 1.0, True, (0x0299, 0x029D)),
     ("L3 Power", "W", 1.0, True, (0x029A, 0x029E)),
     ("Power", "W", 1.0, True, (0x029B, 0x029F)),
+)
+
+# UPS-Bauer / Loadbauer: dieselben Register wie in deye_p3.yaml (nicht Upload-Gruppe,
+# sonst filtert die Stromfluss-Sensorliste sie heraus). Load L1–L3 kommen schon
+# aus dem Profil; hier nur die Summen, die bisher nur über Home Assistant kamen.
+_LOAD_SENSORS: Tuple[Tuple[str, str, str, bool, Tuple[int, ...]], ...] = (
+    ("Load UPS L1 Power", "UPS", "W", True, (0x0280, 0x02B8)),
+    ("Load UPS L2 Power", "UPS", "W", True, (0x0281, 0x02B9)),
+    ("Load UPS L3 Power", "UPS", "W", True, (0x0282, 0x02BA)),
+    ("Beispiel", "UPS", "W", True, (0x0283, 0x02BB)),
+    ("Beispiel", "Load", "W", True, (0x028D, 0x0293)),
 )
 
 SOURCE = "Solarman direkt"
@@ -154,6 +169,27 @@ def _port_rows(words: Dict[int, int]) -> List[Dict[str, Any]]:
     return rows
 
 
+def _load_rows(words: Dict[int, int]) -> List[Dict[str, Any]]:
+    """UPS-Last und Loadbauer (Beispiel) wie im Deye-P3-Profil."""
+    rows: List[Dict[str, Any]] = []
+    for name, group, unit, signed, registers in _LOAD_SENSORS:
+        # High-Word optional: fehlt es, reicht das Low-Word (wie Total Beispiel).
+        raw = _join(words, registers, signed=signed)
+        if raw is None and len(registers) > 1:
+            raw = _join(words, registers[:1], signed=signed)
+        value = None if raw is None else _number(float(raw))
+        rows.append(
+            {
+                "name": name,
+                "group": group,
+                "value": value,
+                "unit": unit,
+                "source": SOURCE,
+            }
+        )
+    return rows
+
+
 def clear_sensor_hold() -> None:
     _HOLD.clear()
 
@@ -240,4 +276,5 @@ def decode_sensors(words: Dict[int, int]) -> List[Dict[str, Any]]:
             }
         )
     rows.extend(_port_rows(words))
+    rows.extend(_load_rows(words))
     return rows

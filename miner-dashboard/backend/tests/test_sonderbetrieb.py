@@ -191,6 +191,8 @@ class SonderbetriebTests(unittest.TestCase):
             "zero_export_w": "20",
             "solar_sell": "on",
             "max_export_w": "13180",
+            "max_charge_a": "240",
+            "grid_charge": "off",
             "program_power": "12000",
             "program_charging": "Grid",
         }
@@ -215,12 +217,15 @@ class SonderbetriebTests(unittest.TestCase):
             "resolve_ha_link",
             return_value={"model": "SUN-12K-SG04LP3", "serial": 7, "lookup": "sg04lp3"},
         ), mock.patch.object(
+            bms_seite, "_forget_confirmed"
+        ) as forget, mock.patch.object(
             bms_seite, "_send_verified", return_value={"command_sent": True, "write_text": "ok"}
         ) as send:
             result = sonderbetrieb.restore_electrician_if_idle(settings, stale)
             again = sonderbetrieb.restore_electrician_if_idle(settings, stale)
         self.assertTrue(result["wrote"])
         self.assertTrue(result["ok"])
+        forget.assert_called_once()
         by_name = {name: value for _addr, name, value in result["writes"]}
         self.assertEqual(by_name["Zero Export power"], 20)
         self.assertEqual(by_name["Solar Sell"], 1)
@@ -230,6 +235,41 @@ class SonderbetriebTests(unittest.TestCase):
         send.assert_called_once()
         self.assertFalse(again["wrote"])
 
+    def test_max_charge_or_grid_charge_drift_triggers_restore(self):
+        settings = self._electrician_settings()
+        stale = self._matching_registers(max_charge_a="86", grid_charge="on")
+        with mock.patch.object(bms_seite, "save_settings", return_value={}), mock.patch.object(
+            bms_seite,
+            "resolve_ha_link",
+            return_value={"model": "SUN-12K-SG04LP3", "serial": 7, "lookup": "sg04lp3"},
+        ), mock.patch.object(bms_seite, "_forget_confirmed"), mock.patch.object(
+            bms_seite, "_send_verified", return_value={"command_sent": True, "write_text": "ok"}
+        ) as send:
+            result = sonderbetrieb.restore_electrician_if_idle(settings, stale)
+        self.assertTrue(result["wrote"])
+        by_addr = {addr: value for addr, _name, value in result["writes"]}
+        self.assertEqual(by_addr[0x006C], 240)
+        self.assertEqual(by_addr[0x0082], 0)
+        send.assert_called_once()
+
+    def test_failed_restore_does_not_mark_done(self):
+        settings = self._electrician_settings()
+        stale = self._matching_registers(max_charge_a="86", grid_charge="on")
+        with mock.patch.object(bms_seite, "save_settings", return_value={}) as save, mock.patch.object(
+            bms_seite,
+            "resolve_ha_link",
+            return_value={"model": "SUN-12K-SG04LP3", "serial": 7, "lookup": "sg04lp3"},
+        ), mock.patch.object(bms_seite, "_forget_confirmed"), mock.patch.object(
+            bms_seite,
+            "_send_verified",
+            return_value={"command_sent": False, "write_text": "Abweichung"},
+        ):
+            result = sonderbetrieb.restore_electrician_if_idle(settings, stale)
+        self.assertTrue(result["wrote"])
+        self.assertFalse(result["ok"])
+        self.assertFalse(settings.get("electrician_restore_done"))
+        save.assert_not_called()
+
     def test_manual_command_after_restore_is_left_alone(self):
         settings = self._electrician_settings()
         stale = self._matching_registers(solar_sell="off", max_export_w="0", program_power="0")
@@ -238,7 +278,7 @@ class SonderbetriebTests(unittest.TestCase):
             bms_seite,
             "resolve_ha_link",
             return_value={"model": "SUN-12K-SG04LP3", "serial": 7, "lookup": "sg04lp3"},
-        ), mock.patch.object(
+        ), mock.patch.object(bms_seite, "_forget_confirmed"), mock.patch.object(
             bms_seite, "_send_verified", return_value={"command_sent": True, "write_text": "ok"}
         ) as send:
             sonderbetrieb.restore_electrician_if_idle(settings, stale)

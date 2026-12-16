@@ -531,14 +531,101 @@ def parse_json_to_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 
+# Alte HA-Entity-IDs → Solarman-Direktnamen (gleiche Messwerte, ohne Home Assistant).
+_DIRECT_SENSOR_ALIASES = {
+    "sensor.192_168_1_176_load_ups_power": "Beispiel",
+    "sensor.192_168_1_176_load_ups_l1_power": "Load UPS L1 Power",
+    "sensor.192_168_1_176_load_ups_l2_power": "Load UPS L2 Power",
+    "sensor.192_168_1_176_load_ups_l3_power": "Load UPS L3 Power",
+    "sensor.inverter_2_load_power": "Beispiel",
+    "sensor.inverter_2_load_l1_power": "Load L1 Power",
+    "sensor.inverter_2_load_l2_power": "Load L2 Power",
+    "sensor.inverter_2_load_l3_power": "Load L3 Power",
+    "Beispiel": "Microinverter Power",
+    "sensor.192_168_1_176_microinverter_power": "Microinverter Power",
+    "sensor.192_168_1_176_total_load_power": "Total Beispiel",
+}
+
+
+def _looks_like_ha_entity(entity_id: str) -> bool:
+    text = str(entity_id or "").strip()
+    return "." in text and text.split(".", 1)[0].islower()
+
+
+def _direct_sensor_name_for(entity_id: str) -> Optional[str]:
+    raw_id = str(entity_id or "").strip()
+    if not raw_id:
+        return None
+    alias = _DIRECT_SENSOR_ALIASES.get(raw_id.casefold())
+    if alias:
+        return alias
+    if not _looks_like_ha_entity(raw_id):
+        return raw_id
+    return None
+
+
+def _direct_sensor_raw(name: str) -> Optional[float]:
+    """Rohwert eines Solarman-Direktsensors (Watt/%), oder None."""
+    needle = str(name or "").strip()
+    if not needle:
+        return None
+    try:
+        from bms_handoff import direct_is_fresh, last_direct
+    except Exception:
+        return None
+    sample = last_direct()
+    if not isinstance(sample, dict) or not direct_is_fresh(sample):
+        return None
+    for row in sample.get("sensors") or []:
+        if not isinstance(row, dict) or str(row.get("name") or "") != needle:
+            continue
+        value = row.get("value")
+        if value in (None, "", "NA"):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _resolve_mapped_sensor_value(
+    entity_id: str,
+    *,
+    value_type: str,
+    snapshot: Dict[str, Any],
+    ha_parser,
+) -> Optional[float]:
+    """Direktsensor zuerst (Name oder HA-Alias), sonst Home-Assistant-Entity."""
+    raw_id = str(entity_id or "").strip()
+    if not raw_id:
+        return None
+    direct_name = _direct_sensor_name_for(raw_id)
+    if direct_name:
+        raw = _direct_sensor_raw(direct_name)
+        if raw is not None:
+            if value_type == "percent":
+                return float(raw)
+            return float(raw) / 1000.0
+    if not snapshot or not _looks_like_ha_entity(raw_id):
+        return None
+    from energy_monitor.ha_live_reader import _find_entity
+
+    entity = _find_entity(snapshot, raw_id)
+    return ha_parser(entity)
+
+
 def compute_field_value(
     entry: Dict[str, Any],
     meta: Dict[str, Any],
     snapshot: Dict[str, Any],
 ) -> Optional[float]:
-    """Summiert alle zugeordneten Sensoren mit +/- Vorzeichen."""
+    """Summiert alle zugeordneten Sensoren mit +/- Vorzeichen.
+
+    Solarman-Direktnamen (z. B. Beispiel, Beispiel) und bekannte
+    HA-Aliase werden aus der direkten Lesung gelesen — Home Assistant nicht nötig.
+    """
     from energy_monitor.ha_live_reader import (
-        _find_entity,
         parse_entity_percent,
         parse_entity_power_kw,
     )
@@ -560,9 +647,10 @@ def compute_field_value(
     value_by_entity: Dict[str, Optional[float]] = {}
     ordered: List[Dict[str, str]] = []
     for sensor in sensors:
-        entity = _find_entity(snapshot, sensor["entity_id"])
-        val = parser(entity)
         entity_id = sensor["entity_id"]
+        val = _resolve_mapped_sensor_value(
+            entity_id, value_type=value_type, snapshot=snapshot, ha_parser=parser
+        )
         ordered.append({"entity_id": entity_id, "sign": sensor.get("sign") or "+"})
         if val is not None:
             value_by_entity[entity_id] = float(val)
@@ -578,7 +666,6 @@ def compute_field_value(
 def live_values_for_mapping(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Aktuelle Live-Werte für die Zuordnungs-UI."""
     from energy_monitor.ha_live_reader import (
-        _find_entity,
         load_snapshot,
         parse_entity_percent,
         parse_entity_power_kw,
@@ -604,8 +691,12 @@ def live_values_for_mapping(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, A
 
         sensor_details: List[Dict[str, Any]] = []
         for sensor in sensors:
-            entity = _find_entity(snapshot, sensor["entity_id"]) if snapshot else None
-            val = parser(entity) if entity else None
+            val = _resolve_mapped_sensor_value(
+                sensor["entity_id"],
+                value_type=str(meta.get("value_type") or "power_kw"),
+                snapshot=snapshot or {},
+                ha_parser=parser,
+            )
             sensor_details.append(
                 {
                     "entity_id": sensor["entity_id"],
@@ -615,9 +706,9 @@ def live_values_for_mapping(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, A
             )
 
         live_value = None
-        if snapshot and entry.get("enabled") and sensors:
+        if entry.get("enabled") and sensors:
             try:
-                live_value = compute_field_value(entry, meta, snapshot)
+                live_value = compute_field_value(entry, meta, snapshot or {})
             except Exception:
                 live_value = None
 
