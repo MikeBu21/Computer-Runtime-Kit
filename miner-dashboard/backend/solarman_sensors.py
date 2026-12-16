@@ -27,7 +27,7 @@ SENSOR_SPANS: Tuple[Tuple[int, int], ...] = (
     (0x0256, 0x027C - 0x0256 + 1),
     # UPS-Last 0x0280–0x0283, danach Load 0x0284–0x028D (wie Deye-P3).
     (0x0280, 0x028D - 0x0280 + 1),
-    # High-Words für 32-Bit-Last (Beispiel / Beispiel).
+    # High-Words für 32-Bit-Last (Load Power / Beispiel).
     (0x0290, 0x0293 - 0x0290 + 1),
     (0x0295, 0x029F - 0x0295 + 1),
     (0x02A0, 0x02A7 - 0x02A0 + 1),
@@ -56,12 +56,80 @@ _LOAD_SENSORS: Tuple[Tuple[str, str, str, bool, Tuple[int, ...]], ...] = (
     ("Load UPS L2 Power", "UPS", "W", True, (0x0281, 0x02B9)),
     ("Load UPS L3 Power", "UPS", "W", True, (0x0282, 0x02BA)),
     ("Beispiel", "UPS", "W", True, (0x0283, 0x02BB)),
-    ("Beispiel", "Load", "W", True, (0x028D, 0x0293)),
+    ("Load Power", "Load", "W", True, (0x028D, 0x0293)),
 )
 
 SOURCE = "Solarman direkt"
 SENSOR_HOLD_SEC = 60.0
 _HOLD: Dict[str, Tuple[float, Any]] = {}
+
+# Im Stromfluss-Dialog oben halten — sonst liegen die Gesamtlasten am Listenende
+# hinter Dutzenden Profilsensoren und wirken „fehlend“.
+_FLOW_PICKER_PRIORITY: Tuple[str, ...] = (
+    "Beispiel",
+    "Load Power",
+    "Total Load Power",
+    "Load UPS L1 Power",
+    "Load UPS L2 Power",
+    "Load UPS L3 Power",
+)
+# Upload-Gruppe wird sonst komplett versteckt; diese Last-Gesamtwerte bleiben sichtbar.
+_FLOW_PICKER_KEEP_UPLOAD: Tuple[str, ...] = (
+    "Total Load Power",
+    "Load Power",
+    "Beispiel",
+)
+
+
+def flow_picker_sensor_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sensorliste für den Zuordnungs-Dialog (ohne Update-/Upload-Ballast).
+
+    Beispiel und Load Power bleiben erhalten und stehen vorn, damit sie
+    in der Dropdown-Liste nicht hinter Phasen und Versionsnummern verschwinden.
+    """
+    list_rows = [row for row in (rows or []) if isinstance(row, dict)]
+    counts: Dict[str, int] = {}
+    for row in list_rows:
+        name = str(row.get("name") or "").strip()
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+
+    keep_upload = {name.casefold() for name in _FLOW_PICKER_KEEP_UPLOAD}
+    mapped: List[Dict[str, Any]] = []
+    for row in list_rows:
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        group = str(row.get("group") or "").strip()
+        group_fold = group.casefold()
+        name_fold = name.casefold()
+        if "update" in name_fold:
+            continue
+        if group_fold == "upload" and name_fold not in keep_upload:
+            continue
+        value = row.get("value")
+        missing = value in (None, "")
+        source = str(row.get("source") or SOURCE)
+        entity_id = name
+        if counts.get(name, 0) > 1 and group:
+            entity_id = f"{group} · {name}"
+        mapped.append(
+            {
+                "entity_id": entity_id,
+                "name": name,
+                "group": group,
+                "device": source,
+                "state": "–" if missing else str(value),
+                "unit": str(row.get("unit") or ""),
+                "source": source,
+                "available": True,
+                "direct": True,
+            }
+        )
+
+    priority = {name: idx for idx, name in enumerate(_FLOW_PICKER_PRIORITY)}
+    mapped.sort(key=lambda item: (priority.get(str(item.get("name") or ""), 10_000), str(item.get("name") or "")))
+    return mapped
 
 
 def profile_path() -> Optional[Path]:
@@ -170,10 +238,10 @@ def _port_rows(words: Dict[int, int]) -> List[Dict[str, Any]]:
 
 
 def _load_rows(words: Dict[int, int]) -> List[Dict[str, Any]]:
-    """UPS-Last und Loadbauer (Beispiel) wie im Deye-P3-Profil."""
+    """UPS-Last und Loadbauer (Load Power) wie im Deye-P3-Profil."""
     rows: List[Dict[str, Any]] = []
     for name, group, unit, signed, registers in _LOAD_SENSORS:
-        # High-Word optional: fehlt es, reicht das Low-Word (wie Total Beispiel).
+        # High-Word optional: fehlt es, reicht das Low-Word (wie Total Load Power).
         raw = _join(words, registers, signed=signed)
         if raw is None and len(registers) > 1:
             raw = _join(words, registers[:1], signed=signed)

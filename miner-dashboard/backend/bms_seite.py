@@ -3600,7 +3600,7 @@ def _choose_import_mode(
 
 
 def _configured_house_kw() -> Optional[float]:
-    """Hauslast: Total Beispiel der direkten Lesung, sonst die Verbrauchersumme."""
+    """Hauslast: Total Load Power der direkten Lesung, sonst die Verbrauchersumme."""
     try:
         from bms_handoff import direct_is_fresh, last_direct
         from miner_flow_data import direct_role_numbers

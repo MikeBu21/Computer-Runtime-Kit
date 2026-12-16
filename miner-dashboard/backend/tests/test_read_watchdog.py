@@ -162,7 +162,7 @@ class SensorDecodeTests(unittest.TestCase):
                 {"name": "Battery SOC", "value": 50, "unit": "%"},
                 {"name": "Battery Power", "value": 0, "unit": "W"},
                 {"name": "Total Grid Power", "value": 0, "unit": "W"},
-                {"name": "Total Beispiel", "value": 0, "unit": "W"},
+                {"name": "Total Load Power", "value": 0, "unit": "W"},
             ]
         }
         bound = direct_flow_tile_binding(sample)
@@ -171,6 +171,8 @@ class SensorDecodeTests(unittest.TestCase):
 
     def test_load_ups_and_load_power_come_from_solarman_direct(self) -> None:
         from miner_flow_data import direct_flow_tile_binding
+        from solarman_sensors import flow_picker_sensor_rows
+        from unittest import mock
 
         words = {
             0x0283: 1200,
@@ -182,23 +184,96 @@ class SensorDecodeTests(unittest.TestCase):
         self.assertEqual(rows["Beispiel"]["value"], 1200)
         self.assertEqual(rows["Beispiel"]["group"], "UPS")
         self.assertEqual(rows["Beispiel"]["source"], "Solarman direkt")
-        self.assertEqual(rows["Beispiel"]["value"], 800)
-        self.assertEqual(rows["Beispiel"]["group"], "Load")
-        bound = direct_flow_tile_binding(
-            {
-                "sensors": [
-                    {"name": "PV1 Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
-                    {"name": "PV2 Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
-                    {"name": "Battery SOC", "value": 50, "unit": "%", "source": "Solarman direkt"},
-                    {"name": "Battery Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
-                    {"name": "Total Grid Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
-                    {"name": "Beispiel", "value": 1200, "unit": "W", "source": "Solarman direkt"},
-                    {"name": "Beispiel", "value": 800, "unit": "W", "source": "Solarman direkt"},
-                ]
+        self.assertEqual(rows["Load Power"]["value"], 800)
+        self.assertEqual(rows["Load Power"]["group"], "Load")
+        sample = {
+            "sensors": [
+                {"name": "PV1 Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                {"name": "PV2 Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                {"name": "Battery SOC", "value": 50, "unit": "%", "source": "Solarman direkt"},
+                {"name": "Battery Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                {"name": "Total Grid Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                {"name": "Total Load Power", "value": 2000, "unit": "W", "group": "Upload", "source": "Solarman direkt"},
+                {"name": "Beispiel", "value": 1200, "unit": "W", "group": "UPS", "source": "Solarman direkt"},
+                {"name": "Load Power", "value": 800, "unit": "W", "group": "Load", "source": "Solarman direkt"},
+                {"name": "Load UPS L1 Power", "value": 400, "unit": "W", "group": "UPS", "source": "Solarman direkt"},
+                {"name": "Daily Load Consumption", "value": 1, "unit": "kWh", "group": "Upload", "source": "Solarman direkt"},
+            ]
+        }
+        picker = flow_picker_sensor_rows(sample["sensors"])
+        picker_names = [row["name"] for row in picker]
+        self.assertEqual(picker_names[:3], ["Beispiel", "Load Power", "Total Load Power"])
+        self.assertIn("Load UPS L1 Power", picker_names)
+        self.assertNotIn("Daily Load Consumption", picker_names)
+        self.assertTrue(all(row["source"] == "Solarman direkt" for row in picker[:3]))
+
+        # Nur der im Mapping gespeicherte Sensor zählt — keine UPS+Load-Doppeladdition.
+        mapped_ups_only = {
+            "fields": {
+                "wohnhaus": {
+                    "enabled": True,
+                    "entity_id": "Beispiel",
+                    "sensors": [{"entity_id": "Beispiel", "sign": "+"}],
+                }
             }
-        )
-        self.assertEqual(bound["haus"], "2")
-        self.assertEqual(bound["sensors"]["haus"], ["Beispiel", "Beispiel"])
+        }
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapped_ups_only):
+            bound = direct_flow_tile_binding(sample)
+        self.assertEqual(bound["haus"], "1.2")
+        self.assertEqual(bound["sensors"]["haus"], ["Beispiel"])
+
+        mapped_both = {
+            "fields": {
+                "wohnhaus": {
+                    "enabled": True,
+                    "entity_id": "Beispiel",
+                    "sensors": [
+                        {"entity_id": "Beispiel", "sign": "+"},
+                        {"entity_id": "Load Power", "sign": "+"},
+                    ],
+                }
+            }
+        }
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapped_both):
+            bound_both = direct_flow_tile_binding(sample)
+        self.assertEqual(bound_both["haus"], "2")
+        self.assertEqual(bound_both["sensors"]["haus"], ["Beispiel", "Load Power"])
+
+        mapped_minus = {
+            "fields": {
+                "wohnhaus": {
+                    "enabled": True,
+                    "sensors": [
+                        {"entity_id": "Beispiel", "sign": "+"},
+                        {"entity_id": "Load Power", "sign": "-"},
+                    ],
+                }
+            }
+        }
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapped_minus):
+            bound_minus = direct_flow_tile_binding(sample)
+        self.assertEqual(bound_minus["haus"], "0.4")
+
+        mapped_oder = {
+            "fields": {
+                "wohnhaus": {
+                    "enabled": True,
+                    "sensors": [
+                        {"entity_id": "Beispiel", "sign": "oder"},
+                        {"entity_id": "Load Power", "sign": "oder"},
+                    ],
+                }
+            }
+        }
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapped_oder):
+            bound_oder = direct_flow_tile_binding(sample)
+        self.assertEqual(bound_oder["haus"], "1.2")
+
+        # Ohne Zuordnung: Total Load Power, nicht UPS+Load.
+        with mock.patch("ha_entity_mapping.load_config", return_value={"fields": {}}):
+            bound_fallback = direct_flow_tile_binding(sample)
+        self.assertEqual(bound_fallback["haus"], "2")
+        self.assertEqual(bound_fallback["sensors"]["haus"], ["Total Load Power"])
 
     def test_every_sensor_keeps_its_value_for_one_minute_then_shows_na(self) -> None:
         from solarman_sensors import clear_sensor_hold, hold_sensor_rows
@@ -232,7 +307,7 @@ class SensorDecodeTests(unittest.TestCase):
                     {"name": "Total Grid Power", "value": "NA", "unit": "W"},
                     {"name": "Battery SOC", "value": 50, "unit": "%"},
                     {"name": "Battery Power", "value": 0, "unit": "W"},
-                    {"name": "Total Beispiel", "value": 100, "unit": "W"},
+                    {"name": "Total Load Power", "value": 100, "unit": "W"},
                 ]
             }
         )

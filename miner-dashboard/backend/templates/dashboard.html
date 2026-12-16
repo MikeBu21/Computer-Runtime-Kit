@@ -3684,6 +3684,21 @@
     }
 
     function mapDirectSensors(rows) {
+      // Dieselbe Priorität/Whitelist wie solarman_sensors.flow_picker_sensor_rows:
+      // Beispiel / Load Power vorn, Total Load Power trotz Upload-Gruppe sichtbar.
+      const priorityNames = [
+        "Beispiel",
+        "Load Power",
+        "Total Load Power",
+        "Load UPS L1 Power",
+        "Load UPS L2 Power",
+        "Load UPS L3 Power",
+      ];
+      const keepUpload = {
+        "total load power": true,
+        "load power": true,
+        "load ups power": true,
+      };
       const list = Array.isArray(rows) ? rows : [];
       const counts = {};
       list.forEach(row => {
@@ -3691,14 +3706,15 @@
         if (!name) return;
         counts[name] = (counts[name] || 0) + 1;
       });
-      return list.map(row => {
+      const mapped = list.map(row => {
         const name = String((row && row.name) || "").trim();
         if (!name) return null;
-        const group = String(row.group || "").trim();
-        const groupFold = group.casefold ? group.casefold() : group.toLowerCase();
+        const group = String(row.group || "").strip();
+        const groupFold = group.toLowerCase();
         const nameFold = name.toLowerCase();
-        // Keine Update-/Upload-Einträge und keine reinen Schalter-Zustände.
-        if (groupFold === "upload" || nameFold.includes("update")) return null;
+        // Update-Ballast weg; Upload nur für bekannte Last-Gesamtwerte behalten.
+        if (nameFold.includes("update")) return null;
+        if (groupFold === "upload" && !keepUpload[nameFold]) return null;
         const value = row.value;
         const missing = value === null || value === undefined || value === "";
         const source = String(row.source || "Solarman direkt");
@@ -3714,6 +3730,19 @@
           direct: true,
         };
       }).filter(Boolean);
+      const priority = {};
+      priorityNames.forEach((n, i) => { priority[n] = i; });
+      mapped.sort((a, b) => {
+        const pa = Object.prototype.hasOwnProperty.call(priority, a.name) ? priority[a.name] : 10000;
+        const pb = Object.prototype.hasOwnProperty.call(priority, b.name) ? priority[b.name] : 10000;
+        if (pa !== pb) return pa - pb;
+        const an = String(a.name || "");
+        const bn = String(b.name || "");
+        if (an < bn) return -1;
+        if (an > bn) return 1;
+        return 0;
+      });
+      return mapped;
     }
 
     function formatDirectSensorLabel(ent) {
@@ -4077,10 +4106,11 @@
           overlay.classList.add("open");
           overlay.setAttribute("aria-hidden", "false");
         })
-        .catch(() => {
+        .catch((err) => {
           if (loadGen !== flowConfigLoadGen) return;
           if (statusEl) {
-            statusEl.textContent = "Konfiguration konnte nicht geladen werden.";
+            const detail = err && err.message ? (" " + err.message) : "";
+            statusEl.textContent = "Konfiguration konnte nicht geladen werden." + detail;
             statusEl.className = "flow-config-status err";
           }
         });
