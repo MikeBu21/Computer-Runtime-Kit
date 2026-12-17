@@ -819,6 +819,20 @@ def skip_export(rel: str) -> bool:
     return False
 
 
+def _is_ha_entity_secret(value: Any) -> bool:
+    """Nur echte Home-Assistant-Entity-IDs sind Zuordnungs-Secrets.
+
+    Solarman-Direktnamen wie „PV1 Power“ oder „Total Grid Power“ stehen im
+    Programmcode. Werden sie geschwärzt, ersetzt das Update sie durch „Beispiel“
+    und die Stromfluss-Kacheln bleiben leer.
+    """
+    text = str(value or "").strip()
+    if "." not in text:
+        return False
+    domain = text.split(".", 1)[0]
+    return bool(domain) and domain.islower() and " " not in text
+
+
 def _add_secret(bucket: Set[str], value: Any) -> None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         text = str(value).strip()
@@ -860,11 +874,11 @@ def _walk_personal(node: Any, bucket: Set[str], key: str = "") -> None:
         for child_key, child in node.items():
             name = str(child_key)
             if name in SECRET_KEYS or name in PERSONAL_TEXT_KEYS or name in {"ip", "entity_id", "device_id", "lat", "lon"}:
-                if isinstance(child, list):
-                    for item in child:
-                        _add_secret(bucket, item)
-                else:
-                    _add_secret(bucket, child)
+                values = child if isinstance(child, list) else [child]
+                for item in values:
+                    if name == "entity_id" and not _is_ha_entity_secret(item):
+                        continue
+                    _add_secret(bucket, item)
             _walk_personal(child, bucket, name)
         return
     if isinstance(node, list):

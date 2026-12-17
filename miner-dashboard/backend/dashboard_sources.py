@@ -138,10 +138,10 @@ def _direct_mapped_sensor_kw(source: str) -> Optional[float]:
 
 
 def _total_load_power_kw() -> Optional[float]:
-    """Beispiel der direkten Lesung, in kW. Home Assistant wird nicht gelesen."""
+    """Total Load Power der direkten Lesung, in kW. Home Assistant wird nicht gelesen."""
     from ha_entity_mapping import _direct_sensor_raw
 
-    raw = _direct_sensor_raw("Beispiel")
+    raw = _direct_sensor_raw("Total Load Power")
     if raw is None:
         return None
     return round(float(raw) / 1000.0, 3)

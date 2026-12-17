@@ -68,14 +68,14 @@ _HOLD: Dict[str, Tuple[float, Any]] = {}
 _FLOW_PICKER_PRIORITY: Tuple[str, ...] = (
     "Load UPS Power",
     "Load Power",
-    "Beispiel",
+    "Total Load Power",
     "Load UPS L1 Power",
     "Load UPS L2 Power",
     "Load UPS L3 Power",
 )
 # Upload-Gruppe wird sonst komplett versteckt; diese Last-Gesamtwerte bleiben sichtbar.
 _FLOW_PICKER_KEEP_UPLOAD: Tuple[str, ...] = (
-    "Beispiel",
+    "Total Load Power",
     "Load Power",
     "Load UPS Power",
 )
@@ -241,7 +241,7 @@ def _load_rows(words: Dict[int, int]) -> List[Dict[str, Any]]:
     """UPS-Last und Loadbauer (Load Power) wie im Deye-P3-Profil."""
     rows: List[Dict[str, Any]] = []
     for name, group, unit, signed, registers in _LOAD_SENSORS:
-        # High-Word optional: fehlt es, reicht das Low-Word (wie Beispiel).
+        # High-Word optional: fehlt es, reicht das Low-Word (wie Total Load Power).
         raw = _join(words, registers, signed=signed)
         if raw is None and len(registers) > 1:
             raw = _join(words, registers[:1], signed=signed)

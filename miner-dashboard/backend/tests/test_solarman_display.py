@@ -97,12 +97,12 @@ class SolarmanDisplayTests(unittest.TestCase):
     def test_wohnhaus_field_uses_selected_direct_sensor_without_snapshot(self):
         sample = {
             "sensors": [
-                {"name": "Beispiel", "value": 0, "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 0, "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 100, "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 50, "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 0, "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 900, "source": "Solarman direkt"},
+                {"name": "PV1 Power", "value": 0, "source": "Solarman direkt"},
+                {"name": "PV2 Power", "value": 0, "source": "Solarman direkt"},
+                {"name": "Total Grid Power", "value": 100, "source": "Solarman direkt"},
+                {"name": "Battery SOC", "value": 50, "source": "Solarman direkt"},
+                {"name": "Battery Power", "value": 0, "source": "Solarman direkt"},
+                {"name": "Total Load Power", "value": 900, "source": "Solarman direkt"},
                 {"name": "Load UPS Power", "value": 2400, "source": "Solarman direkt"},
             ]
         }
@@ -116,7 +116,7 @@ class SolarmanDisplayTests(unittest.TestCase):
     def test_verbrauch_gesamt_follows_consumers_not_the_small_house_alias(self):
         sample = {
             "sensors": [
-                {"name": "Beispiel", "value": 620, "source": "Solarman direkt"},
+                {"name": "Total Load Power", "value": 620, "source": "Solarman direkt"},
                 {"name": "Load UPS Power", "value": 15, "source": "Solarman direkt"},
             ]
         }
@@ -129,7 +129,7 @@ class SolarmanDisplayTests(unittest.TestCase):
                     "name": "Wohnhaus",
                     "enabled": True,
                     "role": "verbraucher",
-                    "sensors": [{"entity_id": "Beispiel", "sign": "+"}],
+                    "sensors": [{"entity_id": "Total Load Power", "sign": "+"}],
                 }
             ],
             "line_series": [],

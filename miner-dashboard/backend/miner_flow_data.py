@@ -454,12 +454,12 @@ def build_flow_response(
 
 
 _DIRECT_FLOW_SENSOR_NAMES = (
-    "Beispiel",
-    "Beispiel",
-    "Beispiel",
-    "Beispiel",
-    "Beispiel",
-    "Beispiel",
+    "PV1 Power",
+    "PV2 Power",
+    "Battery SOC",
+    "Battery Power",
+    "Total Grid Power",
+    "Total Load Power",
     "Load UPS Power",
     "Load Power",
 )
@@ -531,10 +531,10 @@ def _haus_from_direct_sample(
     *,
     state_fn,
 ) -> Tuple[Optional[float], Optional[str], List[str]]:
-    """Wohnhaus-kW aus Mapping mit + / − / Oder, sonst Beispiel.
+    """Wohnhaus-kW aus Mapping mit + / − / Oder, sonst Total Load Power.
 
     Die Dialog-Vorzeichen bleiben erhalten (Summe, Differenz, Oder/Max).
-    Ohne Zuordnung kein hardcodiertes UPS+Load — nur Beispiel.
+    Ohne Zuordnung kein hardcodiertes UPS+Load — nur Total Load Power.
     """
     mapped = _mapped_wohnhaus_direct_sensors()
     if mapped:
@@ -563,21 +563,21 @@ def _haus_from_direct_sample(
             return None, "NA", haus_sensors
         return None, None, haus_sensors
 
-    total_load_w = state_fn("Beispiel")
+    total_load_w = state_fn("Total Load Power")
     if total_load_w == "NA":
-        return None, "NA", ["Beispiel"]
+        return None, "NA", ["Total Load Power"]
     if isinstance(total_load_w, (int, float)):
-        return float(total_load_w) / 1000.0, None, ["Beispiel"]
-    return None, None, ["Beispiel"]
+        return float(total_load_w) / 1000.0, None, ["Total Load Power"]
+    return None, None, ["Total Load Power"]
 
 def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """PV, Netz, Wohnhaus und Batterie aus der direkten Sensorliste.
 
     Dieselbe Liste wie GET /api/energie/datenquelle, Feld sensors.
     Batterie- und Netzvorzeichen folgen den Steuerkarten: Batterie ist
-    negierte Watt/1000, Netz ist Watt/1000. PV ist PV1+PV2 plus Beispiel.
+    negierte Watt/1000, Netz ist Watt/1000. PV ist PV1+PV2 plus Microinverter Power.
     Wohnhaus folgt der gespeicherten Sensor-Zuordnung (ha_entity_mapping);
-    ohne Zuordnung Fallback Beispiel. Home Assistant wird nicht gelesen.
+    ohne Zuordnung Fallback Total Load Power. Home Assistant wird nicht gelesen.
     """
     if sample is None:
         try:
@@ -613,24 +613,22 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
             return "NA"
         return _direct_sensor_number(row)
 
-    pv1 = _state("Beispiel")
-    pv2 = _state("Beispiel")
-    micro = _state("Beispiel")
-    if "NA" in (pv1, pv2, micro):
+    pv1 = _state("PV1 Power")
+    pv2 = _state("PV2 Power")
+    micro = _state("Microinverter Power")
+    # PV Complete ist nur String-PV. Mikrowechselrichter bleibt ein eigener Wert.
+    if not isinstance(pv1, (int, float)) or not isinstance(pv2, (int, float)):
         pv_kw = None
         pv_text = "NA"
-    elif pv1 is None or pv2 is None:
-        pv_kw = None
-        pv_text = None
     else:
         pv_kw = (float(pv1) + float(pv2)) / 1000.0
-        if isinstance(micro, (int, float)):
-            pv_kw += float(micro) / 1000.0
         pv_text = None
-    grid_w = _direct_sensor_number(by_name.get("Beispiel"))
+    micro_kw = float(micro) / 1000.0 if isinstance(micro, (int, float)) else None
+    generation_kw = None if pv_kw is None else pv_kw + (micro_kw or 0.0)
+    grid_w = _direct_sensor_number(by_name.get("Total Grid Power"))
     haus_kw, haus_text, haus_sensors = _haus_from_direct_sample(by_name, state_fn=_state)
-    soc = _direct_sensor_number(by_name.get("Beispiel"))
-    battery_w = _direct_sensor_number(by_name.get("Beispiel"))
+    soc = _direct_sensor_number(by_name.get("Battery SOC"))
+    battery_w = _direct_sensor_number(by_name.get("Battery Power"))
     grid_kw = None if grid_w is None else grid_w / 1000.0
     # Steuerkarte Batterie: negierte Watt/1000. Die Kachel zeigte bisher
     # denselben HA-Wert (relativ zum Register bereits negiert).
@@ -648,18 +646,22 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
     return {
         "source": source,
         "pv": pv_text or _format_direct_kw(pv_kw),
-        "grid": "NA" if _state("Beispiel") == "NA" else _format_direct_kw(grid_kw),
+        "pv_complete_kw": None if pv_kw is None else round(pv_kw, 3),
+        "micro_kw": None if micro_kw is None else round(micro_kw, 3),
+        "generation_kw": None if generation_kw is None else round(generation_kw, 3),
+        "grid": "NA" if _state("Total Grid Power") == "NA" else _format_direct_kw(grid_kw),
         "haus": haus_text or _format_direct_kw(haus_kw),
-        "battery_soc": "NA" if _state("Beispiel") == "NA" else (None if soc is None else _format_soc(soc)),
+        "battery_soc": "NA" if _state("Battery SOC") == "NA" else (None if soc is None else _format_soc(soc)),
         "battery_power_kw": None if battery_kw is None else round(battery_kw, 3),
         "battery_mode": battery_mode,
         "battery_display_kw": battery_display,
         "sensors": {
-            "pv": ["Beispiel", "Beispiel"] + (["Beispiel"] if micro is not None else []),
-            "battery_soc": "Beispiel",
-            "battery_power": "Beispiel",
-            "grid": "Beispiel",
-            "haus": haus_sensors or ["Beispiel"],
+            "pv": ["PV1 Power", "PV2 Power"],
+            "micro": "Microinverter Power",
+            "battery_soc": "Battery SOC",
+            "battery_power": "Battery Power",
+            "grid": "Total Grid Power",
+            "haus": haus_sensors or ["Total Load Power"],
         },
     }
 
@@ -676,8 +678,8 @@ def _direct_kw_number(text: Any) -> Optional[float]:
 def direct_role_numbers(sample: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Dieselben vier Direktwerte wie die Stromfluss-Kacheln, in kW bzw. Prozent.
 
-    Erzeugung ist PV1+PV2 plus Beispiel, Netz ist Beispiel, Verbraucher
-    folgt der Wohnhaus-Zuordnung (sonst Beispiel), Speicher ist die
+    Erzeugung ist PV1+PV2 plus Microinverter Power, Netz ist Total Grid Power, Verbraucher
+    folgt der Wohnhaus-Zuordnung (sonst Total Load Power), Speicher ist die
     Batterieleistung mit dem Kachelvorzeichen.
     Ein gewählter Name, der wie eine Home-Assistant-Entität gespeichert ist,
     wird hier nicht im HA-Snapshot gesucht.
@@ -687,7 +689,9 @@ def direct_role_numbers(sample: Optional[Dict[str, Any]] = None) -> Optional[Dic
         return None
     return {
         "source": bound.get("source") or "Solarman direkt",
-        "pv_kw": _direct_kw_number(bound.get("pv")),
+        "pv_kw": bound.get("pv_complete_kw"),
+        "micro_kw": bound.get("micro_kw"),
+        "generation_kw": bound.get("generation_kw"),
         "grid_kw": _direct_kw_number(bound.get("grid")),
         "house_kw": _direct_kw_number(bound.get("haus")),
         "battery_kw": bound.get("battery_power_kw"),
@@ -713,7 +717,7 @@ def apply_direct_role_alignment(
     else:
         sums = dict(sums)
     role_values = (
-        ("erzeugung", numbers.get("pv_kw")),
+        ("erzeugung", numbers.get("generation_kw")),
         ("netz", numbers.get("grid_kw")),
         ("verbraucher", numbers.get("house_kw")),
         ("speicher", numbers.get("battery_kw")),
@@ -762,12 +766,14 @@ def apply_direct_role_alignment(
 
     if numbers.get("pv_kw") is not None:
         flow["pv"] = _format_direct_kw(numbers["pv_kw"])
-        flow["erzeugung_gesamt"] = _format_direct_kw(numbers["pv_kw"])
+        flow["micro_kw"] = numbers.get("micro_kw")
+        generation = numbers.get("generation_kw")
+        if generation is not None:
+            flow["erzeugung_gesamt"] = _format_direct_kw(generation)
     if numbers.get("grid_kw") is not None:
         flow["grid"] = _format_direct_kw(numbers["grid_kw"])
     if numbers.get("house_kw") is not None:
         flow["haus"] = _format_direct_kw(numbers["house_kw"])
-        flow["verbrauch_gesamt"] = _format_direct_kw(numbers["house_kw"])
     if numbers.get("soc_percent") is not None:
         flow["battery_soc"] = _format_soc(numbers["soc_percent"])
     if numbers.get("battery_kw") is not None:

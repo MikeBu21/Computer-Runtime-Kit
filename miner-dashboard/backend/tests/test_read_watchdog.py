@@ -131,12 +131,12 @@ class SensorDecodeTests(unittest.TestCase):
         }
         rows = {row["name"]: row for row in decode_sensors(words)}
         self.assertGreater(len(rows), 20)
-        self.assertEqual(rows["Beispiel"]["value"], 47)
-        self.assertEqual(rows["Beispiel"]["unit"], "%")
-        self.assertEqual(rows["Beispiel"]["source"], "Solarman direkt")
-        self.assertEqual(rows["Beispiel"]["value"], -2216)
-        self.assertEqual(rows["Beispiel"]["unit"], "W")
-        self.assertEqual(rows["Beispiel"]["value"], 400)
+        self.assertEqual(rows["Battery SOC"]["value"], 47)
+        self.assertEqual(rows["Battery SOC"]["unit"], "%")
+        self.assertEqual(rows["Battery SOC"]["source"], "Solarman direkt")
+        self.assertEqual(rows["Battery Power"]["value"], -2216)
+        self.assertEqual(rows["Battery Power"]["unit"], "W")
+        self.assertEqual(rows["PV1 Power"]["value"], 400)
         self.assertEqual(rows["PV1 Voltage"]["value"], 325)
         self.assertIsNone(rows["Grid Voltage L1"]["value"])
         self.assertEqual(rows["Generator Power"]["group"], "Generator/SmartLoad/Microinverter")
@@ -151,23 +151,26 @@ class SensorDecodeTests(unittest.TestCase):
             0x029F: 0,
         }
         rows = {row["name"]: row for row in decode_sensors(words)}
-        self.assertEqual(rows["Beispiel"]["value"], 500)
-        self.assertEqual(rows["Beispiel"]["unit"], "W")
+        self.assertEqual(rows["Microinverter Power"]["value"], 500)
+        self.assertEqual(rows["Microinverter Power"]["unit"], "W")
         self.assertNotIn("Generator Power", rows)
         sample = {
             "sensors": [
-                {"name": "Beispiel", "value": 400, "unit": "W"},
-                {"name": "Beispiel", "value": 100, "unit": "W"},
-                {"name": "Beispiel", "value": 500, "unit": "W"},
-                {"name": "Beispiel", "value": 50, "unit": "%"},
-                {"name": "Beispiel", "value": 0, "unit": "W"},
-                {"name": "Beispiel", "value": 0, "unit": "W"},
-                {"name": "Beispiel", "value": 0, "unit": "W"},
+                {"name": "PV1 Power", "value": 400, "unit": "W"},
+                {"name": "PV2 Power", "value": 100, "unit": "W"},
+                {"name": "Microinverter Power", "value": 500, "unit": "W"},
+                {"name": "Battery SOC", "value": 50, "unit": "%"},
+                {"name": "Battery Power", "value": 0, "unit": "W"},
+                {"name": "Total Grid Power", "value": 0, "unit": "W"},
+                {"name": "Total Load Power", "value": 0, "unit": "W"},
             ]
         }
         bound = direct_flow_tile_binding(sample)
-        self.assertEqual(bound["pv"], "1")
-        self.assertIn("Beispiel", bound["sensors"]["pv"])
+        self.assertEqual(bound["pv"], "0.5")
+        self.assertEqual(bound["sensors"]["pv"], ["PV1 Power", "PV2 Power"])
+        self.assertEqual(bound["micro_kw"], 0.5)
+        self.assertEqual(bound["generation_kw"], 1.0)
+        self.assertNotIn("Microinverter Power", bound["sensors"]["pv"])
 
     def test_load_ups_and_load_power_come_from_solarman_direct(self) -> None:
         from miner_flow_data import direct_flow_tile_binding
@@ -188,12 +191,12 @@ class SensorDecodeTests(unittest.TestCase):
         self.assertEqual(rows["Load Power"]["group"], "Load")
         sample = {
             "sensors": [
-                {"name": "Beispiel", "value": 0, "unit": "W", "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 0, "unit": "W", "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 50, "unit": "%", "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 0, "unit": "W", "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 0, "unit": "W", "source": "Solarman direkt"},
-                {"name": "Beispiel", "value": 2000, "unit": "W", "group": "Upload", "source": "Solarman direkt"},
+                {"name": "PV1 Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                {"name": "PV2 Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                {"name": "Battery SOC", "value": 50, "unit": "%", "source": "Solarman direkt"},
+                {"name": "Battery Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                {"name": "Total Grid Power", "value": 0, "unit": "W", "source": "Solarman direkt"},
+                {"name": "Total Load Power", "value": 2000, "unit": "W", "group": "Upload", "source": "Solarman direkt"},
                 {"name": "Load UPS Power", "value": 1200, "unit": "W", "group": "UPS", "source": "Solarman direkt"},
                 {"name": "Load Power", "value": 800, "unit": "W", "group": "Load", "source": "Solarman direkt"},
                 {"name": "Load UPS L1 Power", "value": 400, "unit": "W", "group": "UPS", "source": "Solarman direkt"},
@@ -202,7 +205,7 @@ class SensorDecodeTests(unittest.TestCase):
         }
         picker = flow_picker_sensor_rows(sample["sensors"])
         picker_names = [row["name"] for row in picker]
-        self.assertEqual(picker_names[:3], ["Load UPS Power", "Load Power", "Beispiel"])
+        self.assertEqual(picker_names[:3], ["Load UPS Power", "Load Power", "Total Load Power"])
         self.assertIn("Load UPS L1 Power", picker_names)
         self.assertNotIn("Daily Load Consumption", picker_names)
         self.assertTrue(all(row["source"] == "Solarman direkt" for row in picker[:3]))
@@ -269,26 +272,26 @@ class SensorDecodeTests(unittest.TestCase):
             bound_oder = direct_flow_tile_binding(sample)
         self.assertEqual(bound_oder["haus"], "1.2")
 
-        # Ohne Zuordnung: Beispiel, nicht UPS+Load.
+        # Ohne Zuordnung: Total Load Power, nicht UPS+Load.
         with mock.patch("ha_entity_mapping.load_config", return_value={"fields": {}}):
             bound_fallback = direct_flow_tile_binding(sample)
         self.assertEqual(bound_fallback["haus"], "2")
-        self.assertEqual(bound_fallback["sensors"]["haus"], ["Beispiel"])
+        self.assertEqual(bound_fallback["sensors"]["haus"], ["Total Load Power"])
 
     def test_every_sensor_keeps_its_value_for_one_minute_then_shows_na(self) -> None:
         from solarman_sensors import clear_sensor_hold, hold_sensor_rows
 
         clear_sensor_hold()
         rows = [
-            {"name": "Beispiel", "value": 408, "unit": "W"},
-            {"name": "Beispiel", "value": 700, "unit": "W"},
-            {"name": "Beispiel", "value": 95, "unit": "W"},
+            {"name": "Microinverter Power", "value": 408, "unit": "W"},
+            {"name": "Total Grid Power", "value": 700, "unit": "W"},
+            {"name": "PV1 Power", "value": 95, "unit": "W"},
         ]
         hold_sensor_rows(rows, now=1000.0)
         missing = [
-            {"name": "Beispiel", "value": None, "unit": "W"},
-            {"name": "Beispiel", "value": None, "unit": "W"},
-            {"name": "Beispiel", "value": None, "unit": "W"},
+            {"name": "Microinverter Power", "value": None, "unit": "W"},
+            {"name": "Total Grid Power", "value": None, "unit": "W"},
+            {"name": "PV1 Power", "value": None, "unit": "W"},
         ]
         held = hold_sensor_rows(missing, now=1059.0)
         self.assertEqual([row["value"] for row in held], [408, 700, 95])
@@ -301,13 +304,13 @@ class SensorDecodeTests(unittest.TestCase):
         bound = direct_flow_tile_binding(
             {
                 "sensors": [
-                    {"name": "Beispiel", "value": "NA", "unit": "W"},
-                    {"name": "Beispiel", "value": 10, "unit": "W"},
-                    {"name": "Beispiel", "value": "NA", "unit": "W"},
-                    {"name": "Beispiel", "value": "NA", "unit": "W"},
-                    {"name": "Beispiel", "value": 50, "unit": "%"},
-                    {"name": "Beispiel", "value": 0, "unit": "W"},
-                    {"name": "Beispiel", "value": 100, "unit": "W"},
+                    {"name": "PV1 Power", "value": "NA", "unit": "W"},
+                    {"name": "PV2 Power", "value": 10, "unit": "W"},
+                    {"name": "Microinverter Power", "value": "NA", "unit": "W"},
+                    {"name": "Total Grid Power", "value": "NA", "unit": "W"},
+                    {"name": "Battery SOC", "value": 50, "unit": "%"},
+                    {"name": "Battery Power", "value": 0, "unit": "W"},
+                    {"name": "Total Load Power", "value": 100, "unit": "W"},
                 ]
             }
         )
