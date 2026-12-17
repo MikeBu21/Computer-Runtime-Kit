@@ -53,6 +53,73 @@ def export_priority_active(
     return bool(state.get("export_guard_active"))
 
 
+def learned_fill_ceiling_percent(
+    config: Dict[str, Any],
+    state: Optional[Dict[str, Any]] = None,
+    *,
+    live: Optional[Dict[str, Any]] = None,
+) -> float:
+    """Gelernte Füll-Decke (Band), nie über dem harten Max-SoC.
+
+    Das ist das Ziel für das Lade-Soll. Hard-Max (typisch 95 %) bleibt
+    nur die Notgrenze.
+    """
+    try:
+        hard = float((config or {}).get("max_soc_percent") or 95.0)
+    except (TypeError, ValueError):
+        hard = 95.0
+    ceiling = hard
+    try:
+        from control_algorithm.storage_band_learning import effective_planning_max_soc
+
+        ceiling = float(
+            effective_planning_max_soc(config or {}, state or {}, live=live)
+        )
+    except Exception:
+        try:
+            from control_algorithm.steering_learning import get_steering_params
+
+            raw = get_steering_params(state or {}).get("band_max_target_pct")
+            if raw is not None:
+                ceiling = float(raw)
+        except Exception:
+            evening = (config or {}).get("evening_soc_percent")
+            if evening is not None:
+                try:
+                    ceiling = float(evening)
+                except (TypeError, ValueError):
+                    ceiling = hard
+    if ceiling <= 0:
+        ceiling = hard
+    return round(min(hard, ceiling), 2)
+
+
+def battery_can_absorb(
+    *,
+    soc_percent: Optional[float],
+    ceiling_percent: float,
+    band_percent: float = 5.0,
+    charge_at_limit: bool = False,
+) -> bool:
+    """True solange unter der gelernten Decke noch Platz ist.
+
+    charge_at_limit: das Lade-Soll steht an der kW-Grenze, der Rest
+    darf an den Miner. Ohne lesbaren SoC gilt der Speicher als nicht
+    aufnahmefähig – der Export-Floor behält den Überschuss.
+    """
+    if charge_at_limit:
+        return False
+    if soc_percent is None:
+        return False
+    try:
+        soc = float(soc_percent)
+        ceiling = float(ceiling_percent)
+        band = max(0.0, float(band_percent or 0.0))
+    except (TypeError, ValueError):
+        return False
+    return soc < ceiling - band
+
+
 def reserve_priority_active(
     *,
     binding: str,
@@ -314,6 +381,7 @@ def compute_balanced_load_cap(
     learn_thr: float,
     sustainable_cap: Optional[float] = None,
     binding: str = "",
+    storage_can_absorb: bool = False,
     pv_kw: Optional[float] = None,
     house_kw: Optional[float] = None,
     battery_power_kw: Optional[float] = None,
@@ -355,7 +423,10 @@ def compute_balanced_load_cap(
         # den Morgen-Floor-Zweig (sonst bleibt die Pause-Schwelle über dem Anker).
         if brake:
             return _deficit_brake_cap(budget_kw), 0.0, "Defizit-Notbremse"
-        # Vorladung/Überleben ohne Einspeisung: nur Anker – auch wenn Füllplan Budget aufbläht
+        # Vorladung/Überleben ohne Einspeisung: nur Anker – auch wenn Füllplan Budget aufbläht.
+        # Ein Start trotz Defizit wird nicht hier verhindert, sondern im
+        # Lastplaner: bei Horizont-Defizit überspringt Export-Modus das
+        # Surplus-Gate nicht, solange der Speicher noch laden kann.
         if b in ("pre_storm_charge", "survival_mode"):
             cap = round(max(0.0, anchor_kw), 3)
             label = (

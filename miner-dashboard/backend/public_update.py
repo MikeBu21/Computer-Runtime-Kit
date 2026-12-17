@@ -1918,6 +1918,12 @@ def _upload_worker(version: int, force: bool = False) -> None:
             skipped_files=skipped,
             syntax_errors=syntax,
         )
+        try:
+            inverter_note = remove_old_inverter_integrations_once()
+        except Exception as exc:
+            inverter_note = f"Alte Wechselrichter nicht entfernt: {exc}"
+        if inverter_note:
+            notes.append(inverter_note)
         restart_control_services_soon()
     except Exception as exc:
         _write_job(
@@ -3392,6 +3398,12 @@ def _download_worker(version: Optional[int] = None) -> None:
             serial_note = ""
         if serial_note:
             notes.append(serial_note)
+        try:
+            inverter_note = remove_old_inverter_integrations_once()
+        except Exception as exc:
+            inverter_note = f"Alte Wechselrichter nicht entfernt: {exc}"
+        if inverter_note:
+            notes.append(inverter_note)
         _prune_rollbacks()
         note = (", ".join(setup_notes) if setup_notes else "Setup ok")
         _write_job(
@@ -3549,6 +3561,150 @@ def _auto_update_loop() -> None:
         time.sleep(AUTO_UPDATE_POLL_SEC)
 
 
+_OLD_INVERTER_MANUFACTURERS = frozenset({"deye", "dx-richter", "dx richter"})
+_OLD_INVERTER_MODELS = frozenset({"sg0*lp3", "sg04lp3", "sg0*hp3", "sg04hp3"})
+_HA_CONFIG_ENTRIES = Path("/home/piminer/homeassistant/config/.storage/core.config_entries")
+_HA_DEVICE_REGISTRY = Path("/home/piminer/homeassistant/config/.storage/core.device_registry")
+_HA_CREDENTIALS = Path.home() / ".config/ha-bridge/credentials.json"
+
+
+def _norm_ha_text(value: Any) -> str:
+    return str(value or "").strip().casefold().replace("_", " ")
+
+
+def _old_inverter_model(model: Any) -> bool:
+    text = _norm_ha_text(model).replace(" ", "")
+    if not text or text == "integration":
+        return False
+    return text in _OLD_INVERTER_MODELS
+
+
+def find_old_inverter_entries(entries: Iterable[dict], devices: Iterable[dict]) -> List[dict]:
+    """Solarman-Einträge nur über Hersteller und Modell. IP und Seriennummer zählen nicht."""
+    by_entry: Dict[str, List[dict]] = {}
+    for device in devices:
+        if not isinstance(device, dict):
+            continue
+        for entry_id in device.get("config_entries") or []:
+            by_entry.setdefault(str(entry_id), []).append(device)
+    found: List[dict] = []
+    seen: Set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("domain") != "solarman":
+            continue
+        entry_id = str(entry.get("entry_id") or "")
+        if not entry_id or entry_id in seen:
+            continue
+        for device in by_entry.get(entry_id, []):
+            if _norm_ha_text(device.get("manufacturer")) not in _OLD_INVERTER_MANUFACTURERS:
+                continue
+            if not _old_inverter_model(device.get("model")):
+                continue
+            seen.add(entry_id)
+            found.append(
+                {
+                    "entry_id": entry_id,
+                    "title": str(entry.get("title") or ""),
+                    "manufacturer": str(device.get("manufacturer") or ""),
+                    "model": str(device.get("model") or ""),
+                }
+            )
+            break
+    return found
+
+
+def _ha_access_token() -> str:
+    """HA_TOKEN, sonst das lokale HA-Bridge-Refresh-Token. Wird nicht veröffentlicht."""
+    env = os.environ.get("HA_TOKEN", "").strip()
+    if env:
+        return env
+    if not _HA_CREDENTIALS.is_file():
+        return ""
+    creds = json.loads(_HA_CREDENTIALS.read_text(encoding="utf-8"))
+    refresh = str(creds.get("refresh_token") or "").strip()
+    if not refresh:
+        return ""
+    import urllib.parse
+
+    url = str(creds.get("ha_url") or "http://127.0.0.1:8123").rstrip("/")
+    client_id = str(creds.get("client_id") or url + "/")
+    data = urllib.parse.urlencode(
+        {"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client_id}
+    ).encode()
+    request = urllib.request.Request(
+        url + "/auth/token",
+        data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    return str(payload.get("access_token") or "")
+
+
+def _delete_config_entries(url: str, token: str, entry_ids: List[str]) -> None:
+    """Einträge über DELETE /api/config/config_entries/entry/{id} entfernen.
+
+    Diese Home-Assistant-Version hat kein Websocket-Kommando config_entries/remove.
+    """
+    base = url.rstrip("/")
+    for entry_id in entry_ids:
+        request = urllib.request.Request(
+            f"{base}/api/config/config_entries/entry/{entry_id}",
+            headers={"Authorization": f"Bearer {token}"},
+            method="DELETE",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                if response.status not in (200, 204):
+                    raise OSError(f"Home Assistant antwortete {response.status}")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:200]
+            raise OSError(detail or f"HTTP {exc.code}") from exc
+
+
+def remove_old_inverter_integrations_once() -> str:
+    """Entfernt genau zwei alte Solarman-Hybride in Home Assistant, einmal je Steuerung.
+
+    Läuft beim Veröffentlichen und beim Übernehmen eines Updates. Andere Domains
+    und andere Modelle bleiben. Ohne genau zwei Treffer wird nichts gelöscht.
+    """
+    state = load_state()
+    if state.get("old_inverter_ha_cleanup_done"):
+        return ""
+    if not _HA_CONFIG_ENTRIES.is_file() or not _HA_DEVICE_REGISTRY.is_file():
+        return ""
+    entries = (_read_json(_HA_CONFIG_ENTRIES, {}).get("data") or {}).get("entries") or []
+    devices = (_read_json(_HA_DEVICE_REGISTRY, {}).get("data") or {}).get("devices") or []
+    matches = find_old_inverter_entries(entries, devices)
+    if len(matches) == 0:
+        state = load_state()
+        state["old_inverter_ha_cleanup_done"] = True
+        save_state(state)
+        return ""
+    if len(matches) != 2:
+        return (
+            f"Alte Wechselrichter nicht entfernt: {len(matches)} Treffer statt 2. "
+            "Andere Integrationen unverändert."
+        )
+    try:
+        token = _ha_access_token()
+    except Exception:
+        token = ""
+    if not token:
+        return "Alte Wechselrichter nicht entfernt: kein HA_TOKEN und kein lokaler HA-Zugang."
+    url = os.environ.get("HA_URL", "http://127.0.0.1:8123")
+    try:
+        _delete_config_entries(url, token, [item["entry_id"] for item in matches])
+    except Exception as exc:
+        return f"Alte Wechselrichter nicht entfernt: {exc}"
+    state = load_state()
+    state["old_inverter_ha_cleanup_done"] = True
+    save_state(state)
+    titles = ", ".join(item["title"] or item["entry_id"] for item in matches)
+    return f"Zwei alte Solarman-Wechselrichter in Home Assistant entfernt ({titles})."
+
+
 def adopt_solarman_serials_once() -> str:
     """Alte Solarman-Seriennummer einmal auf die Logger-Nummer stellen.
 
@@ -3585,6 +3741,11 @@ def start_auto_update() -> None:
         return
     _auto_update_started = True
     threading.Thread(target=adopt_solarman_serials_once, name="solarman-serial-once", daemon=True).start()
+    threading.Thread(
+        target=remove_old_inverter_integrations_once,
+        name="old-inverter-cleanup-once",
+        daemon=True,
+    ).start()
     threading.Thread(target=_auto_update_loop, name="public-update-watch", daemon=True).start()
     print("Automatische Update-Erkennung läuft.", flush=True)
 

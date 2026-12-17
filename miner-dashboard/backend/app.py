@@ -2005,7 +2005,19 @@ def api_ha_mapping():
         try:
             cfg = parse_json_to_config(payload)
             path = save_config(cfg)
+            from dashboard_config import load_config as load_dash_config
+            from dashboard_config import save_config as save_dash_config
+            from dashboard_config import sync_wohnhaus_direct_series
+
+            dash = sync_wohnhaus_direct_series(load_dash_config(), cfg)
+            save_dash_config(dash)
             sync_ha_dashboard(cfg)
+            try:
+                from energy_timeseries_24h import record_sample
+
+                record_sample(os.path.dirname(__file__), force=True)
+            except Exception:
+                pass
             return jsonify({"ok": True, "path": str(path), "config": cfg})
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 500

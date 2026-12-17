@@ -321,7 +321,7 @@ def _normalize_pie_slice(entry: Dict[str, Any], prefix: str) -> Dict[str, Any]:
         "enabled": bool(entry.get("enabled", True)),
     }
     managed = str(entry.get("managed") or "").strip()
-    if managed in ("consumer", "verbrauch_gesamt"):
+    if managed in ("consumer", "verbrauch_gesamt", "wohnhaus_sensor"):
         out["managed"] = managed
     return out
 
@@ -344,7 +344,7 @@ def _normalize_line_series(entry: Dict[str, Any]) -> Dict[str, Any]:
         "enabled": bool(entry.get("enabled", True)),
     }
     managed = str(entry.get("managed") or "").strip()
-    if managed in ("consumer", "verbrauch_gesamt"):
+    if managed in ("consumer", "verbrauch_gesamt", "wohnhaus_sensor"):
         out["managed"] = managed
     return out
 
@@ -615,6 +615,106 @@ def sync_consumer_statistics(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 
+def wohnhaus_direct_sensors(mapping: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
+    """Ausgewählte Wohnhaus-Verbraucher als Solarman-Direktsensoren.
+
+    Jeder angetippte Sensor ist ein eigener Verbraucher für Linie und Kreis.
+    """
+    from ha_entity_mapping import _direct_sensor_name_for, load_config, normalize_field_entry
+
+    cfg = mapping if mapping is not None else load_config()
+    entry = normalize_field_entry(((cfg.get("fields") or {}).get("wohnhaus") or {}))
+    if not entry.get("enabled"):
+        return []
+    out: List[Dict[str, str]] = []
+    seen = set()
+    for sensor in entry.get("sensors") or []:
+        if not isinstance(sensor, dict):
+            continue
+        name = _direct_sensor_name_for(str(sensor.get("entity_id") or ""))
+        if not name or name in seen:
+            continue
+        sign = str(sensor.get("sign") or "+").strip()
+        if sign not in ("+", "-", "oder"):
+            sign = "+"
+        seen.add(name)
+        from dashboard_sources import direct_sensor_source
+
+        out.append(
+            {
+                "name": name,
+                "sign": sign,
+                "label": name,
+                "source": direct_sensor_source(sign, name),
+            }
+        )
+    return out
+
+
+def sync_wohnhaus_direct_series(
+    cfg: Dict[str, Any],
+    mapping: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Wohnhaus-Auswahl und Liniendiagramm/Kreis halten dieselben Verbraucher.
+
+    Ein angetippter Direktsensor erscheint als eigene Verbraucherlinie und
+    als Kreisscheibe. Abwahl schaltet genau diese Reihe aus.
+    """
+    selected = wohnhaus_direct_sensors(mapping)
+    sources = {item["source"] for item in selected}
+    lines = [dict(ser) for ser in (cfg.get("line_series") or []) if isinstance(ser, dict)]
+    pie = [dict(sl) for sl in (cfg.get("pie_consumption") or []) if isinstance(sl, dict)]
+
+    def _match(rows: List[Dict[str, Any]], source: str) -> Optional[Dict[str, Any]]:
+        for row in rows:
+            if row.get("source") == source and row.get("managed") == "wohnhaus_sensor":
+                return row
+        return None
+
+    for idx, item in enumerate(selected):
+        line = _match(lines, item["source"])
+        if line is None:
+            lines.append(
+                {
+                    "id": _fresh_stat_id(lines, _stat_slug("line", item["name"])),
+                    "label": item["label"],
+                    "source": item["source"],
+                    "color": _CONSUMER_COLORS[idx % len(_CONSUMER_COLORS)],
+                    "fill": False,
+                    "y_axis": "kw",
+                    "enabled": True,
+                    "managed": "wohnhaus_sensor",
+                }
+            )
+        else:
+            line["label"] = item["label"]
+            line["enabled"] = True
+            line["y_axis"] = "kw"
+        sl = _match(pie, item["source"])
+        if sl is None:
+            pie.append(
+                {
+                    "id": _fresh_stat_id(pie, _stat_slug("con", item["name"])),
+                    "label": item["label"],
+                    "source": item["source"],
+                    "color": _CONSUMER_COLORS[idx % len(_CONSUMER_COLORS)],
+                    "enabled": True,
+                    "managed": "wohnhaus_sensor",
+                }
+            )
+        else:
+            sl["label"] = item["label"]
+            sl["enabled"] = True
+
+    for row in lines + pie:
+        if row.get("managed") == "wohnhaus_sensor" and row.get("source") not in sources:
+            row["enabled"] = False
+
+    cfg["line_series"] = lines
+    cfg["pie_consumption"] = pie
+    return cfg
+
+
 def normalize_config(data: Dict[str, Any]) -> Dict[str, Any]:
     from flow_roles import normalize_flow_point_roles
 
@@ -647,7 +747,7 @@ def load_config() -> Dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            return normalize_config(data)
+            return sync_wohnhaus_direct_series(normalize_config(data))
     except Exception:
         pass
     return cfg
@@ -656,7 +756,9 @@ def load_config() -> Dict[str, Any]:
 def save_config(cfg: Dict[str, Any]) -> Path:
     path = CONFIG_PATHS[0]
     path.parent.mkdir(parents=True, exist_ok=True)
-    out = sanitize_chart_sources(assign_slots(normalize_config(deepcopy(cfg))))
+    out = sync_wohnhaus_direct_series(
+        sanitize_chart_sources(assign_slots(normalize_config(deepcopy(cfg))))
+    )
     out["updated_at"] = datetime.now(timezone.utc).isoformat()
     path.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
     return path
@@ -761,6 +863,8 @@ def sanitize_chart_sources(cfg: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("pie_generation", "pie_consumption", "line_series"):
         for item in cfg.get(key) or []:
             src = str(item.get("source") or "").strip()
+            if src.startswith("direct:"):
+                continue
             if src and src not in valid:
                 # Wohnhaus-Fallback wenn sichtbar
                 if key == "pie_consumption" and "wohnhaus" not in hidden_builtins(cfg):

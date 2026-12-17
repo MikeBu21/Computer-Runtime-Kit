@@ -1672,6 +1672,8 @@ def plan_load_actions(
     except Exception:
         hours_left = 72.0
     budget_kw = float(projection.get("miner_budget_kw") or (surplus_kwh / hours_left if hours_left > 0 else 0))
+    # PV-Prognose minus Verbrauch: <= 0 heißt Defizit, Planer-Budget bleibt führend.
+    horizon_deficit = float(surplus_kwh or 0) <= 0.05
     pv_kw = float(live.get("pv_kw") or 0)
     night_mode = pv_kw < 0.5
     # Morgen-Floor für Entladen/Nacht-Gate – NICHT projection.target_soc
@@ -1820,9 +1822,15 @@ def plan_load_actions(
         )
         or (run_through.get("high_soc") and pv_kw >= 1.0)
     )
-    # Live-Einspeisung vermeiden – auch nachts bei Hydro (PV=0) und SOC sicher
+    # Live-Einspeisung vermeiden – auch nachts bei Hydro (PV=0) und SOC sicher.
+    # Bei Horizont-Defizit reicht „Binding + etwas PV“ nicht: das hat den
+    # 7-Tage-Surplus-Check ausgehebelt und den Miner trotz 0 kWh Budget gestartet.
     export_mode = (
-        (binding == "export_avoidance" and (pv_kw >= 0.5 or live_export_kw >= learn_thr))
+        (
+            binding == "export_avoidance"
+            and not horizon_deficit
+            and (pv_kw >= 0.5 or live_export_kw >= learn_thr)
+        )
         or (live_export_kw >= learn_thr and soc_ok_for_export)
         or bool(run_through.get("treat_as_export"))
     )
@@ -1834,8 +1842,12 @@ def plan_load_actions(
         )
 
         lehr_peak_spill_boost = peak_spill_boost(state)
-        if not export_mode and should_peak_spill_resume(
-            config, state, live, export_mode=export_mode
+        if (
+            not export_mode
+            and not horizon_deficit
+            and should_peak_spill_resume(
+                config, state, live, export_mode=export_mode
+            )
         ):
             export_mode = True
             messages.append(
@@ -2015,7 +2027,10 @@ def plan_load_actions(
     }
     try:
         from control_algorithm.battery_protection import _live_battery_charge_kw
-        from control_algorithm.decision_arbitrator import plan_surplus_battery_charge
+        from control_algorithm.decision_arbitrator import (
+            learned_fill_ceiling_percent,
+            plan_surplus_battery_charge,
+        )
 
         # Kein max_battery_charge_kw in der Planer-Konfiguration. None = keine
         # erfundene kW-Decke; die Ampere-Grenze kennt nur das BMS.
@@ -2024,11 +2039,13 @@ def plan_load_actions(
         if raw_limit is not None and raw_limit != "":
             charge_limit = float(raw_limit)
         charge_now = _live_battery_charge_kw(live)
+        fill_ceiling = learned_fill_ceiling_percent(config, state, live=live)
+        state["fill_ceiling_percent"] = fill_ceiling
         charge_plan = plan_surplus_battery_charge(
             live_export_kw=live_export_kw,
             pv_surplus_kw=pv_surplus_now,
             soc_percent=float(soc) if soc is not None else None,
-            target_soc_percent=float(config.get("max_soc_percent") or 95.0),
+            target_soc_percent=fill_ceiling,
             charge_kw=charge_now,
             charge_limit_kw=charge_limit,
             learn_thr=learn_thr,
@@ -2062,11 +2079,53 @@ def plan_load_actions(
             "gestaffelt sparen (nicht alles aus, mathematisches Cap)."
         )
 
-    if export_mode and charge_plan.get("covers_export"):
-        # Der Überschuss steht im Lade-Soll. Hier kein zweites Mal Miner stapeln.
-        messages.append(
-            "Export-Floor: Überschuss liegt im Lade-Soll, Miner-Budget bleibt unverändert."
+    try:
+        from control_algorithm.decision_arbitrator import battery_can_absorb
+
+        _fill_ceiling = float(
+            state.get("fill_ceiling_percent")
+            or config.get("evening_soc_percent")
+            or config.get("max_soc_percent")
+            or 90.0
         )
+        _fill_band = float(config.get("max_soc_under_target_percent") or 5.0)
+        storage_can_absorb = battery_can_absorb(
+            soc_percent=float(soc) if soc is not None else None,
+            ceiling_percent=_fill_ceiling,
+            band_percent=_fill_band,
+            charge_at_limit=str(charge_plan.get("skipped") or "") == "at_limit",
+        )
+    except Exception:
+        storage_can_absorb = False
+    state["battery_can_absorb"] = storage_can_absorb
+    # Defizit und der Speicher kann noch laden: Export-Modus darf weder
+    # Budget anheben noch den späteren Resume-Check überspringen.
+    if horizon_deficit and storage_can_absorb and export_mode:
+        export_mode = False
+        messages.append(
+            "Defizit: Export-Modus aus – Horizont-Budget hat Vorrang, "
+            "solange der Speicher den Überschuss aufnehmen kann."
+        )
+    residual_needs_miner = export_for_miners_kw >= learn_thr or pv_for_miners_kw >= 0.5
+    # Planer-Budget bleibt, solange der Speicher den Überschuss aufnimmt
+    # und nach dem Lade-Soll kein Rest für einen Miner übrig ist.
+    planner_keeps_budget = bool(charge_plan.get("covers_export")) or (
+        storage_can_absorb and not residual_needs_miner
+    )
+
+    if export_mode and planner_keeps_budget:
+        # Der Überschuss steht im Lade-Soll oder der Speicher hat noch Platz
+        # unter der gelernten Decke. pv_kw*0.85 darf hier nicht hochziehen.
+        if charge_plan.get("covers_export"):
+            messages.append(
+                "Export-Floor: Überschuss liegt im Lade-Soll, Miner-Budget bleibt unverändert."
+            )
+        else:
+            messages.append(
+                "Export-Vermeidung: Speicher nimmt den Überschuss auf "
+                f"(Decke {float(state.get('fill_ceiling_percent') or 0):.0f} %) – "
+                f"Miner-Budget bleibt beim Planer ({budget_kw:.1f} kW)."
+            )
     elif export_mode:
         # Budget so hoch, dass Surplus/Export weg ist – Anker + Flex (Luftgekühlt)
         try:
@@ -2084,7 +2143,11 @@ def plan_load_actions(
             export_for_miners_kw + first_pwr + 0.5,
             surplus_now + (0.8 if high_soc else 0.0),
             first_pwr if export_for_miners_kw >= learn_thr or high_soc else 0.0,
-            pv_kw * 0.85 if binding == "export_avoidance" or high_soc else 0.0,
+            # 85 % der PV nur, wenn der Speicher nichts mehr aufnimmt.
+            pv_kw * 0.85
+            if (not storage_can_absorb)
+            and (binding == "export_avoidance" or high_soc)
+            else 0.0,
         )
         guard_floor = (
             float(state.get("export_guard_floor_kw") or 0)
@@ -2121,7 +2184,8 @@ def plan_load_actions(
                 running_load if (morning_threat and not morning_shed) else 0.0,
                 total_kw * 0.5
                 if (
-                    binding == "export_avoidance"
+                    not storage_can_absorb
+                    and binding == "export_avoidance"
                     and export_for_miners_kw >= 2.0
                 )
                 else 0.0,
@@ -2319,6 +2383,7 @@ def plan_load_actions(
             learn_thr=learn_thr,
             sustainable_cap=sustainable_for_cap,
             binding="morning_floor" if morning_threat else binding,
+            storage_can_absorb=bool(state.get("battery_can_absorb")),
             pv_kw=pv_kw,
             house_kw=_live_kw("house_kw", "wohnhaus_kw", "verbrauch_kw"),
             battery_power_kw=_live_kw("battery_power_kw", "battery_kw"),
@@ -3173,10 +3238,12 @@ def plan_load_actions(
             if defer_n:
                 messages.append(f"Kein Einschalten {ip}: {defer_why}")
                 continue
-            # Bei Export-Vermeidung: 7-Tage-Surplus-Gate überspringen
-            # (sonst blockiert need_kwh = power × 168h praktisch jedes Gerät)
+            # Export-Modus überspringt das 7-Tage-Gate nur, wenn der Speicher
+            # den Überschuss nicht aufnehmen kann. Bei Defizit (Surplus <= 0)
+            # bleibt der Planer führend – auch wenn export_mode noch gesetzt ist.
             need_kwh = pwr * hours_left
-            if not export_mode and surplus_kwh < need_kwh * 0.3:
+            export_may_skip_surplus = export_mode and not state.get("battery_can_absorb")
+            if not export_may_skip_surplus and surplus_kwh < need_kwh * 0.3:
                 continue
             ok, why = may_resume_by_priority_plan(
                 d,

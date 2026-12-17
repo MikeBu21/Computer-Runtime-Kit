@@ -6,9 +6,11 @@ import unittest
 
 from control_algorithm.decision_arbitrator import (
     arbitrate_load_decisions,
+    battery_can_absorb,
     compute_balanced_load_cap,
     compute_export_absorb_floor,
     export_priority_active,
+    learned_fill_ceiling_percent,
     plan_surplus_battery_charge,
     reconcile_export_guard,
     reserve_priority_active,
@@ -162,6 +164,54 @@ class TestSurplusBatteryCharge(unittest.TestCase):
             binding="survival_mode",
         )
         self.assertEqual(plan["skipped"], "soc_unknown")
+        self.assertAlmostEqual(plan["residual_export_kw"], 3.75)
+
+
+class TestFillCeilingGate(unittest.TestCase):
+    def test_ceiling_follows_learned_band_not_hard_max(self):
+        cfg = {"max_soc_percent": 95.0, "min_soc_percent": 35.0, "morning_soc_percent": 35.0}
+        state = {
+            "steering_learning": {
+                "params": {"band_max_target_pct": 89.0},
+            }
+        }
+        self.assertAlmostEqual(learned_fill_ceiling_percent(cfg, state), 89.0, places=1)
+
+    def test_storage_with_room_blocks_export_raise(self):
+        self.assertTrue(
+            battery_can_absorb(
+                soc_percent=54.0,
+                ceiling_percent=89.0,
+                band_percent=5.0,
+            )
+        )
+        self.assertFalse(
+            battery_can_absorb(
+                soc_percent=86.0,
+                ceiling_percent=89.0,
+                band_percent=5.0,
+            )
+        )
+        self.assertFalse(
+            battery_can_absorb(
+                soc_percent=54.0,
+                ceiling_percent=89.0,
+                charge_at_limit=True,
+            )
+        )
+
+    def test_charge_setpoint_uses_learned_ceiling(self):
+        plan = plan_surplus_battery_charge(
+            live_export_kw=3.75,
+            pv_surplus_kw=3.4,
+            soc_percent=85.0,
+            target_soc_percent=89.0,
+            charge_kw=1.0,
+            charge_limit_kw=None,
+            learn_thr=0.2,
+            near_target_band_percent=5.0,
+        )
+        self.assertEqual(plan["skipped"], "near_target")
         self.assertAlmostEqual(plan["residual_export_kw"], 3.75)
 
 

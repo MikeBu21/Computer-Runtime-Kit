@@ -60,12 +60,10 @@ def _custom_field_value(field: Dict[str, Any], snapshot: Optional[Dict[str, Any]
     from ha_entity_mapping import compute_field_value
 
     meta = {"value_type": "power_kw"}
-    if not snapshot:
-        return None
     return compute_field_value(
         {"enabled": True, "sensors": field.get("sensors") or []},
         meta,
-        snapshot,
+        snapshot or {},
     )
 
 
@@ -85,10 +83,9 @@ def _field_live_kw(field_key: str, cfg: Dict[str, Any], snapshot: Optional[Dict[
     entry = normalize_field_entry((ha_cfg.get("fields") or {}).get(field_key) or {})
     if not entry.get("enabled") or not entry.get("sensors"):
         return None
-    if not snapshot:
-        return None
+    # Solarman-Direktnamen brauchen keinen Home-Assistant-Snapshot.
     meta = FIELD_DEFINITIONS.get(field_key, {"value_type": "power_kw"})
-    return compute_field_value(entry, meta, snapshot)
+    return compute_field_value(entry, meta, snapshot or {})
 
 
 def _field_live_percent(field_key: str, cfg: Dict[str, Any], snapshot: Optional[Dict[str, Any]]) -> Optional[float]:
@@ -98,10 +95,46 @@ def _field_live_percent(field_key: str, cfg: Dict[str, Any], snapshot: Optional[
     entry = normalize_field_entry((ha_cfg.get("fields") or {}).get(field_key) or {})
     if not entry.get("enabled") or not entry.get("sensors"):
         return None
-    if not snapshot:
-        return None
     meta = FIELD_DEFINITIONS.get(field_key, {"value_type": "percent"})
-    return compute_field_value(entry, meta, snapshot)
+    return compute_field_value(entry, meta, snapshot or {})
+
+
+def direct_sensor_source(sign: str, name: str) -> str:
+    """Quellenkennung eines einzelnen Solarman-Direktsensors inkl. Vorzeichen."""
+    raw_sign = str(sign or "+").strip()
+    if raw_sign not in ("+", "-", "oder"):
+        raw_sign = "+"
+    return f"direct:{raw_sign}:{name}"
+
+
+def parse_direct_sensor_source(source: str) -> Optional[Dict[str, str]]:
+    text = str(source or "").strip()
+    if not text.startswith("direct:"):
+        return None
+    rest = text[7:]
+    sign, sep, name = rest.partition(":")
+    if not sep or sign not in ("+", "-", "oder"):
+        return {"sign": "+", "name": rest}
+    name = name.strip()
+    if not name:
+        return None
+    return {"sign": sign, "name": name}
+
+
+def _direct_mapped_sensor_kw(source: str) -> Optional[float]:
+    """kW eines angetippten Direktsensors. Home Assistant wird nicht gelesen."""
+    parsed = parse_direct_sensor_source(source)
+    if not parsed:
+        return None
+    from ha_entity_mapping import _direct_sensor_raw
+
+    raw = _direct_sensor_raw(parsed["name"])
+    if raw is None:
+        return None
+    kw = float(raw) / 1000.0
+    if parsed["sign"] == "-":
+        return -kw
+    return kw
 
 
 def _direct_role_numbers() -> Optional[Dict[str, Any]]:
@@ -131,6 +164,8 @@ def resolve_source_value(
     ha_cfg = ha_cfg or load_ha_config()
     dash_cfg = dash_cfg or load_dash_config()
     src = str(source or "").strip()
+    if src.startswith("direct:"):
+        return _direct_mapped_sensor_kw(src)
     if snapshot is None and src.startswith(("field.", "custom.")):
         snapshot = _load_ha_snapshot()
 

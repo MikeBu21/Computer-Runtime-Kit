@@ -4226,6 +4226,8 @@
           }
           loadCustomFlowMeta();
           updateFlowValues();
+          if (typeof updateEnergyLineChart === "function") updateEnergyLineChart();
+          if (typeof updateEnergyStats24h === "function") updateEnergyStats24h();
           setTimeout(closeFlowConfigModal, 900);
         })
         .catch(err => {

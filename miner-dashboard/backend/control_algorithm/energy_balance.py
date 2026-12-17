@@ -772,7 +772,24 @@ def _max_miner_kw_for_horizon(
                 binding = "proactive_discharge"
 
     export_kw = _export_avoidance_kw(config, state, live, now)
-    if export_kw is not None and export_kw > lo:
+    # 85-%-PV / Export-Soll darf das Horizont-Budget nur anheben, wenn der
+    # Speicher den Überschuss nicht mehr aufnimmt (Decke erreicht).
+    try:
+        from control_algorithm.decision_arbitrator import (
+            battery_can_absorb,
+            learned_fill_ceiling_percent,
+        )
+
+        _fill_band = float(config.get("max_soc_under_target_percent") or 5.0)
+        _fill_ceiling = learned_fill_ceiling_percent(config, state, live=live)
+        _storage_can_absorb = battery_can_absorb(
+            soc_percent=float(soc) if soc is not None else None,
+            ceiling_percent=_fill_ceiling,
+            band_percent=_fill_band,
+        )
+    except Exception:
+        _storage_can_absorb = False
+    if export_kw is not None and export_kw > lo and not _storage_can_absorb:
         sim_e = simulate_battery_horizon(
             config,
             state,
