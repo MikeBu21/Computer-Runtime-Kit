@@ -137,6 +137,52 @@ def _direct_mapped_sensor_kw(source: str) -> Optional[float]:
     return kw
 
 
+def _total_load_power_kw() -> Optional[float]:
+    """Beispiel der direkten Lesung, in kW. Home Assistant wird nicht gelesen."""
+    from ha_entity_mapping import _direct_sensor_raw
+
+    raw = _direct_sensor_raw("Beispiel")
+    if raw is None:
+        return None
+    return round(float(raw) / 1000.0, 3)
+
+
+def _consumer_role_kw(
+    flow: Dict[str, Any],
+    *,
+    ha_cfg: Optional[Dict[str, Any]],
+    dash_cfg: Optional[Dict[str, Any]],
+    snapshot: Optional[Dict[str, Any]],
+    battery_kw: Optional[float],
+    battery_soc: Optional[float],
+) -> Optional[float]:
+    """Summe der angehakten Verbraucher. Die Verbrauch-gesamt-Linie zählt nicht mit."""
+    from dashboard_config import consumer_points
+
+    total = 0.0
+    seen = False
+    for point in consumer_points(dash_cfg or {}):
+        source = str(point.get("source") or "")
+        if source in ("flow.verbrauch_gesamt", "flow.haus"):
+            continue
+        val = resolve_source_value(
+            source,
+            flow=flow,
+            ha_cfg=ha_cfg,
+            dash_cfg=dash_cfg,
+            snapshot=snapshot,
+            battery_kw=battery_kw,
+            battery_soc=battery_soc,
+        )
+        if val is None:
+            continue
+        total += float(val)
+        seen = True
+    if not seen:
+        return None
+    return round(total, 3)
+
+
 def _direct_role_numbers() -> Optional[Dict[str, Any]]:
     """Kachelwerte der direkten Lesung. None, wenn die Sensorliste fehlt."""
     try:
@@ -218,8 +264,22 @@ def resolve_source_value(
                 return float(numbers["pv_kw"])
             if key in ("grid", "kelag") and numbers.get("grid_kw") is not None:
                 return float(numbers["grid_kw"])
-            if key in ("haus", "wohnhaus", "verbrauch_gesamt") and numbers.get("house_kw") is not None:
+            if key in ("haus", "wohnhaus") and numbers.get("house_kw") is not None:
                 return float(numbers["house_kw"])
+            if key == "verbrauch_gesamt":
+                summed = _consumer_role_kw(
+                    flow,
+                    ha_cfg=ha_cfg,
+                    dash_cfg=dash_cfg,
+                    snapshot=snapshot,
+                    battery_kw=battery_kw,
+                    battery_soc=battery_soc,
+                )
+                if summed is not None:
+                    return summed
+                total_load = _total_load_power_kw()
+                if total_load is not None:
+                    return total_load
         if key == "battery_soc":
             if battery_soc is not None:
                 return float(battery_soc)

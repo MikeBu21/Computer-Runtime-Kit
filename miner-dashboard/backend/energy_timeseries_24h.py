@@ -454,6 +454,8 @@ def _build_timeseries_payload(
             {
                 "id": ser["id"],
                 "label": ser.get("label"),
+                "managed": ser.get("managed") or "",
+                "role": ser.get("role") or "",
                 "color": ser.get("color"),
                 "fill": bool(ser.get("fill")),
                 "y_axis": ser.get("y_axis", "kw"),
@@ -543,8 +545,12 @@ def _with_live_minute(
             put(str(series_id), numbers.get("pv_kw"), 2)
         elif source in ("field.kelag", "flow.grid"):
             put(str(series_id), numbers.get("grid_kw"), 2)
-        elif source in ("field.wohnhaus", "flow.verbrauch_gesamt", "flow.haus"):
+        elif source in ("field.wohnhaus", "flow.haus"):
             put(str(series_id), numbers.get("house_kw"), 2)
+        elif source == "flow.verbrauch_gesamt":
+            from dashboard_sources import resolve_source_value
+
+            put(str(series_id), resolve_source_value(source, flow={}), 2)
         elif source in ("flow.battery_soc", "field.battery_soc"):
             put(str(series_id), numbers.get("soc_percent"), 1)
         elif source in ("flow.battery_power", "field.battery_power"):

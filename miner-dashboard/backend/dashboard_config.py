@@ -507,8 +507,8 @@ def sync_consumer_statistics(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if match:
             match["label"] = point["label"]
             match["source"] = point["source"]
-            match["enabled"] = True
             match["managed"] = "consumer"
+            match["role"] = "verbraucher"
             continue
         pie.append(
             {
@@ -518,6 +518,7 @@ def sync_consumer_statistics(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 "color": _CONSUMER_COLORS[idx % len(_CONSUMER_COLORS)],
                 "enabled": True,
                 "managed": "consumer",
+                "role": "verbraucher",
             }
         )
 
@@ -548,7 +549,6 @@ def sync_consumer_statistics(cfg: Dict[str, Any]) -> Dict[str, Any]:
     else:
         total["label"] = "Verbrauch gesamt"
         total["source"] = "flow.verbrauch_gesamt"
-        total["enabled"] = True
         total["managed"] = "verbrauch_gesamt"
         total.setdefault("color", "#ffea00")
     cfg["pie_consumption"] = pie
@@ -563,11 +563,8 @@ def sync_consumer_statistics(cfg: Dict[str, Any]) -> Dict[str, Any]:
             if str(ser.get("label") or "") in _TOTAL_LINE_LABELS:
                 ser["label"] = "Verbrauch gesamt"
             ser["managed"] = "verbrauch_gesamt"
-            ser["enabled"] = True
             ser["y_axis"] = "kw"
-    if not any(
-        ser.get("source") == "flow.verbrauch_gesamt" and ser.get("enabled", True) for ser in lines
-    ):
+    if not any(ser.get("source") == "flow.verbrauch_gesamt" for ser in lines):
         lines.append(
             {
                 "id": "line_verbrauch",
@@ -590,22 +587,23 @@ def sync_consumer_statistics(cfg: Dict[str, Any]) -> Dict[str, Any]:
             None,
         )
         if match:
-            match["label"] = point["label"]
+            match["label"] = _consumer_line_label(point["label"])
             match["source"] = point["source"]
-            match["enabled"] = True
             match["managed"] = "consumer"
+            match["role"] = "verbraucher"
             match["y_axis"] = "kw"
             continue
         lines.append(
             {
                 "id": _fresh_stat_id(lines, _stat_slug("line", point["point"])),
-                "label": point["label"],
+                "label": _consumer_line_label(point["label"]),
                 "source": point["source"],
                 "color": _CONSUMER_COLORS[idx % len(_CONSUMER_COLORS)],
                 "fill": False,
                 "y_axis": "kw",
                 "enabled": True,
                 "managed": "consumer",
+                "role": "verbraucher",
             }
         )
     for ser in lines:
@@ -632,7 +630,7 @@ def wohnhaus_direct_sensors(mapping: Optional[Dict[str, Any]] = None) -> List[Di
         if not isinstance(sensor, dict):
             continue
         name = _direct_sensor_name_for(str(sensor.get("entity_id") or ""))
-        if not name or name in seen:
+        if not name or name in seen or name.casefold() == "beispiel":
             continue
         sign = str(sensor.get("sign") or "+").strip()
         if sign not in ("+", "-", "oder"):
@@ -649,6 +647,16 @@ def wohnhaus_direct_sensors(mapping: Optional[Dict[str, Any]] = None) -> List[Di
             }
         )
     return out
+
+
+def _consumer_line_label(name: str) -> str:
+    """Angehakte Verbraucher im Liniendiagramm als Verbraucher kennzeichnen."""
+    text = str(name or "").strip() or "Verbraucher"
+    if text.casefold() == "beispiel":
+        return text
+    if "verbraucher" in text.casefold():
+        return text
+    return text + " · Verbraucher"
 
 
 def sync_wohnhaus_direct_series(
@@ -677,19 +685,20 @@ def sync_wohnhaus_direct_series(
             lines.append(
                 {
                     "id": _fresh_stat_id(lines, _stat_slug("line", item["name"])),
-                    "label": item["label"],
+                    "label": _consumer_line_label(item["label"]),
                     "source": item["source"],
                     "color": _CONSUMER_COLORS[idx % len(_CONSUMER_COLORS)],
                     "fill": False,
                     "y_axis": "kw",
                     "enabled": True,
                     "managed": "wohnhaus_sensor",
+                    "role": "verbraucher",
                 }
             )
         else:
-            line["label"] = item["label"]
-            line["enabled"] = True
+            line["label"] = _consumer_line_label(item["label"])
             line["y_axis"] = "kw"
+            line["role"] = "verbraucher"
         sl = _match(pie, item["source"])
         if sl is None:
             pie.append(
@@ -704,10 +713,12 @@ def sync_wohnhaus_direct_series(
             )
         else:
             sl["label"] = item["label"]
-            sl["enabled"] = True
+            sl["role"] = "verbraucher"
 
     for row in lines + pie:
         if row.get("managed") == "wohnhaus_sensor" and row.get("source") not in sources:
+            row["enabled"] = False
+        if str(row.get("label") or "").strip().casefold() == "beispiel":
             row["enabled"] = False
 
     cfg["line_series"] = lines

@@ -3600,7 +3600,7 @@ def _choose_import_mode(
 
 
 def _configured_house_kw() -> Optional[float]:
-    """Hauslast: Total Load Power der direkten Lesung, sonst die Verbrauchersumme."""
+    """Hauslast: Beispiel der direkten Lesung, sonst die Verbrauchersumme."""
     try:
         from bms_handoff import direct_is_fresh, last_direct
         from miner_flow_data import direct_role_numbers
@@ -6900,11 +6900,11 @@ def _shadow_read_measurements(settings: Dict[str, Any]) -> None:
             direct["sensors"] = []
             sensor_error = sensor_error or str(exc)
         direct["pv_kw"] = _pv_kw_from_sensors(pv_w, direct["sensors"])
-        if _sensor_watts(direct["sensors"], "Total Grid Power") == "NA":
+        if _sensor_watts(direct["sensors"], "Beispiel") == "NA":
             direct["grid_kw"] = None
-        if _sensor_watts(direct["sensors"], "Battery Power") == "NA":
+        if _sensor_watts(direct["sensors"], "Beispiel") == "NA":
             direct["battery_kw"] = None
-        if _sensor_watts(direct["sensors"], "Battery SOC") == "NA":
+        if _sensor_watts(direct["sensors"], "Beispiel") == "NA":
             direct["soc_percent"] = None
         if sensor_error:
             direct["sensor_error"] = sensor_error
@@ -6941,9 +6941,9 @@ def _sensor_watts(rows: List[Dict[str, Any]], name: str):
 def _pv_kw_from_sensors(string_watts: float, rows: List[Dict[str, Any]]):
     """PV1+PV2 plus Mikroinverter. Ein abgelaufener Sensor macht die Summe zu NA."""
     parts = [
-        _sensor_watts(rows, "PV1 Power"),
-        _sensor_watts(rows, "PV2 Power"),
-        _sensor_watts(rows, "Microinverter Power"),
+        _sensor_watts(rows, "Beispiel"),
+        _sensor_watts(rows, "Beispiel"),
+        _sensor_watts(rows, "Beispiel"),
     ]
     if any(part == "NA" for part in parts):
         return None

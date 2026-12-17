@@ -533,7 +533,7 @@ def parse_json_to_config(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 # Alte HA-Entity-IDs → Solarman-Direktnamen (gleiche Messwerte, ohne Home Assistant).
 _DIRECT_SENSOR_ALIASES = {
-    "sensor.192_168_1_176_load_ups_power": "Beispiel",
+    "sensor.192_168_1_176_load_ups_power": "Load UPS Power",
     "sensor.192_168_1_176_load_ups_l1_power": "Load UPS L1 Power",
     "sensor.192_168_1_176_load_ups_l2_power": "Load UPS L2 Power",
     "sensor.192_168_1_176_load_ups_l3_power": "Load UPS L3 Power",
@@ -541,9 +541,16 @@ _DIRECT_SENSOR_ALIASES = {
     "sensor.inverter_2_load_l1_power": "Load L1 Power",
     "sensor.inverter_2_load_l2_power": "Load L2 Power",
     "sensor.inverter_2_load_l3_power": "Load L3 Power",
-    "Beispiel": "Microinverter Power",
-    "sensor.192_168_1_176_microinverter_power": "Microinverter Power",
-    "sensor.192_168_1_176_total_load_power": "Total Load Power",
+    "sensor.inverter_2_microinverter_power": "Beispiel",
+    "sensor.192_168_1_176_microinverter_power": "Beispiel",
+    "sensor.192_168_1_176_total_load_power": "Beispiel",
+    "sensor.192_168_1_176_external_power": "Beispiel",
+    "sensor.192_168_1_176_battery": "Beispiel",
+    "sensor.192_168_1_176_battery_power": "Beispiel",
+    "sensor.inverter_external_power": "Beispiel",
+    "sensor.inverter_battery_power": "Beispiel",
+    "sensor.inverter_2_power": "Load Power",
+    "beispiel": "Beispiel",
 }
 
 
@@ -622,7 +629,7 @@ def compute_field_value(
 ) -> Optional[float]:
     """Summiert alle zugeordneten Sensoren mit +/- Vorzeichen.
 
-    Solarman-Direktnamen (z. B. Beispiel, Load Power) und bekannte
+    Solarman-Direktnamen (z. B. Load UPS Power, Load Power) und bekannte
     HA-Aliase werden aus der direkten Lesung gelesen — Home Assistant nicht nötig.
     """
     from energy_monitor.ha_live_reader import (
