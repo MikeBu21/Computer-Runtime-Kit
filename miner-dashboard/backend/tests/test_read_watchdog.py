@@ -165,11 +165,21 @@ class SensorDecodeTests(unittest.TestCase):
                 {"name": "Total Load Power", "value": 0, "unit": "W"},
             ]
         }
-        bound = direct_flow_tile_binding(sample)
+        mapping = {
+            "fields": {
+                "pv": {
+                    "enabled": True,
+                    "sensors": [
+                        {"entity_id": "PV1 Power", "sign": "+"},
+                        {"entity_id": "PV2 Power", "sign": "+"},
+                    ],
+                }
+            }
+        }
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapping):
+            bound = direct_flow_tile_binding(sample)
         self.assertEqual(bound["pv"], "0.5")
         self.assertEqual(bound["sensors"]["pv"], ["PV1 Power", "PV2 Power"])
-        self.assertEqual(bound["micro_kw"], 0.5)
-        self.assertEqual(bound["generation_kw"], 1.0)
         self.assertNotIn("Microinverter Power", bound["sensors"]["pv"])
 
     def test_load_ups_and_load_power_come_from_solarman_direct(self) -> None:
@@ -272,11 +282,11 @@ class SensorDecodeTests(unittest.TestCase):
             bound_oder = direct_flow_tile_binding(sample)
         self.assertEqual(bound_oder["haus"], "1.2")
 
-        # Ohne Zuordnung: Total Load Power, nicht UPS+Load.
+        # Ohne Zuordnung bleibt Wohnhaus leer. Kein stiller Ersatz durch Total Load Power.
         with mock.patch("ha_entity_mapping.load_config", return_value={"fields": {}}):
             bound_fallback = direct_flow_tile_binding(sample)
-        self.assertEqual(bound_fallback["haus"], "2")
-        self.assertEqual(bound_fallback["sensors"]["haus"], ["Total Load Power"])
+        self.assertEqual(bound_fallback["haus"], "n/a")
+        self.assertEqual(bound_fallback["sensors"]["haus"], [])
 
     def test_every_sensor_keeps_its_value_for_one_minute_then_shows_na(self) -> None:
         from solarman_sensors import clear_sensor_hold, hold_sensor_rows

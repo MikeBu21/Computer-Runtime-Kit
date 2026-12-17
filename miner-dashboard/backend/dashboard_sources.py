@@ -137,14 +137,21 @@ def _direct_mapped_sensor_kw(source: str) -> Optional[float]:
     return kw
 
 
-def _total_load_power_kw() -> Optional[float]:
-    """Total Load Power der direkten Lesung, in kW. Home Assistant wird nicht gelesen."""
-    from ha_entity_mapping import _direct_sensor_raw
+def _field_is_direct_names_only(field_key: str, ha_cfg: Optional[Dict[str, Any]]) -> bool:
+    """True, wenn das Feld nur Solarman-Namen hat und keine sensor.*-Entity."""
+    from ha_entity_mapping import _looks_like_ha_entity, normalize_field_entry
 
-    raw = _direct_sensor_raw("Total Load Power")
-    if raw is None:
-        return None
-    return round(float(raw) / 1000.0, 3)
+    entry = normalize_field_entry(((ha_cfg or {}).get("fields") or {}).get(field_key) or {})
+    sensors = entry.get("sensors") or []
+    if not entry.get("enabled") or not sensors:
+        return False
+    for sensor in sensors:
+        entity_id = str(sensor.get("entity_id") or "").strip()
+        if not entity_id or entity_id.casefold() == "beispiel":
+            return True
+        if _looks_like_ha_entity(entity_id):
+            return False
+    return True
 
 
 def _consumer_role_kw(
@@ -217,6 +224,11 @@ def resolve_source_value(
 
     if src.startswith("field."):
         key = src[6:]
+        meta = __import__("ha_entity_mapping", fromlist=["FIELD_DEFINITIONS"]).FIELD_DEFINITIONS.get(key, {})
+        if _field_is_direct_names_only(key, ha_cfg):
+            if meta.get("value_type") == "percent":
+                return _field_live_percent(key, ha_cfg, snapshot)
+            return _field_live_kw(key, ha_cfg, snapshot)
         numbers = _direct_role_numbers()
         direct_key = {
             "pv": "pv_kw",
@@ -227,7 +239,6 @@ def resolve_source_value(
         }.get(key)
         if numbers and direct_key and numbers.get(direct_key) is not None:
             return float(numbers[direct_key])
-        meta = __import__("ha_entity_mapping", fromlist=["FIELD_DEFINITIONS"]).FIELD_DEFINITIONS.get(key, {})
         if meta.get("value_type") == "percent":
             return _field_live_percent(key, ha_cfg, snapshot)
         val = _field_live_kw(key, ha_cfg, snapshot)
@@ -277,9 +288,6 @@ def resolve_source_value(
                 )
                 if summed is not None:
                     return summed
-                total_load = _total_load_power_kw()
-                if total_load is not None:
-                    return total_load
         if key == "battery_soc":
             if battery_soc is not None:
                 return float(battery_soc)

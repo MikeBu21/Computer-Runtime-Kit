@@ -108,6 +108,8 @@ class SolarmanDisplayTests(unittest.TestCase):
         }
         mapping = _mapping(("Load UPS Power", "+"))
         with mock.patch("bms_handoff.last_direct", return_value=sample), mock.patch(
+            "bms_handoff.direct_is_fresh", return_value=True
+        ), mock.patch(
             "ha_entity_mapping.load_config", return_value=mapping
         ), mock.patch("dashboard_sources._load_ha_snapshot", return_value=None):
             value = dashboard_sources.resolve_source_value("field.wohnhaus", flow={})

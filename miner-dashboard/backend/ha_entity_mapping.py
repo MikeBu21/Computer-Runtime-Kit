@@ -550,7 +550,6 @@ _DIRECT_SENSOR_ALIASES = {
     "sensor.inverter_external_power": "Total Grid Power",
     "sensor.inverter_battery_power": "Battery Power",
     "sensor.inverter_2_power": "Load Power",
-    "beispiel": "Microinverter Power",
 }
 
 
