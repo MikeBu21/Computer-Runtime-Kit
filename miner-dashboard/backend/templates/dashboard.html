@@ -3709,7 +3709,7 @@
       const mapped = list.map(row => {
         const name = String((row && row.name) || "").trim();
         if (!name) return null;
-        const group = String(row.group || "").strip();
+        const group = String(row.group || "").trim();
         const groupFold = group.toLowerCase();
         const nameFold = name.toLowerCase();
         // Update-Ballast weg; Upload nur für bekannte Last-Gesamtwerte behalten.
