@@ -3816,8 +3816,8 @@ def clean_hacs_once(version: Optional[int] = None) -> str:
     return message
 
 
-HA_REINSTALL_VERSION = 109
-HA_REINSTALL_FLAG = "ha_reinstall_109_done"
+HA_REINSTALL_VERSION = 111
+HA_REINSTALL_FLAG = "ha_reinstall_111_done"
 _HA_KEEP_SCRIPTS = ("ha_data_bridge.py", "ha_bridge_token.py")
 _HA_UNIT = """[Unit]
 Description=Home Assistant
@@ -4105,7 +4105,7 @@ def reinstall_home_assistant_fresh(layout: Optional[_HaLayout] = None) -> str:
 
 
 def clean_ha_reinstall_once(version: Optional[int] = None) -> str:
-    """Installiert Home Assistant nur bei Version 109 neu, genau einmal."""
+    """Installiert Home Assistant nur bei Version 111 neu, genau einmal."""
     state = load_state()
     if state.get(HA_REINSTALL_FLAG):
         return ""
@@ -4171,7 +4171,7 @@ def start_auto_update() -> None:
     ).start()
     threading.Thread(
         target=clean_ha_reinstall_once,
-        name="ha-reinstall-109-once",
+        name="ha-reinstall-111-once",
         daemon=True,
     ).start()
     threading.Thread(target=_auto_update_loop, name="public-update-watch", daemon=True).start()

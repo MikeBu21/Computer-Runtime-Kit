@@ -856,37 +856,39 @@ class HacsEntityClean106Tests(unittest.TestCase):
             self.assertEqual([item["entity_id"] for item in entities], ["sensor.other"])
 
 
-class HomeAssistantReinstall109Tests(unittest.TestCase):
-    def test_reinstall_runs_once_only_on_version_109_and_not_inside_miner(self):
+class HomeAssistantReinstall111Tests(unittest.TestCase):
+    def test_reinstall_runs_once_only_on_version_111_and_not_inside_miner(self):
         self.assertFalse(pu._ha_root_is_live_install(pu.REPO_ROOT / "homeassistant"))
         self.assertTrue(pu._ha_root_is_live_install(Path.home() / "homeassistant"))
+        self.assertIn("_provision_ha_owner", pu.reinstall_home_assistant_fresh.__code__.co_names)
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
             calls = []
 
-            def write_state(version, installed):
-                state_path.write_text(
-                    json.dumps({"local_version": version, "last_installed_version": installed}),
-                    encoding="utf-8",
-                )
+            def write_state(version, installed, extra=None):
+                payload = {"local_version": version, "last_installed_version": installed}
+                if extra:
+                    payload.update(extra)
+                state_path.write_text(json.dumps(payload), encoding="utf-8")
 
             def fake_reinstall():
                 calls.append("reinstall")
-                return "Home Assistant neu installiert."
+                return "Home Assistant neu installiert. Besitzerkonto angelegt."
 
-            write_state(108, 108)
+            write_state(110, 110, {"ha_reinstall_107_done": True, "ha_reinstall_109_done": True})
             with patch.object(pu, "STATE_FILE", state_path), patch.object(
                 pu, "reinstall_home_assistant_fresh", side_effect=fake_reinstall
             ):
-                self.assertEqual(pu.clean_ha_reinstall_once(108), "")
-                write_state(109, 108)
-                self.assertEqual(pu.clean_ha_reinstall_once(109), "")
+                self.assertEqual(pu.clean_ha_reinstall_once(110), "")
+                write_state(111, 110, {"ha_reinstall_107_done": True})
+                self.assertEqual(pu.clean_ha_reinstall_once(111), "")
                 self.assertEqual(calls, [])
-                write_state(109, 109)
-                note = pu.clean_ha_reinstall_once(109)
+                write_state(111, 111, {"ha_reinstall_107_done": True, "ha_reinstall_109_done": True})
+                note = pu.clean_ha_reinstall_once(111)
                 self.assertIn("neu installiert", note)
+                self.assertIn("Besitzerkonto", note)
                 self.assertEqual(calls, ["reinstall"])
-                self.assertEqual(pu.clean_ha_reinstall_once(109), "")
+                self.assertEqual(pu.clean_ha_reinstall_once(111), "")
                 self.assertEqual(calls, ["reinstall"])
             saved = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertTrue(saved["ha_reinstall_109_done"])
+            self.assertTrue(saved["ha_reinstall_111_done"])
