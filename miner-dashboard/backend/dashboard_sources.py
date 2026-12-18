@@ -219,8 +219,8 @@ def resolve_source_value(
     src = str(source or "").strip()
     if src.startswith("direct:"):
         return _direct_mapped_sensor_kw(src)
-    if snapshot is None and src.startswith(("field.", "custom.")):
-        snapshot = _load_ha_snapshot()
+    # Feld- und eigene Werte kommen aus den Direktnamen. Kein Home-Assistant-Snapshot.
+    snapshot = snapshot or {}
 
     if src.startswith("field."):
         key = src[6:]

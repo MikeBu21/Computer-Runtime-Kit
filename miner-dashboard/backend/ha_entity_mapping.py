@@ -160,8 +160,8 @@ def _default_fields() -> Dict[str, Dict[str, Any]]:
         "kelag": {"enabled": True, "entity_id": "", "sensors": []},
         "pv": {"enabled": True, "entity_id": "", "sensors": []},
         "wasserkraft": {"enabled": False, "entity_id": "", "sensors": []},
-        "wohnhaus": {"enabled": False, "entity_id": "", "sensors": []},
-        "betrieb": {"enabled": True, "entity_id": "", "sensors": []},
+        "wohnhaus": {"enabled": True, "entity_id": "", "sensors": []},
+        "betrieb": {"enabled": False, "entity_id": "", "sensors": []},
         "bezug": {"enabled": False, "entity_id": "", "sensors": []},
         "lieferung": {"enabled": False, "entity_id": "", "sensors": []},
         "erzeugung_gesamt": {"enabled": False, "entity_id": "", "sensors": []},
@@ -531,43 +531,17 @@ def parse_json_to_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 
-# Alte HA-Entity-IDs → Solarman-Direktnamen (gleiche Messwerte, ohne Home Assistant).
-_DIRECT_SENSOR_ALIASES = {
-    "sensor.192_168_1_176_load_ups_power": "Load UPS Power",
-    "sensor.192_168_1_176_load_ups_l1_power": "Load UPS L1 Power",
-    "sensor.192_168_1_176_load_ups_l2_power": "Load UPS L2 Power",
-    "sensor.192_168_1_176_load_ups_l3_power": "Load UPS L3 Power",
-    "sensor.inverter_2_load_power": "Load Power",
-    "sensor.inverter_2_load_l1_power": "Load L1 Power",
-    "sensor.inverter_2_load_l2_power": "Load L2 Power",
-    "sensor.inverter_2_load_l3_power": "Load L3 Power",
-    "sensor.inverter_2_microinverter_power": "Microinverter Power",
-    "sensor.192_168_1_176_microinverter_power": "Microinverter Power",
-    "sensor.192_168_1_176_total_load_power": "Total Load Power",
-    "sensor.192_168_1_176_external_power": "Total Grid Power",
-    "sensor.192_168_1_176_battery": "Battery SOC",
-    "sensor.192_168_1_176_battery_power": "Battery Power",
-    "sensor.inverter_external_power": "Total Grid Power",
-    "sensor.inverter_battery_power": "Battery Power",
-    "sensor.inverter_2_power": "Load Power",
-}
-
-
 def _looks_like_ha_entity(entity_id: str) -> bool:
     text = str(entity_id or "").strip()
     return "." in text and text.split(".", 1)[0].islower()
 
 
 def _direct_sensor_name_for(entity_id: str) -> Optional[str]:
+    """Nur Solarman-Direktnamen. Home-Assistant-Entity-IDs werden nicht aufgelöst."""
     raw_id = str(entity_id or "").strip()
-    if not raw_id:
+    if not raw_id or raw_id.casefold() == "beispiel" or _looks_like_ha_entity(raw_id):
         return None
-    alias = _DIRECT_SENSOR_ALIASES.get(raw_id.casefold())
-    if alias:
-        return alias
-    if not _looks_like_ha_entity(raw_id):
-        return raw_id
-    return None
+    return raw_id
 
 
 def _direct_sensor_raw(name: str) -> Optional[float]:
@@ -602,23 +576,20 @@ def _resolve_mapped_sensor_value(
     snapshot: Dict[str, Any],
     ha_parser,
 ) -> Optional[float]:
-    """Direktsensor zuerst (Name oder HA-Alias), sonst Home-Assistant-Entity."""
+    """Wert eines gespeicherten Direktnamens. Home Assistant wird nicht gelesen."""
+    del snapshot, ha_parser
     raw_id = str(entity_id or "").strip()
     if not raw_id:
         return None
     direct_name = _direct_sensor_name_for(raw_id)
-    if direct_name:
-        raw = _direct_sensor_raw(direct_name)
-        if raw is not None:
-            if value_type == "percent":
-                return float(raw)
-            return float(raw) / 1000.0
-    if not snapshot or not _looks_like_ha_entity(raw_id):
+    if not direct_name:
         return None
-    from energy_monitor.ha_live_reader import _find_entity
-
-    entity = _find_entity(snapshot, raw_id)
-    return ha_parser(entity)
+    raw = _direct_sensor_raw(direct_name)
+    if raw is None:
+        return None
+    if value_type == "percent":
+        return float(raw)
+    return float(raw) / 1000.0
 
 
 def compute_field_value(
@@ -672,16 +643,12 @@ def compute_field_value(
 def live_values_for_mapping(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Aktuelle Live-Werte für die Zuordnungs-UI."""
     from energy_monitor.ha_live_reader import (
-        load_snapshot,
         parse_entity_percent,
         parse_entity_power_kw,
     )
 
     cfg = cfg or load_config()
-    try:
-        snapshot = load_snapshot()
-    except Exception:
-        snapshot = {}
+    snapshot = {}
 
     type_parsers = {
         "power_kw": lambda e: parse_entity_power_kw(e, signed=False),

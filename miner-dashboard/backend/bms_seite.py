@@ -1966,34 +1966,18 @@ _HA_DISPLAY_FIELDS = (
 
 
 def read_control_logger_powers() -> Dict[str, Optional[float]]:
-    """Ladestand, Batterie, Netz und PV ausschließlich aus Home Assistant.
-
-    Die Zuordnung steht in ha_entity_mapping (Felder battery_soc, battery_power,
-    kelag, pv) inklusive Vorzeichen. Modbus-Register werden dafür nicht gelesen.
-    """
+    """Ladestand, Batterie, Netz und PV aus der letzten direkten Lesung."""
     try:
-        from ha_entity_mapping import (
-            FIELD_DEFINITIONS,
-            compute_field_value,
-            load_config,
-            normalize_field_entry,
-        )
-        from energy_monitor.ha_live_reader import load_snapshot
-
-        cfg = load_config()
-        snapshot = load_snapshot()
-        fields = cfg.get("fields") or {}
+        from bms_handoff import direct_is_fresh, last_direct
     except Exception:
         return _empty_logger_powers()
+    sample = last_direct()
+    if not direct_is_fresh(sample):
+        return _empty_logger_powers()
     out = _empty_logger_powers()
-    for key, field_name in _HA_DISPLAY_FIELDS:
-        entry = normalize_field_entry(fields.get(field_name) or {})
-        if not entry.get("enabled") or not entry.get("sensors"):
-            continue
-        try:
-            out[key] = compute_field_value(entry, FIELD_DEFINITIONS[field_name], snapshot)
-        except Exception:
-            out[key] = None
+    for key, _field_name in _HA_DISPLAY_FIELDS:
+        value = sample.get(key)
+        out[key] = None if value is None else float(value)
     return out
 
 
@@ -2625,15 +2609,20 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
     if "real_mode" in updates:
         wanted = bool(updates["real_mode"])
         if data["real_mode"] and not wanted:
-            # Ausschalten schreibt die Elektrikerwerte immer zurück, auch nach einem Sockmin.
-            _soc_floor_released = False
-            _needs_release = True
-            data["release_pending"] = True
-            _release_sent = False
-            _release_attempts = 0
-            _release_pause_until = 0.0
-            _release_cooldown_until = 0.0
-            _clear_release_block()
+            # Sockel-Stopp hat die Freigabe schon. Nochmal ausschalten startet sie nicht neu.
+            if data.get("soc_stop") and not data.get("release_pending"):
+                _needs_release = False
+                data["release_pending"] = False
+            else:
+                # Ausschalten schreibt die Elektrikerwerte zurück, auch nach einem Sockmin.
+                _soc_floor_released = False
+                _needs_release = True
+                data["release_pending"] = True
+                _release_sent = False
+                _release_attempts = 0
+                _release_pause_until = 0.0
+                _release_cooldown_until = 0.0
+                _clear_release_block()
         if wanted and not data["real_mode"] and data.get("soc_stop"):
             # Nur über dem einheitlichen Sock% freigeben. Fehlende oder
             # widersprüchliche Sock%-Werte halten den Stopp und verhindern Schreiben.
@@ -2802,32 +2791,18 @@ _sampler_started = False
 
 
 def _read_live_now() -> Dict[str, Any]:
-    """Ladestand, Batterie, PV und Netz.
+    """Ladestand, Batterie, PV und Netz nur aus der direkten Lesung."""
+    from bms_handoff import direct_is_fresh, last_direct
 
-    Liegt eine frische Direktlesung vor und Home Assistant hat keine Werte,
-    gilt die Direktlesung. Ein abweichender Snapshot bleibt der Ersatz.
-    """
-    from bms_handoff import direct_is_fresh, last_direct, prefer_direct_measurements
-
-    powers = read_control_logger_powers()
-    ha_empty = all(powers.get(key) is None for key in ("soc_percent", "battery_kw", "grid_kw", "pv_kw"))
     direct = last_direct()
-    if (prefer_direct_measurements() or ha_empty) and direct_is_fresh(direct):
-        return {
-            "soc_percent": direct.get("soc_percent"),
-            "battery_kw": direct.get("battery_kw"),
-            "grid_kw": direct.get("grid_kw"),
-            "pv_kw": direct.get("pv_kw"),
-            "load_kw": _configured_house_kw(),
-            "source": "direct",
-        }
+    fresh = direct_is_fresh(direct)
     return {
-        "soc_percent": powers.get("soc_percent"),
-        "battery_kw": powers.get("battery_kw"),
-        "grid_kw": powers.get("grid_kw"),
-        "pv_kw": powers.get("pv_kw"),
+        "soc_percent": direct.get("soc_percent") if fresh else None,
+        "battery_kw": direct.get("battery_kw") if fresh else None,
+        "grid_kw": direct.get("grid_kw") if fresh else None,
+        "pv_kw": direct.get("pv_kw") if fresh else None,
         "load_kw": _configured_house_kw(),
-        "source": "Home Assistant",
+        "source": "direct",
     }
 
 
@@ -3741,17 +3716,7 @@ def _purchase_hold_above_sockel(
 
 
 def _sample_is_stale(live: Optional[Dict[str, Any]]) -> bool:
-    """Probe älter als ein Schreibtakt. Ohne Zeitstempel gilt der übergebene Stand.
-
-    Home-Assistant-Proben zusätzlich nach dem Snapshot-Stempel. Ein neu gesetzter
-    lokaler Stempel auf einer stehengebliebenen Datei ist keine frische Messung.
-    """
-    source = str((live or {}).get("source") or "")
-    if source in ("Home Assistant", "home_assistant"):
-        from bms_handoff import snapshot_is_stale
-
-        if snapshot_is_stale():
-            return True
+    """Probe älter als ein Schreibtakt. Ohne Zeitstempel gilt der übergebene Stand."""
     if not live or "sampled_at" not in live:
         return False
     try:
@@ -5382,7 +5347,7 @@ def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], r
             done = []
         # Abschluss erst nach dem letzten Schreiben: Sock% und kritische Elektrikerwerte
         # (Max-Laden, Netzladen, …). Ein ok mitten in der Folge zählt nicht als fertig.
-        final_rows = [row for row in prepared if _final_pass_register(row[0])]
+        final_rows = [row for row in pending if _final_pass_register(row[0])]
         if final_rows and not missed and not aborted:
             time.sleep(SOC_STABLE_GAP_SEC)
             fallen = _reread_pass_rows(
@@ -5749,8 +5714,7 @@ def apply_write(
         # Geplanter Zukauf bei Netz 0: ein früherer Lade-Soll darf das Register nicht blockieren.
         settings = save_settings({"surplus_charge_hold": False, "surplus_charge_kw": 0.0})
     if (
-        settings.get("real_mode")
-        and not commanded_export
+        not commanded_export
         and not settings.get("manual_off")
         and not keep_import
         and _export_must_charge(settings, live)
@@ -6027,84 +5991,9 @@ def _ha_matches(entity: str, expected: str, current: str) -> bool:
 
 
 def _sync_ha_release(settings: Optional[Dict[str, Any]] = None, keep_grid_charge: bool = False) -> List[str]:
-    """Nach dem Ausschalten HA auf die Standeinstellung setzen und zurücklesen.
-
-    Der Home-Assistant-Schreibweg bleibt aus, solange die Übergabe ihn nicht freigibt.
-    Der Dienst selbst wird dabei nicht gestoppt.
-
-    Solar Sell folgt dem Elektriker-Soll. Mikrowechselrichter und Export-Abschaltung aus.
-    Weicht der gelesene Zustand ab, kommt die Stelle in der Fehlerliste zurück.
-    keep_grid_charge: bestätigtes Modbus-Netzladen nicht per Home Assistant ausknipsen.
-    """
-    from bms_handoff import state as handoff_state
-
-    if not handoff_state().get("ha_register_writes_enabled"):
-        return []
-    try:
-        from ha_device_control import ha_service, read_ha_entity_state
-    except Exception as exc:
-        return [f"Home Assistant nicht erreichbar: {exc}"]
-    idle_w = _idle_grid_w(settings)
-    work_name = "Export First" if _idle_work_mode(settings) == WORK_MODE_EXPORT_FIRST else "Zero Export To CT"
-    pattern_name = "Battery First" if _idle_energy_pattern(settings) == ENERGY_PATTERN_BATTERY_FIRST else "Load First"
-    solar_service = "turn_on" if _install_solar_sell(settings) else "turn_off"
-    charge_on = _install_grid_charge(settings) or keep_grid_charge
-    charge_service = "turn_on" if charge_on else "turn_off"
-    micro_service = "turn_on" if _install_microinverter(settings) else "turn_off"
-    cutoff_service = "turn_on" if _flag_pref(settings, "install_export_cutoff", False) else "turn_off"
-    # Entity-IDs folgen der Logger-IP aus Energie / Netzbezug. Punkte werden Unterstriche.
-    token = _ha_entity_token(settings)
-    if not token:
-        return ["Logger-IP fehlt, Home Assistant wurde nicht gesetzt."]
-    prefix = f"number.{token}"
-    select = f"select.{token}"
-    switch = f"switch.{token}"
-    wanted = [
-        ("number", "set_value", f"{prefix}_zero_export_power", {"value": idle_w}),
-        ("number", "set_value", f"{prefix}_grid_peak_shaving", {"value": _idle_peak_w(settings)}),
-        ("number", "set_value", f"{prefix}_battery_grid_charging_current", {"value": _install_grid_charge_a(settings)}),
-        ("select", "select_option", f"{select}_work_mode", {"option": work_name}),
-        ("select", "select_option", f"{select}_energy_pattern", {"option": pattern_name}),
-        ("switch", charge_service, f"{switch}_battery_grid_charging", {}),
-        ("switch", solar_service, f"{switch}_export_surplus", {}),
-        ("switch", micro_service, f"{switch}_microinverter", {}),
-        ("switch", cutoff_service, f"{switch}_microinverter_export_cut_off", {}),
-    ]
-    socs = _coerce_program_list((settings or {}).get("program_soc"), highest=100)
-    powers = _coerce_program_list((settings or {}).get("program_power"))
-    charges = _coerce_program_list((settings or {}).get("program_charging"))
-    if socs and powers and charges:
-        charge_names = {0: "Disabled", 1: "Grid", 2: "Generator", 3: "Both"}
-        for index in range(PROGRAM_SLOTS):
-            slot = index + 1
-            charge_name = charge_names.get(int(charges[index]) & 0x3, "Grid")
-            wanted.append(("number", "set_value", f"{prefix}_program_{slot}_soc", {"value": socs[index]}))
-            wanted.append(("number", "set_value", f"{prefix}_program_{slot}_power", {"value": powers[index]}))
-            wanted.append(("select", "select_option", f"{select}_program_{slot}_charging", {"option": charge_name}))
-    errors: List[str] = []
-    for domain, service, entity, extra in wanted:
-        current = (read_ha_entity_state(entity) or "").strip()
-        if service == "turn_off":
-            target = "off"
-        elif service == "turn_on":
-            target = "on"
-        else:
-            target = str(
-                extra.get("value") if extra.get("value") is not None else extra.get("option") or ""
-            )
-        if target and _ha_matches(entity, target, current):
-            continue
-        try:
-            data = {"entity_id": entity}
-            data.update(extra)
-            ha_service(domain, service, data)
-        except Exception as exc:
-            errors.append(f"{entity}: Schreiben fehlgeschlagen ({exc})")
-            continue
-        seen = (read_ha_entity_state(entity) or "").strip()
-        if not _ha_matches(entity, target, seen):
-            errors.append(f"{entity}: Soll {target}, gelesen {seen or 'unbekannt'}")
-    return errors
+    """Home Assistant schreibt keine Wechselrichter-Register mehr."""
+    del settings, keep_grid_charge
+    return []
 
 
 def _load_log() -> List[Dict[str, Any]]:
@@ -6915,7 +6804,7 @@ def _shadow_read_measurements(settings: Dict[str, Any]) -> None:
                 _store_direct_registers(direct["registers"])
         except OSError:
             pass
-        record_shadow(direct, read_control_logger_powers())
+        record_shadow(direct, None)
     except OSError as exc:
         fallback_to_ha(str(exc))
     finally:
@@ -7410,30 +7299,9 @@ def _read_inverter_registers(settings: Dict[str, Any]) -> Optional[Dict[str, Any
 
 
 def _read_register_state_ha(settings: Dict[str, Any]) -> Dict[str, Any]:
-    """Fallback über Home Assistant. Entity-Präfix folgt der aktuellen Logger-IP."""
-    try:
-        from ha_device_control import read_ha_entity_state
-    except Exception:
-        return {}
-    token = _ha_entity_token(settings)
-    if not token:
-        return {}
-    prefix = token
-    return {
-        "zero_export_w": read_ha_entity_state(f"number.{prefix}_zero_export_power"),
-        "work_mode": read_ha_entity_state(f"select.{prefix}_work_mode"),
-        "energy_pattern": read_ha_entity_state(f"select.{prefix}_energy_pattern"),
-        "peak_w": read_ha_entity_state(f"number.{prefix}_grid_peak_shaving"),
-        "grid_charge": read_ha_entity_state(f"switch.{prefix}_battery_grid_charging"),
-        "grid_charge_a": read_ha_entity_state(f"number.{prefix}_battery_grid_charging_current"),
-        "max_charge_a": read_ha_entity_state(f"number.{prefix}_battery_max_charging_current"),
-        "max_discharge_a": read_ha_entity_state(f"number.{prefix}_battery_max_discharging_current"),
-        "program_soc": read_ha_entity_state(f"number.{prefix}_program_5_soc"),
-        "program_charging": read_ha_entity_state(f"select.{prefix}_program_5_charging"),
-        "program_power": read_ha_entity_state(f"number.{prefix}_program_5_power"),
-        "max_export_w": read_ha_entity_state(f"number.{prefix}_export_surplus_power"),
-        "solar_sell": read_ha_entity_state(f"switch.{prefix}_export_surplus"),
-    }
+    """Früher Home Assistant. Die Steuerung liest Register nur noch direkt."""
+    del settings
+    return {}
 
 
 def read_register_state() -> Dict[str, Any]:

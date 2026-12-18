@@ -1,30 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Schreib-Übergabe für den Wechselrichter. Home Assistant bleibt der Ersatz.
+"""Schreib-Übergabe für den Wechselrichter. Nur der direkte Logger.
 
-Manuelle Trennung, von Michael bestätigt: der Wechselrichter läuft offline,
-kein System schreibt elektrische Sollwerte. Diese Datei hält die Regel fest.
+Home Assistant liest und schreibt in der Steuerung nicht. Messwerte und
+Register kommen aus der direkten Solarman-Lesung. Eine zweite Verbindung
+wird nicht geöffnet.
 
-Keine Überlappung. Register schreibt höchstens ein Weg, und erst dann, wenn
-alle drei Punkte zugleich gelten:
-
-1. Die manuelle Trennung ist bestätigt.
-2. Der Home-Assistant-Schreibweg und der bisherige Programmschreibweg sind aus.
-3. Der direkte Schreibweg ist freigegeben — manuell oder automatisch, sobald
-   BMS Zukauf halten soll (Linearzukauf, Planung, real_mode) und Punkt 1–2 gelten.
-
-Solange Punkt 1 oder 2 fehlt, schreibt niemand. Mitlesen auf der schon benutzten
-Logger-Verbindung ist kein Schreiben. Eine zweite Verbindung wird nicht geöffnet.
-
-Home Assistant, die Bridge, die Solarman-Integration und der Entity-Sync
-bleiben in Betrieb. Sie werden von hier nicht gestoppt und nicht gelöscht.
-
-Rückweg, falls die Direktwerte nicht tragen: Messquelle bleibt oder wird wieder
-der Home-Assistant-Snapshot (`preferred_measurement_source` auf
-`home_assistant`). Die Dienste müssen dafür nicht neu aufgesetzt werden, weil
-sie nie abgeschaltet wurden. Register-Schreiben bleibt aus, bis Michael den
-direkten Weg ausdrücklich freigibt. Ein Abbau von Home Assistant ist hier nicht
-vorgesehen und bleibt gesperrt, bis `michael_removal_go_ahead` ausdrücklich
-gesetzt ist.
+Register-Schreiben ist der direkte Weg, sobald BMS Zukauf halten soll
+(Linearzukauf, Planung, real_mode). Home-Assistant- und Legacy-Schreiben
+bleiben aus.
 """
 from __future__ import annotations
 
@@ -59,12 +42,11 @@ _state: Dict[str, Any] = {
     "ha_register_writes_enabled": False,
     "legacy_register_writes_enabled": False,
     "direct_register_writes_enabled": False,
-    "preferred_measurement_source": "home_assistant",
+    "preferred_measurement_source": "direct",
     "agree_streak": 0,
     "michael_removal_go_ahead": False,
     "note": (
-        "Schreiben aus. Home Assistant bleibt Mess-Ersatz und wird nicht entfernt. "
-        "Direkte Register-Schreibbefehle erst nach bestandener Prüfung freigeben."
+        "Messwerte und Register nur direkt. Home Assistant liest und schreibt nicht."
     ),
 }
 
@@ -126,12 +108,10 @@ def bms_wants_register_writes(settings: Optional[Dict[str, Any]]) -> bool:
 
 
 def ensure_direct_writes_for_bms(settings: Optional[Dict[str, Any]] = None) -> bool:
-    """Direkten BMS-Schreibweg freigeben, sobald er der einzige Weg ist.
+    """Direkten BMS-Schreibweg öffnen, sobald BMS Zukauf halten soll.
 
-    Voraussetzung: manuelle Trennung bestätigt, HA- und Legacy-Registerschreiben aus,
-    und BMS will Zukauf halten (Linearzukauf, Planung, real_mode oder anderer Halt).
-    Parallel zu Home-Assistant-Schreiben bleibt aus. Messwerte aus HA sind davon
-    unberührt. Liefert True, wenn danach register_writes_allowed gilt.
+    Home-Assistant- und Legacy-Schreiben werden dabei ausgeschaltet.
+    Liefert True, wenn danach register_writes_allowed gilt.
     """
     if _test_allow_writes:
         return True
@@ -139,46 +119,40 @@ def ensure_direct_writes_for_bms(settings: Optional[Dict[str, Any]] = None) -> b
         return register_writes_allowed()
     with _lock:
         _load_disk()
-        if not _state.get("manual_cutoff_confirmed"):
-            return False
-        if _state.get("ha_register_writes_enabled") or _state.get("legacy_register_writes_enabled"):
-            return False
+        _state["ha_register_writes_enabled"] = False
+        _state["legacy_register_writes_enabled"] = False
+        _state["preferred_measurement_source"] = "direct"
         if not _state.get("direct_register_writes_enabled"):
             _state["direct_register_writes_enabled"] = True
-            _state["note"] = (
-                "Direkter BMS-Schreibweg freigegeben: alleiniger Weg, Cutoff bestätigt, "
-                "kein paralleles HA-/Legacy-Registerschreiben."
-            )
-            _persist()
+            _state["note"] = "Direkter BMS-Schreibweg. Home Assistant liest und schreibt nicht."
+        _persist()
         return True
 
 
 def register_writes_allowed() -> bool:
-    """True nur für den einen freigegebenen direkten Weg, nie parallel zu Home Assistant."""
+    """True nur für den direkten Schreibweg. Home Assistant schreibt nicht."""
     if _test_allow_writes:
         return True
     with _lock:
         _load_disk()
         return bool(
-            _state.get("manual_cutoff_confirmed")
-            and _state.get("direct_register_writes_enabled")
+            _state.get("direct_register_writes_enabled")
             and not _state.get("ha_register_writes_enabled")
             and not _state.get("legacy_register_writes_enabled")
         )
 
 
 def ha_must_stay_running() -> bool:
-    """Home Assistant bleibt der laufende Ersatz. Dieser Weg stoppt ihn nicht."""
+    """Die Steuerung stoppt Home Assistant nicht. Sie liest und schreibt ihn nicht."""
     return True
 
 
 def rollback_steps() -> list:
     """Rückweg, ohne einen Dienst zu löschen und ohne einen zweiten Logger-Client."""
     return [
-        "preferred_measurement_source auf home_assistant setzen",
+        "preferred_measurement_source auf direct lassen",
         "direct_register_writes_enabled auf false lassen",
-        "Home-Assistant-Dienst und die Bridge laufen lassen",
-        "Solarman nur nach ausdrücklichem Ja von Michael wieder zum Schreiben verwenden",
+        "Home Assistant nicht als Mess- oder Schreibquelle verwenden",
         "Keine zweite Verbindung zum Logger öffnen",
     ]
 
@@ -356,25 +330,13 @@ def note_read_thread_dead() -> None:
 
 
 def source_status() -> Dict[str, Any]:
-    """Aktive Messquelle für die Seite. Liest nur die letzte Lesung, öffnet keinen Logger."""
+    """Aktive Messquelle für die Seite. Nur die letzte direkte Lesung."""
     direct = last_direct()
     fresh = direct_is_fresh(direct)
-    current = state()
-    ha: Dict[str, Any] = {}
-    try:
-        raw = json.loads(SHADOW_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        raw = {}
-    if isinstance(raw, dict) and isinstance(raw.get("home_assistant"), dict):
-        ha = raw["home_assistant"]
-    ha_has = any(ha.get(key) is not None for key in TOLERANCE)
-    preferred = str(current.get("preferred_measurement_source") or "home_assistant")
-    if fresh and (preferred == "direct" or not ha_has):
+    preferred = "direct"
+    if fresh:
         active = "direct"
         label = "Direkter Solarman-Lesezweig"
-    elif ha_has:
-        active = "home_assistant"
-        label = "Home Assistant"
     else:
         active = "none"
         label = "Keine Werte"
@@ -389,7 +351,7 @@ def source_status() -> Dict[str, Any]:
         "values_arriving": bool(fresh),
         "age_sec": None if age is None else round(age, 1),
         "direct": shown,
-        "home_assistant": {key: ha.get(key) for key in TOLERANCE},
+        "home_assistant": {key: None for key in TOLERANCE},
         "writes_allowed": register_writes_allowed(),
         "preferred": preferred,
         "sensors": sensors,
@@ -400,8 +362,6 @@ def source_status() -> Dict[str, Any]:
 def prefer_direct_measurements() -> bool:
     with _lock:
         _load_disk()
-        if _state.get("preferred_measurement_source") != "direct":
-            return False
         sample = dict(_last_direct) or _direct_from_shadow()
         return direct_is_fresh(sample)
 
@@ -420,9 +380,10 @@ def time_module_age(stamp: float) -> float:
 
 
 def fallback_to_ha(reason: str = "") -> None:
+    """Loggerfehler merken. Die Messquelle bleibt direkt, Home Assistant springt nicht ein."""
     with _lock:
         _load_disk()
-        _state["preferred_measurement_source"] = "home_assistant"
+        _state["preferred_measurement_source"] = "direct"
         _state["agree_streak"] = 0
         if reason:
             _state["last_fallback"] = reason
@@ -448,45 +409,32 @@ def _close_enough(direct: Dict[str, Any], ha: Dict[str, Any]) -> bool:
     return True
 
 
-def record_shadow(direct: Optional[Dict[str, Any]], ha: Any) -> Dict[str, Any]:
-    """Vergleich protokollieren. Bei Abweichung sofort zurück auf Home Assistant.
-
-    Schaltet nur die Messquelle um, nie das Register-Schreiben.
-    """
+def record_shadow(direct: Optional[Dict[str, Any]], ha: Any = None) -> Dict[str, Any]:
+    """Direkte Lesung merken. Ein Home-Assistant-Vergleich findet nicht statt."""
+    del ha
     global _last_direct
     with _lock:
         _load_disk()
+        _state["preferred_measurement_source"] = "direct"
         if not isinstance(direct, dict):
-            _state["preferred_measurement_source"] = "home_assistant"
             _state["agree_streak"] = 0
-            _state["last_fallback"] = str(ha or "Direktwerte fehlen")
+            _state["last_fallback"] = "Direktwerte fehlen"
             _persist()
             previous = _read_shadow_raw()
             kept = previous.get("direct") if isinstance(previous.get("direct"), dict) else None
             _write_shadow({"ok": False, "detail": _state["last_fallback"], "direct": kept})
             return dict(_state)
         _last_direct = dict(direct)
-        ha_values = ha if isinstance(ha, dict) else {}
-        if _ha_absent(ha_values):
-            _state["agree_streak"] = AGREE_NEEDED
-            _state["preferred_measurement_source"] = "direct"
-            _state["last_fallback"] = ""
-        elif _close_enough(direct, ha_values):
-            _state["agree_streak"] = int(_state.get("agree_streak") or 0) + 1
-            if _state["agree_streak"] >= AGREE_NEEDED:
-                _state["preferred_measurement_source"] = "direct"
-        else:
-            _state["agree_streak"] = 0
-            _state["preferred_measurement_source"] = "home_assistant"
-            _state["last_fallback"] = "Direktwerte weichen vom Home-Assistant-Snapshot ab"
+        _state["agree_streak"] = AGREE_NEEDED
+        _state["last_fallback"] = ""
         _persist()
         _write_shadow(
             {
                 "ok": True,
                 "direct": direct,
-                "home_assistant": ha_values,
+                "home_assistant": {},
                 "agree_streak": _state["agree_streak"],
-                "preferred_measurement_source": _state["preferred_measurement_source"],
+                "preferred_measurement_source": "direct",
                 "register_writes_allowed": False,
             }
         )

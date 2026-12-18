@@ -2838,14 +2838,21 @@ def api_public_update_admin():
 def api_public_update_versions():
     if not session.get('logged_in'):
         return jsonify({"ok": False, "message": "Nicht angemeldet"}), 401
-    from public_update import RELEASE_KEEP, fetch_published_versions
+    from public_update import fetch_published_versions, is_publisher
 
-    versions = fetch_published_versions(use_cache=True)
+    if is_publisher():
+        return jsonify({
+            "ok": True,
+            "versions": [],
+            "keep": 1,
+            "message": "Dieser Pi veröffentlicht. Die Rohdatei wird hier nicht als Update geladen.",
+        })
+    versions = fetch_published_versions(use_cache=False)
     return jsonify({
         "ok": versions is not None,
         "versions": versions or [],
-        "keep": RELEASE_KEEP,
-        "message": "" if versions is not None else "Versionsliste gerade nicht abrufbar.",
+        "keep": 1,
+        "message": "" if versions is not None else "Die öffentliche Versionsdatei ist gerade nicht abrufbar.",
     })
 
 

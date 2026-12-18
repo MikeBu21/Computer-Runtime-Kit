@@ -2,10 +2,10 @@
 """
 Stromfluss-Daten für Dashboard.
 
-Anzeige-Werte kommen nur aus den zugeordneten Home-Assistant-Sensoren
-(ha_entity_mapping + HA-Snapshot). Dateien unter energy_monitor/ sind lediglich
-der Cache, den ha_live_reader aus demselben Snapshot schreibt, und gelten erst,
-wenn der Snapshot für das Feld keinen Wert hat.
+Anzeige-Werte kommen aus den zugeordneten Direktnamen der Datenquellen
+(ha_entity_mapping, Solarman-Lesung). Home Assistant wird nicht gelesen.
+Dateien unter energy_monitor/ sind nur der letzte geschriebene Cache und gelten,
+wenn die direkte Lesung für das Feld keinen Wert hat.
 
 Rollen (Erzeugung / Netz / Speicher / Verbraucher) kommen aus dashboard_config;
 gleiche Rollen werden intern summiert.
@@ -153,40 +153,24 @@ def _hidden_builtins(dash_cfg: Dict[str, Any]) -> set:
         return set(dash_cfg.get("flow_hidden_builtins") or [])
 
 
-def _signed_ha_field_kw(
-    field_key: str,
-    ha_cfg: Optional[Dict[str, Any]],
-    snapshot: Optional[Dict[str, Any]],
-) -> Optional[float]:
-    """Live-Feldwert inkl. Sensor-Vorzeichen (+/−) aus dem Mapping-Modal."""
-    if not ha_cfg or not snapshot:
-        return None
+def _direct_field_number(field_key: str) -> Optional[float]:
+    """Feldwert aus den gespeicherten Direktnamen. Home Assistant wird nicht gelesen."""
     try:
         from ha_entity_mapping import (
             FIELD_DEFINITIONS,
             compute_field_value,
+            load_config,
             normalize_field_entry,
         )
 
-        entry = normalize_field_entry((ha_cfg.get("fields") or {}).get(field_key) or {})
+        cfg = load_config()
+        entry = normalize_field_entry((cfg.get("fields") or {}).get(field_key) or {})
         if not entry.get("enabled") or not entry.get("sensors"):
             return None
         meta = FIELD_DEFINITIONS.get(field_key) or {"value_type": "power_kw"}
-        # compute_field_value: jeder Sensor mit sign "+" addiert, "-" subtrahiert
-        return compute_field_value(entry, meta, snapshot)
+        return compute_field_value(entry, meta, {})
     except Exception:
         return None
-
-
-def _load_ha_context() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Mapping und Live-Snapshot. Beides fehlt gemeinsam, dann gilt nur der HA-Cache."""
-    try:
-        from dashboard_sources import _load_ha_snapshot
-        from ha_entity_mapping import load_config as load_ha_config
-
-        return load_ha_config(), _load_ha_snapshot()
-    except Exception:
-        return None, None
 
 
 def _collect_role_contributions(
@@ -199,15 +183,11 @@ def _collect_role_contributions(
     betrieb_f: Optional[float],
     battery_power_kw: Optional[float],
     dash_cfg: Dict[str, Any],
-    ha_cfg: Optional[Dict[str, Any]] = None,
-    snapshot: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, float], Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
     """Summiert sichtbare Punkte nach Rolle (mit Sensor-Vorzeichen +/−).
 
-    Rollensumme = Summe der vorzeichenbehafteten Punktwerte.
-    Punktwert = Summe der zugeordneten HA-Sensoren mit Plus-/Minus-Präfix.
-    Negative Beiträge (Minus-Präfix) werden abgezogen, nie als Betrag addiert.
-    Dateiwerte sind nur der Cache von ha_live_reader, nie eine zweite Quelle.
+    Punktwert = direkte Sensornamen aus der Datenquellen-Zuordnung.
+    Dateiwerte gelten nur, wenn die direkte Lesung für den Punkt fehlt.
     """
     from flow_roles import (
         add_to_role_sum,
@@ -220,7 +200,6 @@ def _collect_role_contributions(
     sums = empty_role_sums()
     details: List[Dict[str, Any]] = []
 
-    # Jeder Builtin-Punkt: Live-HA, und nur wenn das fehlt der Datei-Cache.
     builtin_file_fallback = {
         "pv": pv_f,
         "wasserkraft": hydro_f,
@@ -242,9 +221,9 @@ def _collect_role_contributions(
             continue
         role = builtin_role(dash_cfg, point_key)
         value = None
-        ha_key = builtin_ha_field.get(point_key)
-        if ha_key:
-            value = _signed_ha_field_kw(ha_key, ha_cfg, snapshot)
+        field_key = builtin_ha_field.get(point_key)
+        if field_key:
+            value = _direct_field_number(field_key)
         if value is None:
             value = fallback
         # signed value unverändert zur Rollensumme (Minus-Sensor → negativer Beitrag)
@@ -256,8 +235,7 @@ def _collect_role_contributions(
     try:
         from dashboard_sources import resolve_custom_flow_values
 
-        # resolve_custom_flow_values → compute_field_value (Sensor-Vorzeichen +/−)
-        custom_fields = resolve_custom_flow_values(dash_cfg, snapshot)
+        custom_fields = resolve_custom_flow_values(dash_cfg, {})
     except Exception:
         custom_fields = {}
 
@@ -331,20 +309,19 @@ def build_flow_response(
     betrieb_f = _to_float(betrieb if betrieb not in (None, "n/a") else None)
 
     dash_cfg = _load_dash_cfg()
-    ha_cfg, snapshot = _load_ha_context()
-    live_pv = _signed_ha_field_kw("pv", ha_cfg, snapshot)
+    live_pv = _direct_field_number("pv")
     if live_pv is not None:
         pv = _format_kw(live_pv)
-    live_grid = _signed_ha_field_kw("kelag", ha_cfg, snapshot)
+    live_grid = _direct_field_number("kelag")
     if live_grid is not None:
         grid = _format_kw(live_grid)
-    live_haus = _signed_ha_field_kw("wohnhaus", ha_cfg, snapshot)
+    live_haus = _direct_field_number("wohnhaus")
     if live_haus is not None:
         haus = _format_kw(live_haus)
-    live_hydro = _signed_ha_field_kw("wasserkraft", ha_cfg, snapshot)
+    live_hydro = _direct_field_number("wasserkraft")
     if live_hydro is not None:
         hydro = _format_kw(live_hydro)
-    live_betrieb = _signed_ha_field_kw("betrieb", ha_cfg, snapshot)
+    live_betrieb = _direct_field_number("betrieb")
     role_sums, custom_fields, role_details = _collect_role_contributions(
         base_dir,
         pv_f=pv_f,
@@ -354,8 +331,6 @@ def build_flow_response(
         betrieb_f=betrieb_f,
         battery_power_kw=battery_power_kw,
         dash_cfg=dash_cfg,
-        ha_cfg=ha_cfg,
-        snapshot=snapshot,
     )
 
     # Verbraucher-Summe ersetzt den früheren reinen Wohnhaus-Wert
@@ -404,7 +379,7 @@ def build_flow_response(
             except Exception:
                 pass
 
-    soc_live = _signed_ha_field_kw("battery_soc", ha_cfg, snapshot)
+    soc_live = _direct_field_number("battery_soc")
     if soc_live is not None:
         soc = _format_soc(soc_live)
     else:

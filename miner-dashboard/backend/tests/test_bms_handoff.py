@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Schreibsperre, Snapshot-Alter und Rückfall auf Home Assistant."""
+"""Schreibsperre und direkte Messquelle. Home Assistant ist keine Quelle."""
 from __future__ import annotations
 
 import json
@@ -64,22 +64,23 @@ class HandoffRuleTests(unittest.TestCase):
         self.assertTrue(bms_handoff.register_writes_allowed())
         self.assertTrue(bms_handoff.state()["direct_register_writes_enabled"])
 
-    def test_dual_write_stays_forbidden_when_ha_writes_are_on(self) -> None:
+    def test_bms_hold_turns_ha_writes_off_and_opens_direct(self) -> None:
         with bms_handoff._lock:
             bms_handoff._state["ha_register_writes_enabled"] = True
             bms_handoff._state["direct_register_writes_enabled"] = False
             bms_handoff._persist()
         settings = {"linear_zukauf": True, "real_mode": True, "planning_hold": True}
-        self.assertFalse(bms_handoff.ensure_direct_writes_for_bms(settings))
-        self.assertFalse(bms_handoff.register_writes_allowed())
-        self.assertFalse(bms_handoff.state()["direct_register_writes_enabled"])
+        self.assertTrue(bms_handoff.ensure_direct_writes_for_bms(settings))
+        self.assertTrue(bms_handoff.register_writes_allowed())
+        self.assertTrue(bms_handoff.state()["direct_register_writes_enabled"])
+        self.assertFalse(bms_handoff.state()["ha_register_writes_enabled"])
 
     def test_removal_stays_closed_and_home_assistant_is_not_stopped(self) -> None:
         self.assertFalse(bms_handoff.removal_permitted())
         self.assertTrue(bms_handoff.ha_must_stay_running())
         steps = " ".join(bms_handoff.rollback_steps())
-        self.assertIn("home_assistant", steps)
-        self.assertIn("Bridge", steps)
+        self.assertIn("direct", steps)
+        self.assertIn("Home Assistant", steps)
 
     def test_missing_snapshot_is_stale(self) -> None:
         with mock.patch.object(bms_handoff, "SNAPSHOT_PATH", Path("/tmp/does-not-exist-ha-snapshot.json")):
@@ -95,21 +96,17 @@ class HandoffRuleTests(unittest.TestCase):
         finally:
             path.unlink(missing_ok=True)
 
-    def test_agreement_switches_measurement_source_and_a_miss_falls_back(self) -> None:
+    def test_direct_read_stays_direct_even_if_an_old_snapshot_differs(self) -> None:
         direct = {"soc_percent": 48, "battery_kw": -0.2, "grid_kw": 1.1, "pv_kw": 0.4, "sampled_at": time.time()}
-        ha = {"soc_percent": 48.2, "battery_kw": -0.1, "grid_kw": 1.2, "pv_kw": 0.5}
-        for _ in range(bms_handoff.AGREE_NEEDED - 1):
-            state = bms_handoff.record_shadow(dict(direct), dict(ha))
-            self.assertEqual(state["preferred_measurement_source"], "home_assistant")
+        ha = {"soc_percent": 10, "battery_kw": 9, "grid_kw": 9, "pv_kw": 9}
         state = bms_handoff.record_shadow(dict(direct), dict(ha))
         self.assertEqual(state["preferred_measurement_source"], "direct")
         self.assertTrue(bms_handoff.prefer_direct_measurements())
         missed = dict(direct)
         missed["grid_kw"] = 4.0
         state = bms_handoff.record_shadow(missed, dict(ha))
-        self.assertEqual(state["preferred_measurement_source"], "home_assistant")
-        self.assertEqual(state["agree_streak"], 0)
-        self.assertFalse(bms_handoff.prefer_direct_measurements())
+        self.assertEqual(state["preferred_measurement_source"], "direct")
+        self.assertTrue(bms_handoff.prefer_direct_measurements())
 
     def test_register_write_raises_while_the_gate_is_closed(self) -> None:
         import bms_seite
@@ -133,7 +130,7 @@ class HandoffRuleTests(unittest.TestCase):
 
     def test_logger_failure_falls_back_without_enabling_writes(self) -> None:
         state = bms_handoff.record_shadow(None, "keine Antwort")
-        self.assertEqual(state["preferred_measurement_source"], "home_assistant")
+        self.assertEqual(state["preferred_measurement_source"], "direct")
         self.assertFalse(bms_handoff.register_writes_allowed())
 
 

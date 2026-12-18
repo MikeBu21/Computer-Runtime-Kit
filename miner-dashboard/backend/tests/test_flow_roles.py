@@ -85,7 +85,7 @@ class MinerFlowRoleSumTests(unittest.TestCase):
             }
 
             with mock.patch.object(miner_flow_data, "_load_dash_cfg", return_value=dash_cfg):
-                with mock.patch.object(miner_flow_data, "_signed_ha_field_kw", return_value=None):
+                with mock.patch.object(miner_flow_data, "_direct_field_number", return_value=None):
                     with mock.patch(
                         "dashboard_sources.resolve_custom_flow_values",
                         return_value={
@@ -127,7 +127,7 @@ class MinerFlowRoleSumTests(unittest.TestCase):
                 "custom_flow_fields": [],
             }
 
-            def fake_signed(field_key, ha_cfg, snapshot):
+            def fake_signed(field_key):
                 if field_key == "wohnhaus":
                     # compute_field_value-Äquivalent: +2.0 + (−0.005)
                     return flow_roles.sum_signed_sensor_values(
@@ -141,7 +141,7 @@ class MinerFlowRoleSumTests(unittest.TestCase):
 
             with mock.patch.object(miner_flow_data, "_load_dash_cfg", return_value=dash_cfg):
                 with mock.patch.object(
-                    miner_flow_data, "_signed_ha_field_kw", side_effect=fake_signed
+                    miner_flow_data, "_direct_field_number", side_effect=fake_signed
                 ):
                     with mock.patch(
                         "dashboard_sources.resolve_custom_flow_values", return_value={}

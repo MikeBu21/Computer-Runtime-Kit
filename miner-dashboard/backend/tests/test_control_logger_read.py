@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Anzeige-Werte kommen aus Home Assistant, nicht aus Solarman-Registern."""
+"""Anzeige-Werte kommen aus der direkten Lesung, nicht aus Home Assistant."""
 from __future__ import annotations
 
 import os
@@ -40,32 +40,43 @@ class ControlLoggerReadTests(unittest.TestCase):
         from ha_entity_mapping import load_config, normalize_field_entry
 
         entry = normalize_field_entry(load_config()["fields"]["pv"])
-        self.assertEqual(
-            [sensor["entity_id"] for sensor in entry["sensors"]],
-            ["Beispiel"],
-        )
+        ids = [sensor["entity_id"] for sensor in entry["sensors"]]
+        self.assertTrue(ids)
+        for item in ids:
+            self.assertFalse(str(item).startswith(("sensor.", "number.", "switch.", "select.")))
 
-    def test_powers_come_from_mapped_ha_fields(self):
-        with mock.patch("energy_monitor.ha_live_reader.load_snapshot", return_value=_snapshot()):
-            with mock.patch.object(bms_seite, "read_solarman_holding") as read:
-                with mock.patch.object(bms_seite, "load_settings", return_value={"logger_serial": 0}):
-                    powers = bms_seite.read_control_logger_powers()
-                    live = bms_seite._read_live_now()
+    def test_powers_come_from_the_direct_reading(self):
+        sample = {
+            "soc_percent": 41.0,
+            "battery_kw": 0.18,
+            "grid_kw": 0.018,
+            "pv_kw": 1.225,
+            "sampled_at": 10**10,
+        }
+        with mock.patch("bms_handoff.last_direct", return_value=sample), mock.patch(
+            "bms_handoff.direct_is_fresh", return_value=True
+        ), mock.patch.object(bms_seite, "read_solarman_holding") as read, mock.patch(
+            "energy_monitor.ha_live_reader.load_snapshot",
+            side_effect=AssertionError("kein Home Assistant"),
+        ):
+            powers = bms_seite.read_control_logger_powers()
+            live = bms_seite._read_live_now()
 
         read.assert_not_called()
         self.assertEqual(powers["pv_kw"], 1.225)
         self.assertEqual(powers["grid_kw"], 0.018)
         self.assertEqual(powers["soc_percent"], 41.0)
-        # Mapping-Vorzeichen „-“ dreht die Solarman-Angabe (−180 W) auf +0,18 kW.
         self.assertEqual(powers["battery_kw"], 0.18)
-        self.assertEqual(live["source"], "Home Assistant")
+        self.assertEqual(live["source"], "direct")
         self.assertEqual(live["pv_kw"], 1.225)
         self.assertEqual(live["grid_kw"], 0.018)
         self.assertEqual(live["soc_percent"], 41.0)
         self.assertEqual(live["battery_kw"], 0.18)
 
     def test_missing_snapshot_does_not_read_modbus_or_scraper(self):
-        with mock.patch(
+        with mock.patch("bms_handoff.last_direct", return_value={}), mock.patch(
+            "bms_handoff.direct_is_fresh", return_value=False
+        ), mock.patch(
             "energy_monitor.ha_live_reader.load_snapshot",
             side_effect=FileNotFoundError("weg"),
         ):
@@ -86,7 +97,7 @@ class ControlLoggerReadTests(unittest.TestCase):
         self.assertIsNone(live["grid_kw"])
         self.assertIsNone(live["pv_kw"])
         self.assertEqual(live["load_kw"], 0.4)
-        self.assertEqual(live["source"], "Home Assistant")
+        self.assertEqual(live["source"], "direct")
         read.assert_not_called()
         ha.assert_not_called()
         battery.assert_not_called()
@@ -149,7 +160,7 @@ class ControlLoggerFlowTests(unittest.TestCase):
             os.environ["MINER_RAM_CACHE"] = "0"
             asked = []
 
-            def fake_signed(field_key, ha_cfg, snapshot):
+            def fake_signed(field_key):
                 asked.append(field_key)
                 return {
                     "pv": 1.225,
@@ -167,7 +178,7 @@ class ControlLoggerFlowTests(unittest.TestCase):
                 "kw": 11.8,
             }]
             with mock.patch.object(miner_flow_data, "_load_dash_cfg", return_value=self._dash()):
-                with mock.patch.object(miner_flow_data, "_signed_ha_field_kw", side_effect=fake_signed):
+                with mock.patch.object(miner_flow_data, "_direct_field_number", side_effect=fake_signed):
                     with mock.patch("bms_seite.extra_inverter_flow_values", return_value=extra) as extra_call:
                         with mock.patch("bms_seite.read_solarman_holding") as read:
                             with mock.patch(
@@ -209,7 +220,7 @@ class ControlLoggerFlowTests(unittest.TestCase):
             os.environ["MINER_RAM_CACHE"] = "0"
 
             with mock.patch.object(miner_flow_data, "_load_dash_cfg", return_value=self._dash()):
-                with mock.patch.object(miner_flow_data, "_signed_ha_field_kw", return_value=None):
+                with mock.patch.object(miner_flow_data, "_direct_field_number", return_value=None):
                     with mock.patch("bms_seite.extra_inverter_flow_values", return_value=[{"kw": 11.8}]) as extra:
                         with mock.patch(
                             "dashboard_sources.resolve_custom_flow_values", return_value={}

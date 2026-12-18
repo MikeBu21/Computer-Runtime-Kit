@@ -83,7 +83,7 @@ class ConsumerSumTests(unittest.TestCase):
             )
 
             with mock.patch.object(miner_flow_data, "_load_dash_cfg", return_value=cfg):
-                with mock.patch.object(miner_flow_data, "_signed_ha_field_kw", return_value=None):
+                with mock.patch.object(miner_flow_data, "_direct_field_number", return_value=None):
                     with mock.patch(
                         "dashboard_sources.resolve_custom_flow_values",
                         return_value={

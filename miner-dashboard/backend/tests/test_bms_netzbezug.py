@@ -2297,7 +2297,9 @@ class ReleaseLoopAndTrackerTests(unittest.TestCase):
             merged.update(updates)
             return merged
 
-        with mock.patch.object(bms_seite, "save_settings", side_effect=remember) as save:
+        with mock.patch(
+            "energie_steuerung.load_settings", return_value={"algorithmische_planung": False}
+        ), mock.patch.object(bms_seite, "save_settings", side_effect=remember) as save:
             result = bms_seite.apply_planning_hold(settings)
         save.assert_called_once_with(
             {
@@ -2655,47 +2657,25 @@ class SharedMachineRuleTests(unittest.TestCase):
         )
         self.assertEqual(capped, 80)
 
-    def test_ha_entity_prefix_follows_logger_ip(self):
+    def test_ha_release_does_not_touch_home_assistant(self):
         import inspect
 
         source = inspect.getsource(bms_seite._sync_ha_release)
+        self.assertNotIn("ha_device_control", source)
         self.assertNotIn("192_168_1_176", source)
-        self.assertNotIn("10_0_0_10", source)
         seen = []
 
         def fake_read(entity):
             seen.append(entity)
             return ""
 
-        settings = {
-            "logger_ip": "10.0.0.10",
-            "modbus_host": "10.0.0.10",
-            "idle_grid_w": 20,
-            "program_soc": [20] * 6,
-            "program_power": [12000] * 6,
-            "program_charging": [1] * 6,
-        }
+        settings = {"logger_ip": "10.0.0.10", "modbus_host": "10.0.0.10"}
         with mock.patch("ha_device_control.read_ha_entity_state", side_effect=fake_read), mock.patch(
             "ha_device_control.ha_service"
-        ), mock.patch("bms_handoff.state", return_value={"ha_register_writes_enabled": True}):
-            bms_seite._sync_ha_release(settings)
-        self.assertTrue(seen)
-        self.assertTrue(all("10_0_0_10" in entity for entity in seen))
-        self.assertFalse(any("192_168" in entity for entity in seen))
-        self.assertIn("switch.10_0_0_10_battery_grid_charging", seen)
-        self.assertIn("switch.10_0_0_10_export_surplus", seen)
-        self.assertIn("switch.10_0_0_10_microinverter", seen)
-        self.assertIn("switch.10_0_0_10_microinverter_export_cut_off", seen)
-        seen.clear()
-        local = dict(settings)
-        local["logger_ip"] = "192.168.1.176"
-        local["modbus_host"] = "192.168.1.176"
-        with mock.patch("ha_device_control.read_ha_entity_state", side_effect=fake_read), mock.patch(
-            "ha_device_control.ha_service"
-        ), mock.patch("bms_handoff.state", return_value={"ha_register_writes_enabled": True}):
-            bms_seite._sync_ha_release(local)
-        self.assertTrue(seen)
-        self.assertTrue(all("192_168_1_176" in entity for entity in seen))
+        ) as service:
+            self.assertEqual(bms_seite._sync_ha_release(settings), [])
+        self.assertEqual(seen, [])
+        service.assert_not_called()
 
     def test_hold_program_stays_12000_and_zero_export_stays_20(self):
         values = _by_addr(_tou_program_writes(_item(), 100, 1, with_power=True))

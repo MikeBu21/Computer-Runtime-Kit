@@ -650,17 +650,16 @@ class VersionReleaseTests(unittest.TestCase):
         source = inspect.getsource(pu._upload_worker)
         self.assertLess(source.index("_push_publish()"), source.index("publish_version_release(version)"))
 
-    def test_start_download_rejects_version_outside_the_last_20(self):
-        with patch.object(
-            pu,
-            "list_published_versions",
-            lambda limit=20: [{"version": 90, "display": "0.90", "tag": "v90", "rank": 1}],
-        ), patch.object(pu, "fetch_remote_version", lambda use_cache=True: 90):
+    def test_start_download_rejects_a_version_other_than_the_raw_file(self):
+        with patch.object(pu, "is_publisher", lambda: False), patch.object(
+            pu, "fetch_remote_version", lambda use_cache=False: 90
+        ):
             ok, message = pu.start_download(70)
         self.assertFalse(ok)
-        self.assertIn("0.70", message)
+        self.assertIn("0.90", message)
+        self.assertIn("Rohdatei", message)
 
-    def test_start_download_of_older_release_uses_that_tag(self):
+    def test_start_download_uses_the_raw_file_version(self):
         started = {}
 
         class _Thread:
@@ -671,20 +670,24 @@ class VersionReleaseTests(unittest.TestCase):
             def start(self):
                 return None
 
-        with patch.object(
-            pu,
-            "list_published_versions",
-            lambda limit=20: [{"version": 90, "rank": 1}, {"version": 80, "rank": 11}],
-        ), patch.object(pu, "fetch_remote_version", lambda use_cache=True: 90), patch.object(
-            pu, "_job", lambda: {"uploading": False, "downloading": False}
-        ), patch.object(pu, "_write_job", lambda **fields: started.update(job=fields)), patch.object(
-            pu.threading, "Thread", _Thread
-        ):
-            ok, message = pu.start_download(80)
+        with patch.object(pu, "is_publisher", lambda: False), patch.object(
+            pu, "fetch_remote_version", lambda use_cache=False: 90
+        ), patch.object(pu, "_job", lambda: {"uploading": False, "downloading": False}), patch.object(
+            pu, "_write_job", lambda **fields: started.update(job=fields)
+        ), patch.object(pu.threading, "Thread", _Thread):
+            ok, message = pu.start_download(90)
         self.assertTrue(ok)
-        self.assertIn("0.80", message)
-        self.assertEqual(started["args"], (80,))
+        self.assertIn("0.90", message)
+        self.assertEqual(started["args"], (90,))
         self.assertIs(started["target"], pu._download_worker)
+
+    def test_publisher_does_not_download(self):
+        with patch.object(pu, "is_publisher", lambda: True), patch.object(
+            pu, "fetch_remote_version", lambda use_cache=False: (_ for _ in ()).throw(AssertionError("kein Abruf"))
+        ):
+            ok, message = pu.start_download()
+        self.assertFalse(ok)
+        self.assertIn("veröffentlicht", message)
 
     def test_clone_of_older_version_uses_version_tag(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -700,3 +703,92 @@ class VersionReleaseTests(unittest.TestCase):
                 pu._clone_release(dest, "downloading", 80)
         self.assertEqual(seen[0][:4], ["clone", "--depth", "1", "--branch"])
         self.assertEqual(seen[0][4], "v80")
+
+
+class HomeAssistantClean105Tests(unittest.TestCase):
+    def test_wipe_runs_once_only_when_version_105_was_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.json"
+            config = root / "config"
+            storage = config / ".storage"
+            storage.mkdir(parents=True)
+            (storage / "core.config_entries").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "key": "core.config_entries",
+                        "data": {
+                            "entries": [
+                                {"domain": "hacs", "entry_id": "hacs-1"},
+                                {"domain": "solarman", "entry_id": "sol-1"},
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (storage / "core.entity_registry").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "key": "core.entity_registry",
+                        "data": {
+                            "entities": [
+                                {"entity_id": "sensor.hacs_x", "platform": "hacs", "config_entry_id": "hacs-1"},
+                                {"entity_id": "sensor.grid", "platform": "solarman", "config_entry_id": "sol-1"},
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (storage / "core.device_registry").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "key": "core.device_registry",
+                        "data": {
+                            "devices": [
+                                {"id": "d1", "config_entries": ["hacs-1"]},
+                                {"id": "d2", "config_entries": ["sol-1"]},
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (config / "automations.yaml").write_text("- alias: alt\n", encoding="utf-8")
+            deleted = []
+
+            def write_state(version, installed):
+                state_path.write_text(
+                    json.dumps({"local_version": version, "last_installed_version": installed}),
+                    encoding="utf-8",
+                )
+
+            write_state(104, 104)
+            with patch.object(pu, "STATE_FILE", state_path), patch.object(
+                pu, "_HA_CONFIG_DIR", config
+            ), patch.object(pu, "_delete_ha_config_entry", side_effect=lambda entry_id: deleted.append(entry_id)):
+                self.assertEqual(pu.clean_home_assistant_once(104), "")
+                write_state(105, 87)
+                self.assertEqual(pu.clean_home_assistant_once(105), "")
+                write_state(106, 106)
+                self.assertEqual(pu.clean_home_assistant_once(106), "")
+                self.assertEqual(deleted, [])
+                write_state(105, 105)
+                note = pu.clean_home_assistant_once(105)
+                self.assertIn("HACS bleibt", note)
+                self.assertEqual(deleted, ["sol-1"])
+                self.assertEqual(pu.clean_home_assistant_once(105), "")
+                self.assertEqual(deleted, ["sol-1"])
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["ha_clean_105_done"])
+            entries = json.loads((storage / "core.config_entries").read_text(encoding="utf-8"))["data"]["entries"]
+            entities = json.loads((storage / "core.entity_registry").read_text(encoding="utf-8"))["data"]["entities"]
+            devices = json.loads((storage / "core.device_registry").read_text(encoding="utf-8"))["data"]["devices"]
+            self.assertEqual([item["domain"] for item in entries], ["hacs"])
+            self.assertEqual([item["entity_id"] for item in entities], ["sensor.hacs_x"])
+            self.assertEqual([item["id"] for item in devices], ["d1"])
+            self.assertEqual((config / "automations.yaml").read_text(encoding="utf-8"), "[]\n")

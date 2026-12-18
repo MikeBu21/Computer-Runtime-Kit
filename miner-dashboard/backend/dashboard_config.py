@@ -73,7 +73,7 @@ _TOTAL_LINE_LABELS = {
 def _default_pie_generation() -> List[Dict[str, Any]]:
     return [
         {"id": "gen_pv", "label": "PV-Platten", "source": "field.pv", "color": "#ffc107", "enabled": True},
-        {"id": "gen_hydro", "label": "Wasserkraft", "source": "field.wasserkraft", "color": "#42a5f5", "enabled": True},
+        {"id": "gen_hydro", "label": "Wasserkraft", "source": "field.wasserkraft", "color": "#42a5f5", "enabled": False},
         {"id": "gen_ladung", "label": "Ladung Batterie", "source": "computed.battery_ladung", "color": "#66bb6a", "enabled": True},
         {"id": "gen_entladung", "label": "Entladung", "source": "computed.battery_entladung", "color": "#ff7043", "enabled": True},
     ]
@@ -81,7 +81,7 @@ def _default_pie_generation() -> List[Dict[str, Any]]:
 
 def _default_pie_consumption() -> List[Dict[str, Any]]:
     return [
-        {"id": "con_betrieb", "label": "Betrieb", "source": "flow.betrieb_anzeige", "color": "#ef5350", "enabled": True},
+        {"id": "con_betrieb", "label": "Betrieb", "source": "flow.betrieb_anzeige", "color": "#ef5350", "enabled": False},
         {"id": "con_haus", "label": "Wohnhaus", "source": "field.wohnhaus", "color": "#9ccc65", "enabled": True},
         {"id": "con_netz", "label": "Netz", "source": "computed.grid_bezug", "color": "#8b9cb3", "enabled": True},
         {"id": "con_verkauf", "label": "Verkauf", "source": "computed.grid_verkauf", "color": "#26c6da", "enabled": True},
@@ -134,7 +134,7 @@ def default_config() -> Dict[str, Any]:
 
     return {
         "updated_at": None,
-        "flow_hidden_builtins": [],
+        "flow_hidden_builtins": ["betrieb", "wasserkraft"],
         "flow_builtin_slots": {},
         "flow_builtin_labels": {},
         "flow_point_roles": dict(DEFAULT_BUILTIN_ROLES),

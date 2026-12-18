@@ -1243,6 +1243,8 @@ def _github_request(method: str, url: str, payload: Optional[dict] = None, *, au
 
 
 def _github_api(method: str, url: str, payload: Optional[dict] = None) -> tuple[int, dict]:
+    if not is_publisher():
+        return 403, {"message": "GitHub-Schreibzugriff gibt es nur auf dem Veröffentlichungs-Pi."}
     code, body = _github_request(method, url, payload, auth=True)
     if not isinstance(body, dict):
         body = {"message": str(body)}
@@ -1302,18 +1304,23 @@ def list_published_versions(limit: int = RELEASE_KEEP) -> Optional[List[Dict[str
 
 
 def fetch_published_versions(use_cache: bool = True) -> Optional[List[Dict[str, Any]]]:
-    age = time.time() - float(_versions_cache["at"])
-    have_cache = float(_versions_cache["at"]) > 0
-    if use_cache and have_cache and age < VERSIONS_CACHE_SEC:
-        cached = _versions_cache["value"]
-        return cached if isinstance(cached, list) else None
-    value = list_published_versions()
-    if value is None and have_cache:
-        cached = _versions_cache["value"]
-        return cached if isinstance(cached, list) else None
-    _versions_cache["at"] = time.time()
-    _versions_cache["value"] = value
-    return value
+    """Eine Version aus standard_release.json. Keine GitHub-Release-API."""
+    if is_publisher():
+        return []
+    remote = fetch_remote_version(use_cache=use_cache)
+    if remote is None:
+        return None
+    if int(remote) <= 0:
+        return []
+    version = int(remote)
+    return [
+        {
+            "version": version,
+            "display": format_version_display(version),
+            "tag": version_tag(version),
+            "rank": 1,
+        }
+    ]
 
 
 def _github_list(url: str) -> List[dict]:
@@ -1932,12 +1939,6 @@ def _upload_worker(version: int, force: bool = False) -> None:
             skipped_files=skipped,
             syntax_errors=syntax,
         )
-        try:
-            inverter_note = remove_old_inverter_integrations_once()
-        except Exception as exc:
-            inverter_note = f"Alte Wechselrichter nicht entfernt: {exc}"
-        if inverter_note:
-            notes.append(inverter_note)
         restart_control_services_soon()
     except Exception as exc:
         _write_job(
@@ -3413,11 +3414,11 @@ def _download_worker(version: Optional[int] = None) -> None:
         if serial_note:
             notes.append(serial_note)
         try:
-            inverter_note = remove_old_inverter_integrations_once()
+            ha_clean_note = clean_home_assistant_once(version)
         except Exception as exc:
-            inverter_note = f"Alte Wechselrichter nicht entfernt: {exc}"
-        if inverter_note:
-            notes.append(inverter_note)
+            ha_clean_note = f"Home Assistant wurde nicht geleert: {exc}"
+        if ha_clean_note:
+            notes.append(ha_clean_note)
         _prune_rollbacks()
         note = (", ".join(setup_notes) if setup_notes else "Setup ok")
         _write_job(
@@ -3575,60 +3576,31 @@ def _auto_update_loop() -> None:
         time.sleep(AUTO_UPDATE_POLL_SEC)
 
 
-_OLD_INVERTER_MANUFACTURERS = frozenset({"deye", "dx-richter", "dx richter"})
-_OLD_INVERTER_MODELS = frozenset({"sg0*lp3", "sg04lp3", "sg0*hp3", "sg04hp3"})
-_HA_CONFIG_ENTRIES = Path("/home/piminer/homeassistant/config/.storage/core.config_entries")
-_HA_DEVICE_REGISTRY = Path("/home/piminer/homeassistant/config/.storage/core.device_registry")
+HA_CLEAN_VERSION = 105
+HA_CLEAN_FLAG = "ha_clean_105_done"
+_HACS_DOMAIN = "hacs"
+_HA_CONFIG_DIR = Path(os.environ.get("PIMINER_HA_CONFIG", "/home/piminer/homeassistant/config"))
 _HA_CREDENTIALS = Path.home() / ".config/ha-bridge/credentials.json"
 
 
-def _norm_ha_text(value: Any) -> str:
-    return str(value or "").strip().casefold().replace("_", " ")
+def _ha_storage(config_dir: Path, name: str) -> Path:
+    return config_dir / ".storage" / name
 
 
-def _old_inverter_model(model: Any) -> bool:
-    text = _norm_ha_text(model).replace(" ", "")
-    if not text or text == "integration":
-        return False
-    return text in _OLD_INVERTER_MODELS
+def _read_ha_storage(path: Path) -> Dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{path.name} ist kein Home-Assistant-Speicher.")
+    return data
 
 
-def find_old_inverter_entries(entries: Iterable[dict], devices: Iterable[dict]) -> List[dict]:
-    """Solarman-Einträge nur über Hersteller und Modell. IP und Seriennummer zählen nicht."""
-    by_entry: Dict[str, List[dict]] = {}
-    for device in devices:
-        if not isinstance(device, dict):
-            continue
-        for entry_id in device.get("config_entries") or []:
-            by_entry.setdefault(str(entry_id), []).append(device)
-    found: List[dict] = []
-    seen: Set[str] = set()
-    for entry in entries:
-        if not isinstance(entry, dict) or entry.get("domain") != "solarman":
-            continue
-        entry_id = str(entry.get("entry_id") or "")
-        if not entry_id or entry_id in seen:
-            continue
-        for device in by_entry.get(entry_id, []):
-            if _norm_ha_text(device.get("manufacturer")) not in _OLD_INVERTER_MANUFACTURERS:
-                continue
-            if not _old_inverter_model(device.get("model")):
-                continue
-            seen.add(entry_id)
-            found.append(
-                {
-                    "entry_id": entry_id,
-                    "title": str(entry.get("title") or ""),
-                    "manufacturer": str(device.get("manufacturer") or ""),
-                    "model": str(device.get("model") or ""),
-                }
-            )
-            break
-    return found
+def _write_ha_storage(path: Path, payload: Dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
 
 
 def _ha_access_token() -> str:
-    """HA_TOKEN, sonst das lokale HA-Bridge-Refresh-Token. Wird nicht veröffentlicht."""
     env = os.environ.get("HA_TOKEN", "").strip()
     if env:
         return env
@@ -3656,67 +3628,111 @@ def _ha_access_token() -> str:
     return str(payload.get("access_token") or "")
 
 
-def _delete_config_entries(url: str, token: str, entry_ids: List[str]) -> None:
-    """Einträge über DELETE /api/config/config_entries/entry/{id} entfernen.
-
-    Diese Home-Assistant-Version hat kein Websocket-Kommando config_entries/remove.
-    """
-    base = url.rstrip("/")
-    for entry_id in entry_ids:
-        request = urllib.request.Request(
-            f"{base}/api/config/config_entries/entry/{entry_id}",
-            headers={"Authorization": f"Bearer {token}"},
-            method="DELETE",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                if response.status not in (200, 204):
-                    raise OSError(f"Home Assistant antwortete {response.status}")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:200]
-            raise OSError(detail or f"HTTP {exc.code}") from exc
-
-
-def remove_old_inverter_integrations_once() -> str:
-    """Entfernt genau zwei alte Solarman-Hybride in Home Assistant, einmal je Steuerung.
-
-    Läuft beim Veröffentlichen und beim Übernehmen eines Updates. Andere Domains
-    und andere Modelle bleiben. Ohne genau zwei Treffer wird nichts gelöscht.
-    """
-    state = load_state()
-    if state.get("old_inverter_ha_cleanup_done"):
-        return ""
-    if not _HA_CONFIG_ENTRIES.is_file() or not _HA_DEVICE_REGISTRY.is_file():
-        return ""
-    entries = (_read_json(_HA_CONFIG_ENTRIES, {}).get("data") or {}).get("entries") or []
-    devices = (_read_json(_HA_DEVICE_REGISTRY, {}).get("data") or {}).get("devices") or []
-    matches = find_old_inverter_entries(entries, devices)
-    if len(matches) == 0:
-        state = load_state()
-        state["old_inverter_ha_cleanup_done"] = True
-        save_state(state)
-        return ""
-    if len(matches) != 2:
-        return (
-            f"Alte Wechselrichter nicht entfernt: {len(matches)} Treffer statt 2. "
-            "Andere Integrationen unverändert."
-        )
-    try:
-        token = _ha_access_token()
-    except Exception:
-        token = ""
+def _delete_ha_config_entry(entry_id: str) -> None:
+    token = _ha_access_token()
     if not token:
-        return "Alte Wechselrichter nicht entfernt: kein HA_TOKEN und kein lokaler HA-Zugang."
-    url = os.environ.get("HA_URL", "http://127.0.0.1:8123")
+        raise RuntimeError("kein HA_TOKEN und kein lokaler HA-Zugang")
+    url = os.environ.get("HA_URL", "http://127.0.0.1:8123").rstrip("/")
+    request = urllib.request.Request(
+        f"{url}/api/config/config_entries/entry/{entry_id}",
+        headers={"Authorization": f"Bearer {token}"},
+        method="DELETE",
+    )
     try:
-        _delete_config_entries(url, token, [item["entry_id"] for item in matches])
-    except Exception as exc:
-        return f"Alte Wechselrichter nicht entfernt: {exc}"
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if response.status not in (200, 204):
+                raise OSError(f"Home Assistant antwortete {response.status}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return
+        detail = exc.read().decode("utf-8", errors="replace")[:200]
+        raise OSError(detail or f"HTTP {exc.code}") from exc
+
+
+def wipe_home_assistant_except_hacs(config_dir: Path) -> str:
+    """Löscht Integrationen, Geräte und Entitäten. HACS bleibt."""
+    entries_path = _ha_storage(config_dir, "core.config_entries")
+    if not entries_path.is_file():
+        return "Home Assistant hat keine Integrationen. Nichts zu leeren."
+    stored = _read_ha_storage(entries_path)
+    data = stored.get("data") if isinstance(stored.get("data"), dict) else {}
+    entries = [item for item in (data.get("entries") or []) if isinstance(item, dict)]
+    kept = [item for item in entries if str(item.get("domain") or "") == _HACS_DOMAIN]
+    removed = [item for item in entries if item not in kept]
+    kept_ids = {str(item.get("entry_id") or "") for item in kept if item.get("entry_id")}
+    for item in removed:
+        entry_id = str(item.get("entry_id") or "")
+        if entry_id:
+            _delete_ha_config_entry(entry_id)
+    data["entries"] = kept
+    stored["data"] = data
+    _write_ha_storage(entries_path, stored)
+
+    entities_path = _ha_storage(config_dir, "core.entity_registry")
+    entity_count = 0
+    if entities_path.is_file():
+        entity_store = _read_ha_storage(entities_path)
+        entity_data = entity_store.get("data") if isinstance(entity_store.get("data"), dict) else {}
+        entities = [item for item in (entity_data.get("entities") or []) if isinstance(item, dict)]
+        entity_count = len(entities)
+        entity_data["entities"] = [
+            item
+            for item in entities
+            if str(item.get("platform") or "") == _HACS_DOMAIN
+            or str(item.get("config_entry_id") or "") in kept_ids
+        ]
+        entity_count -= len(entity_data["entities"])
+        entity_store["data"] = entity_data
+        _write_ha_storage(entities_path, entity_store)
+
+    devices_path = _ha_storage(config_dir, "core.device_registry")
+    device_count = 0
+    if devices_path.is_file():
+        device_store = _read_ha_storage(devices_path)
+        device_data = device_store.get("data") if isinstance(device_store.get("data"), dict) else {}
+        devices = [item for item in (device_data.get("devices") or []) if isinstance(item, dict)]
+        device_count = len(devices)
+
+        def _keeps_device(device: Dict[str, Any]) -> bool:
+            linked = {str(entry) for entry in (device.get("config_entries") or [])}
+            return bool(linked & kept_ids)
+
+        device_data["devices"] = [item for item in devices if _keeps_device(item)]
+        device_count -= len(device_data["devices"])
+        device_store["data"] = device_data
+        _write_ha_storage(devices_path, device_store)
+
+    for name in ("automations.yaml", "scripts.yaml", "scenes.yaml"):
+        target = config_dir / name
+        if target.is_file():
+            target.write_text("[]\n", encoding="utf-8")
+    return (
+        f"Home Assistant geleert: {len(removed)} Integrationen, "
+        f"{entity_count} Entitäten, {device_count} Geräte. HACS bleibt."
+    )
+
+
+def clean_home_assistant_once(version: Optional[int] = None) -> str:
+    """Leert Home Assistant nur beim Installieren von Version 105, genau einmal.
+
+    Der Marker liegt im Update-Stand, nicht im Programmcode. Spätere Versionen
+    und jeder Neustart lassen die Aktion aus, sobald der Marker gesetzt ist.
+    """
     state = load_state()
-    state["old_inverter_ha_cleanup_done"] = True
+    if state.get(HA_CLEAN_FLAG):
+        return ""
+    current = int(version if version is not None else state.get("local_version") or 0)
+    installed = int(state.get("last_installed_version") or 0)
+    if current != HA_CLEAN_VERSION or installed != HA_CLEAN_VERSION:
+        return ""
+    try:
+        message = wipe_home_assistant_except_hacs(_HA_CONFIG_DIR)
+    except Exception as exc:
+        return f"Home Assistant wurde nicht geleert: {exc}"
+    state = load_state()
+    state[HA_CLEAN_FLAG] = True
     save_state(state)
-    titles = ", ".join(item["title"] or item["entry_id"] for item in matches)
-    return f"Zwei alte Solarman-Wechselrichter in Home Assistant entfernt ({titles})."
+    return message
 
 
 def adopt_solarman_serials_once() -> str:
@@ -3756,8 +3772,8 @@ def start_auto_update() -> None:
     _auto_update_started = True
     threading.Thread(target=adopt_solarman_serials_once, name="solarman-serial-once", daemon=True).start()
     threading.Thread(
-        target=remove_old_inverter_integrations_once,
-        name="old-inverter-cleanup-once",
+        target=clean_home_assistant_once,
+        name="ha-clean-105-once",
         daemon=True,
     ).start()
     threading.Thread(target=_auto_update_loop, name="public-update-watch", daemon=True).start()
@@ -3765,27 +3781,27 @@ def start_auto_update() -> None:
 
 
 def start_download(version: Optional[int] = None) -> Tuple[bool, str]:
-    requested: Optional[int] = None
-    if version is not None and str(version).strip() != "":
+    """Lädt die Version aus standard_release.json. Keine Release-API, kein GitHub-POST."""
+    if is_publisher():
+        return False, "Dieser Pi veröffentlicht Updates. Herunterladen gibt es nur auf den anderen Steuerungen."
+    remote = fetch_remote_version(use_cache=False)
+    if remote is None:
+        return False, "Die öffentliche Versionsdatei ist gerade nicht abrufbar."
+    if int(remote) <= 0:
+        return False, "Es liegt keine öffentliche Version vor."
+    requested = int(remote)
+    if version is not None and str(version).strip() not in ("", "0"):
         try:
-            requested = int(version)
+            asked = int(version)
         except (TypeError, ValueError):
             return False, "Unbekannte Version."
-        if requested <= 0:
+        if asked <= 0:
             return False, "Unbekannte Version."
-        published = list_published_versions()
-        if published is None:
-            return False, "Die Versionsliste ist gerade nicht abrufbar."
-        known = {int(item["version"]) for item in published}
-        remote = fetch_remote_version(use_cache=True)
-        if requested not in known:
-            if remote and requested == int(remote):
-                requested = None
-            else:
-                return False, (
-                    f"Version {format_version_display(requested)} liegt nicht unter den letzten {RELEASE_KEEP} Veröffentlichungen."
-                )
-    label = format_version_display(requested) if requested else ""
+        if asked != requested:
+            return False, (
+                f"Geladen wird nur Version {format_version_display(requested)} aus der Rohdatei."
+            )
+    label = format_version_display(requested)
     with _job_lock:
         job = _job()
         if job.get("uploading") or job.get("downloading"):
