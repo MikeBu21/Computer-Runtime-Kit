@@ -2791,6 +2791,29 @@ class SharedMachineRuleTests(unittest.TestCase):
         self.assertEqual(bms_seite._confirmed[0x0068], 20)
         self.assertTrue(result["command_sent"])
 
+    def test_field_setpoint_goes_to_0068_even_under_50w(self):
+        self.assertEqual(bms_seite._grid_setpoint_word(0.3), 300)
+        self.assertEqual(bms_seite._grid_setpoint_word(-0.3), -300)
+        self.assertNotEqual(bms_seite._grid_setpoint_word(0.3), 20)
+        bms_seite._confirmed.clear()
+        bms_seite._confirmed[0x0068] = 300
+        written = []
+
+        def fake_write(*args, **_kwargs):
+            written.append(int(args[6]))
+
+        with mock.patch("bms_seite.socket.create_connection", return_value=mock.Mock()), mock.patch.object(
+            bms_seite, "_serial_for_logger", return_value=5
+        ), mock.patch.object(bms_seite, "_write_on_sock", side_effect=fake_write), mock.patch.object(
+            bms_seite, "_read_on_sock", return_value=330
+        ), mock.patch.object(bms_seite.time, "sleep"):
+            result = bms_seite._send_verified(
+                self._settings(), 5, [(0x0068, "Soll", bms_seite._grid_setpoint_word(0.33))], 330
+            )
+        self.assertNotIn("nichts neu geschrieben", result["write_text"])
+        self.assertEqual(written[0], 330)
+        self.assertNotIn(written[0], range(3199, 3274))
+
     def test_progressing_write_is_not_cut_at_twenty_seconds(self):
         """Jedes bestätigte Register setzt die 20 Sekunden neu. Die Grenze selbst bleibt 20."""
         self.assertEqual(bms_seite.WRITE_TICK_BUDGET_SEC, 20)

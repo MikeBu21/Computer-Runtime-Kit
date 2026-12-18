@@ -535,6 +535,15 @@ def _kw(value: Any, fallback: float, lowest: float = 0.0) -> float:
     return round(min(100.0, max(lowest, number)), 2)
 
 
+def _grid_setpoint_word(target_grid_kw: Any) -> int:
+    """Feld Zukauf/Einspeisung 1:1 in Watt für Register 0x0068. Vorzeichen bleibt."""
+    try:
+        kw = float(str(target_grid_kw).replace(",", ".").strip())
+    except (TypeError, ValueError):
+        return 0
+    return int(round(kw * 1000.0))
+
+
 def _idle_grid_w(settings: Optional[Dict[str, Any]] = None) -> int:
     """Standeinstellung nach Schreibstopp. Nie 0, Vorgabe 20 W."""
     raw = ZERO_EXPORT_IDLE_W
@@ -5305,6 +5314,7 @@ def _restore_pass(
 def _send_verified(settings: Dict[str, Any], serial: int, writes: List[tuple], raw: Optional[int]) -> Dict[str, Any]:
     host, port, unit = settings["modbus_host"], settings["modbus_port"], settings["modbus_unit"]
     prepared = _prepare_writes(_gate_max_discharge(settings, serial, writes), settings)
+    # 0x0068: jede neue Feldzahl, auch unter TOU_THROTTLE_STEP_W. Die 50-W-Schwelle gilt hier nicht.
     pending = [row for row in prepared if _confirmed.get(int(row[0])) != _u16(row[2])]
     if not pending:
         return _write_result(True, "Alle Haltewerte bestätigt, nichts neu geschrieben.", raw)
@@ -5863,15 +5873,15 @@ def apply_write(
             return result
     if not item.get("writable") or item.get("register") is None:
         return _write_result(False, item.get("note") or "Für diesen Typ wird nichts geschrieben.")
-    target_w = int(round(float(plan.get("target_grid_kw") or 0) * 1000))
-    # 0x0068 bleibt auf der Standeinstellung. Ein hoher Zero-Export-Wert öffnet nur die
-    # Einspeisung, er hält keinen Zukauf. Den Halt machen Kappung, Netzladung und Entladestrom.
-    raw = _idle_grid_w(settings)
+    target_w = _grid_setpoint_word((plan or {}).get("target_grid_kw"))
+    # Register 0x0068 ist der Feldwert in Watt, Vorzeichen bleibt.
+    # Nicht idle_grid_w, nicht die Differenz, nicht die Programmleistung.
+    raw = target_w
     host = settings.get("modbus_host") or ""
     if not host:
         return _write_result(False, f"{register_text}. Modbus-Host fehlt, es wurde nichts geschrieben.", raw)
     serial = int(link.get("serial") or 0) if link else 0
-    writes = [(int(item["register"]), item.get("register_name") or "Soll", int(raw))]
+    writes = [(int(item["register"]), item.get("register_name") or "Soll", target_w)]
     peak_flags = _read_peak_flags(item, settings, serial)
     # Maske merken, bevor der Cache gelöscht wird. Eine fehlende Lesung bleibt None.
     held_flags = peak_flags if peak_flags is not None else _peak_base_word(item, None)
