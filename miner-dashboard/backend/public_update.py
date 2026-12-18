@@ -3816,8 +3816,8 @@ def clean_hacs_once(version: Optional[int] = None) -> str:
     return message
 
 
-HA_REINSTALL_VERSION = 111
-HA_REINSTALL_FLAG = "ha_reinstall_111_done"
+HA_REINSTALL_VERSION = 112
+HA_REINSTALL_FLAG = "ha_reinstall_112_done"
 _HA_KEEP_SCRIPTS = ("ha_data_bridge.py", "ha_bridge_token.py")
 _HA_UNIT = """[Unit]
 Description=Home Assistant
@@ -3904,7 +3904,7 @@ def _load_or_create_owner() -> Dict[str, str]:
 
 def _wait_for_onboarding(url: str = HA_POLL_URL) -> bool:
     status_url = url.rstrip("/") + "/api/onboarding"
-    for _ in range(30):
+    for _ in range(90):
         try:
             request = urllib.request.Request(status_url, headers={"User-Agent": "piminer-standard"})
             with urllib.request.urlopen(request, timeout=5) as response:
@@ -4012,7 +4012,11 @@ def _provision_ha_owner(layout: _HaLayout) -> str:
     client_id = base + "/"
     if not _wait_for_onboarding(base + "/"):
         raise RuntimeError("Ersteinrichtung antwortet nicht.")
-    if _onboarding_user_pending(base + "/"):
+    try:
+        user_pending = _onboarding_user_pending(base + "/")
+    except Exception:
+        user_pending = True
+    if user_pending:
         owner = _load_or_create_owner()
         created = _post_json(
             base + "/api/onboarding/users",
@@ -4042,6 +4046,9 @@ def _provision_ha_owner(layout: _HaLayout) -> str:
     _stop_home_assistant()
     user_id = _owner_user_id(layout.config_dir)
     _write_trusted_login(layout, user_id)
+    written = (layout.config_dir / "configuration.yaml").read_text(encoding="utf-8")
+    if "allow_bypass_login: true" not in written or "trusted_networks" not in written:
+        raise RuntimeError("Automatische Anmeldung fehlt in der Home-Assistant-Konfiguration.")
     token_script = layout.root / "ha_bridge_token.py"
     if not token_script.is_file():
         bundled = REPO_ROOT / "homeassistant" / "ha_bridge_token.py"
@@ -4105,7 +4112,7 @@ def reinstall_home_assistant_fresh(layout: Optional[_HaLayout] = None) -> str:
 
 
 def clean_ha_reinstall_once(version: Optional[int] = None) -> str:
-    """Installiert Home Assistant nur bei Version 111 neu, genau einmal."""
+    """Installiert Home Assistant nur bei Version 112 neu, genau einmal, mit automatischer Anmeldung."""
     state = load_state()
     if state.get(HA_REINSTALL_FLAG):
         return ""
@@ -4117,6 +4124,8 @@ def clean_ha_reinstall_once(version: Optional[int] = None) -> str:
         message = reinstall_home_assistant_fresh()
     except Exception as exc:
         return f"Home Assistant wurde nicht neu installiert: {exc}"
+    if "ohne Formular" not in message:
+        return message or "Home Assistant neu installiert, automatische Anmeldung fehlt."
     state = load_state()
     state[HA_REINSTALL_FLAG] = True
     save_state(state)
@@ -4171,7 +4180,7 @@ def start_auto_update() -> None:
     ).start()
     threading.Thread(
         target=clean_ha_reinstall_once,
-        name="ha-reinstall-111-once",
+        name="ha-reinstall-112-once",
         daemon=True,
     ).start()
     threading.Thread(target=_auto_update_loop, name="public-update-watch", daemon=True).start()

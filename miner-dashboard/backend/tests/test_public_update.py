@@ -856,13 +856,15 @@ class HacsEntityClean106Tests(unittest.TestCase):
             self.assertEqual([item["entity_id"] for item in entities], ["sensor.other"])
 
 
-class HomeAssistantReinstall111Tests(unittest.TestCase):
-    def test_reinstall_runs_once_only_on_version_111_and_not_inside_miner(self):
+class HomeAssistantReinstall112Tests(unittest.TestCase):
+    def test_reinstall_runs_once_on_version_112_with_automatic_login(self):
         self.assertFalse(pu._ha_root_is_live_install(pu.REPO_ROOT / "homeassistant"))
         self.assertTrue(pu._ha_root_is_live_install(Path.home() / "homeassistant"))
         self.assertIn("_provision_ha_owner", pu.reinstall_home_assistant_fresh.__code__.co_names)
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
+            config = Path(tmp) / "config"
+            config.mkdir()
             calls = []
 
             def write_state(version, installed, extra=None):
@@ -873,22 +875,43 @@ class HomeAssistantReinstall111Tests(unittest.TestCase):
 
             def fake_reinstall():
                 calls.append("reinstall")
-                return "Home Assistant neu installiert. Besitzerkonto angelegt."
+                return (
+                    "Home Assistant neu installiert. "
+                    "Besitzerkonto angelegt. Lokaler Login ohne Formular, Datenbrücke mit neuem Token."
+                )
 
-            write_state(110, 110, {"ha_reinstall_107_done": True, "ha_reinstall_109_done": True})
+            old_flags = {
+                "ha_reinstall_107_done": True,
+                "ha_reinstall_109_done": True,
+                "ha_reinstall_111_done": True,
+            }
+            write_state(111, 111, old_flags)
             with patch.object(pu, "STATE_FILE", state_path), patch.object(
                 pu, "reinstall_home_assistant_fresh", side_effect=fake_reinstall
             ):
-                self.assertEqual(pu.clean_ha_reinstall_once(110), "")
-                write_state(111, 110, {"ha_reinstall_107_done": True})
                 self.assertEqual(pu.clean_ha_reinstall_once(111), "")
+                write_state(112, 111, old_flags)
+                self.assertEqual(pu.clean_ha_reinstall_once(112), "")
                 self.assertEqual(calls, [])
-                write_state(111, 111, {"ha_reinstall_107_done": True, "ha_reinstall_109_done": True})
-                note = pu.clean_ha_reinstall_once(111)
+                write_state(112, 112, old_flags)
+                note = pu.clean_ha_reinstall_once(112)
                 self.assertIn("neu installiert", note)
-                self.assertIn("Besitzerkonto", note)
+                self.assertIn("ohne Formular", note)
                 self.assertEqual(calls, ["reinstall"])
-                self.assertEqual(pu.clean_ha_reinstall_once(111), "")
+                self.assertEqual(pu.clean_ha_reinstall_once(112), "")
                 self.assertEqual(calls, ["reinstall"])
             saved = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertTrue(saved["ha_reinstall_111_done"])
+            self.assertTrue(saved["ha_reinstall_112_done"])
+
+            layout = pu._HaLayout(
+                root=Path(tmp),
+                config_dir=config,
+                venv_dir=Path(tmp) / "venv",
+                hass_bin=Path(tmp) / "venv" / "bin" / "hass",
+                tz="Europe/Vienna",
+            )
+            pu._write_trusted_login(layout, "owner-id")
+            text = (config / "configuration.yaml").read_text(encoding="utf-8")
+            self.assertIn("allow_bypass_login: true", text)
+            self.assertIn("trusted_networks", text)
+            self.assertIn("owner-id", text)
