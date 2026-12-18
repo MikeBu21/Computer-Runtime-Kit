@@ -270,11 +270,17 @@ def _is_reading(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip()) and value.strip().upper() != "NA"
 
 
-def hold_sensor_rows(rows: List[Dict[str, Any]], now: Optional[float] = None) -> List[Dict[str, Any]]:
+def hold_sensor_rows(
+    rows: List[Dict[str, Any]],
+    now: Optional[float] = None,
+    fresh: bool = False,
+) -> List[Dict[str, Any]]:
     """Letzten Messwert eine Minute halten. Danach steht NA.
 
     Gilt für jeden Sensor gleich: Netz, PV, Mikroinverter und die übrigen.
     Ein Wert, der noch nie ankam, bleibt leer.
+    Solange die Direktprobe frisch ist und die letzte Lesung eine Zahl war,
+    bleibt auch eine kleine Wattzahl eine Zahl und wird nicht zu NA.
     """
     clock = time.time() if now is None else float(now)
     kept: List[Dict[str, Any]] = []
@@ -289,7 +295,9 @@ def hold_sensor_rows(rows: List[Dict[str, Any]], now: Optional[float] = None) ->
             kept.append(item)
             continue
         saved = _HOLD.get(name) if name else None
-        if saved is not None and clock - saved[0] <= SENSOR_HOLD_SEC:
+        if saved is not None and isinstance(saved[1], (int, float)) and fresh:
+            item["value"] = saved[1]
+        elif saved is not None and clock - saved[0] <= SENSOR_HOLD_SEC:
             item["value"] = saved[1]
         elif saved is not None:
             item["value"] = "NA"

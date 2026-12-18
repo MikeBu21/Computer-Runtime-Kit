@@ -531,15 +531,25 @@ def parse_json_to_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 
+_DIRECT_SENSOR_ALIASES = {
+    "sensor.192_168_1_176_load_ups_power": "Load UPS Power",
+}
+
+
 def _looks_like_ha_entity(entity_id: str) -> bool:
     text = str(entity_id or "").strip()
     return "." in text and text.split(".", 1)[0].islower()
 
 
 def _direct_sensor_name_for(entity_id: str) -> Optional[str]:
-    """Nur Solarman-Direktnamen. Home-Assistant-Entity-IDs werden nicht aufgelöst."""
+    """Solarman-Direktname. Die alte UPS-HA-Adresse wird auf Load UPS Power gelegt."""
     raw_id = str(entity_id or "").strip()
-    if not raw_id or raw_id.casefold() == "beispiel" or _looks_like_ha_entity(raw_id):
+    if not raw_id or raw_id.casefold() == "beispiel":
+        return None
+    alias = _DIRECT_SENSOR_ALIASES.get(raw_id) or _DIRECT_SENSOR_ALIASES.get(raw_id.casefold())
+    if alias:
+        return alias
+    if _looks_like_ha_entity(raw_id):
         return None
     return raw_id
 

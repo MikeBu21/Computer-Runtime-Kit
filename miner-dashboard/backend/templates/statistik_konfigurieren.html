@@ -374,7 +374,7 @@
 {% endblock %}
 
 {% block extra_scripts %}
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer onload="if (typeof refreshLinePreview === 'function') refreshLinePreview();"></script>
   <script>
     const FLOW_ICONS = {{ flow_icons | tojson }};
     let configDraft = {{ dash_config | tojson }};

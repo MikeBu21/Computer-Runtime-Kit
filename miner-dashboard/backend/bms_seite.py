@@ -6784,7 +6784,7 @@ def _shadow_read_measurements(settings: Dict[str, Any]) -> None:
         try:
             from solarman_sensors import decode_sensors, hold_sensor_rows
 
-            direct["sensors"] = hold_sensor_rows(decode_sensors(words))
+            direct["sensors"] = hold_sensor_rows(decode_sensors(words), fresh=True)
         except Exception as exc:
             direct["sensors"] = []
             sensor_error = sensor_error or str(exc)

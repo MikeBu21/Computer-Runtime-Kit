@@ -506,15 +506,25 @@ def _mapped_wohnhaus_direct_sensors() -> List[Dict[str, str]]:
     return _mapped_field_direct_sensors("wohnhaus")
 
 
+def _ups_kw_from_sample(state_fn) -> Tuple[Optional[float], Optional[str], List[str]]:
+    """Load UPS Power in kW. 0 und 0,001 kW bleiben Zahlen."""
+    raw = state_fn("Load UPS Power")
+    if isinstance(raw, (int, float)):
+        return float(raw) / 1000.0, None, ["Load UPS Power"]
+    if raw == "NA":
+        return None, "NA", ["Load UPS Power"]
+    return None, None, []
+
+
 def _haus_from_direct_sample(
     by_name: Dict[str, Dict[str, Any]],
     *,
     state_fn,
 ) -> Tuple[Optional[float], Optional[str], List[str]]:
-    """Wohnhaus-kW nur aus den zugeordneten Namen, mit + / − / Oder.
+    """Wohnhaus-kW aus den zugeordneten Namen, mit + / − / Oder.
 
-    Fehlt der Name in der Liste, bleibt der Punkt leer. Kein Ersatz durch
-    einen anderen Sensor.
+    Leere oder verworfene Zuordnung fällt auf Load UPS Power zurück.
+    Eine vorhandene Wattzahl bleibt eine Zahl, auch 0 und 0,001 kW.
     """
     mapped = _mapped_wohnhaus_direct_sensors()
     if mapped:
@@ -539,11 +549,14 @@ def _haus_from_direct_sample(
         total = sum_signed_sensor_values(ordered, value_by_entity)
         if total is not None:
             return float(total), None, haus_sensors
+        fallback_kw, fallback_text, fallback_names = _ups_kw_from_sample(state_fn)
+        if fallback_kw is not None:
+            return fallback_kw, fallback_text, fallback_names
         if saw_na:
             return None, "NA", haus_sensors
-        return None, "NA" if saw_na else None, haus_sensors
+        return None, None, haus_sensors
 
-    return None, None, []
+    return _ups_kw_from_sample(state_fn)
 
 def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """PV, Netz, Wohnhaus und Batterie aus den gespeicherten Sensornamen.

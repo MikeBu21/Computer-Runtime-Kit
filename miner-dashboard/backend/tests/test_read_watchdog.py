@@ -282,11 +282,38 @@ class SensorDecodeTests(unittest.TestCase):
             bound_oder = direct_flow_tile_binding(sample)
         self.assertEqual(bound_oder["haus"], "1.2")
 
-        # Ohne Zuordnung bleibt Wohnhaus leer. Kein stiller Ersatz durch Total Load Power.
+        # Leere Zuordnung fällt auf Load UPS Power zurück, nicht auf n/a.
         with mock.patch("ha_entity_mapping.load_config", return_value={"fields": {}}):
             bound_fallback = direct_flow_tile_binding(sample)
-        self.assertEqual(bound_fallback["haus"], "n/a")
-        self.assertEqual(bound_fallback["sensors"]["haus"], [])
+        self.assertEqual(bound_fallback["haus"], "1.2")
+        self.assertEqual(bound_fallback["sensors"]["haus"], ["Load UPS Power"])
+
+        mapped_ha = {
+            "fields": {
+                "wohnhaus": {
+                    "enabled": True,
+                    "entity_id": "sensor.192_168_1_176_load_ups_power",
+                    "sensors": [{"entity_id": "sensor.192_168_1_176_load_ups_power", "sign": "+"}],
+                }
+            }
+        }
+        small = {
+            "sensors": [
+                {"name": "Load UPS Power", "value": 51, "unit": "W"},
+                {"name": "Total Load Power", "value": 800, "unit": "W"},
+            ]
+        }
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapped_ha):
+            bound_ha = direct_flow_tile_binding(small)
+        self.assertEqual(bound_ha["haus"], "0.051")
+        tiny = {"sensors": [{"name": "Load UPS Power", "value": 1, "unit": "W"}]}
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapped_ha):
+            bound_tiny = direct_flow_tile_binding(tiny)
+        self.assertEqual(bound_tiny["haus"], "0.001")
+        zero = {"sensors": [{"name": "Load UPS Power", "value": 0, "unit": "W"}]}
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapped_ha):
+            bound_zero = direct_flow_tile_binding(zero)
+        self.assertEqual(bound_zero["haus"], "0")
 
     def test_every_sensor_keeps_its_value_for_one_minute_then_shows_na(self) -> None:
         from solarman_sensors import clear_sensor_hold, hold_sensor_rows
@@ -307,6 +334,14 @@ class SensorDecodeTests(unittest.TestCase):
         self.assertEqual([row["value"] for row in held], [408, 700, 95])
         expired = hold_sensor_rows(missing, now=1061.0)
         self.assertEqual([row["value"] for row in expired], ["NA", "NA", "NA"])
+        small_rows = [{"name": "Load UPS Power", "value": 1, "unit": "W"}]
+        hold_sensor_rows(small_rows, now=2000.0)
+        still_small = hold_sensor_rows(
+            [{"name": "Load UPS Power", "value": None, "unit": "W"}],
+            now=2061.0,
+            fresh=True,
+        )
+        self.assertEqual(still_small[0]["value"], 1)
         clear_sensor_hold()
 
         from miner_flow_data import direct_flow_tile_binding

@@ -1844,7 +1844,7 @@
 
 {% block extra_scripts %}
 
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
   <script>
     const CHART_COLORS = {
       pv: "#ffc107",
@@ -4019,101 +4019,129 @@
       overlay.classList.add("open");
       overlay.setAttribute("aria-hidden", "false");
 
-      Promise.all([
-        fetch("/api/ha/mapping").then(r => r.json()),
-        fetch("/api/dashboard/config").then(r => r.json()),
-        loadFlowPickerEntities(useDirectSensors),
-      ])
-        .then(([mappingData, dashData, entitiesData]) => {
-          if (loadGen !== flowConfigLoadGen) return;
-          flowConfigEntities = entitiesData.entities || [];
-          flowConfigDashCfg = dashData.config || {};
-          if (!flowConfigEntities.length && statusEl) {
-            statusEl.textContent = entitiesData.message || (useDirectSensors
-              ? "Keine Wechselrichter-Sensoren. Die direkte Lesung hat noch keine Sensorliste."
-              : "Keine Home-Assistant-Sensoren geliefert.");
-            statusEl.className = "flow-config-status err";
-          }
-          function reloadEntities() {
-            loadFlowPickerEntities(useDirectSensors)
-              .then(d => {
-                if (loadGen !== flowConfigLoadGen) return;
-                flowConfigEntities = d.entities || [];
-                refreshFlowConfigLive();
-              })
-              .catch(() => {});
-          }
-          if (flowConfigLiveTimer) clearInterval(flowConfigLiveTimer);
-          flowConfigLiveTimer = setInterval(() => { reloadEntities(); }, 4000);
-          const cfg = mappingData.config || {};
-          const savedRoles = flowConfigDashCfg.flow_point_roles || {};
-          flowConfigDraft = { fields: {}, customMeta: {}, builtinMeta: {} };
-          fieldKeys.forEach(key => {
-            if (key.startsWith("custom:")) {
-              const id = key.slice(7);
-              const entry = (flowConfigDashCfg.custom_flow_fields || []).find(f => f.id === id) || {
-                enabled: true, sensors: [], name: id, icon: "⚡", role: "verbraucher",
-              };
-              flowConfigDraft.fields[key] = {
-                enabled: entry.enabled !== false,
-                sensors: (entry.sensors || []).map(s => ({
-                  entity_id: s.entity_id || "",
-                  sign: s.sign || "+",
-                })),
-                role: entry.role || "verbraucher",
-              };
-              flowConfigDraft.customMeta[key] = {
-                id: id,
-                name: entry.name || id,
-                icon: entry.icon || "⚡",
-              };
-              return;
-            }
-            const entry = (cfg.fields || {})[key] || { enabled: false, sensors: [] };
-            const availableIds = new Set(
-              (flowConfigEntities || []).filter(e => e.available !== false).map(e => e.entity_id)
-            );
-            let sensors = (entry.sensors && entry.sensors.length)
-              ? entry.sensors.map(s => ({ entity_id: s.entity_id || "", sign: s.sign || "+" }))
-              : (entry.entity_id ? [{ entity_id: entry.entity_id, sign: "+" }] : []);
-            // HA-Dialoge: nicht mehr lieferbare Entity-IDs aus der Zeile nehmen.
-            // PV, Batterie, Wohnhaus behalten die gespeicherte Wahl, die Liste selbst
-            // kommt aus der direkten Solarman-Lesung.
-            if (!useDirectSensors) {
-              sensors = sensors.filter(s => !s.entity_id || availableIds.has(s.entity_id));
-            }
-            if (key === "battery_soc" && sensors.length > 1) {
-              sensors = [sensors[sensors.length - 1]];
-            }
-            const pointKey = flowPointKeyForField(key);
-            flowConfigDraft.fields[key] = {
-              enabled: !!entry.enabled && sensors.some(s => s.entity_id),
-              sensors: sensors,
-              role: savedRoles[pointKey] || defaultRoleForField(key),
+      let mappingData = null;
+      let dashData = null;
+      let entitiesData = { entities: [] };
+      let mappingReady = false;
+      let dashReady = false;
+
+      function reloadEntities() {
+        loadFlowPickerEntities(useDirectSensors)
+          .then(d => {
+            if (loadGen !== flowConfigLoadGen) return;
+            flowConfigEntities = d.entities || [];
+            refreshFlowConfigLive();
+            if (flowConfigDraft) renderFlowConfigSections();
+          })
+          .catch(() => {});
+      }
+
+      function renderLoadedConfig() {
+        if (loadGen !== flowConfigLoadGen || !mappingReady || !dashReady) return;
+        flowConfigDashCfg = (dashData && dashData.config) || {};
+        const cfg = (mappingData && mappingData.config) || {};
+        const savedRoles = flowConfigDashCfg.flow_point_roles || {};
+        flowConfigDraft = { fields: {}, customMeta: {}, builtinMeta: {} };
+        fieldKeys.forEach(key => {
+          if (key.startsWith("custom:")) {
+            const id = key.slice(7);
+            const entry = (flowConfigDashCfg.custom_flow_fields || []).find(f => f.id === id) || {
+              enabled: true, sensors: [], name: id, icon: "⚡", role: "verbraucher",
             };
-            if (key !== "battery_power") {
-              const pointDef = FLOW_BUILTIN.find((b) => b.key === pointKey);
-              const fallback = (pointDef && pointDef.label) || (FLOW_FIELD_META[key] || {}).label || key;
-              const stored = (flowConfigDashCfg.flow_builtin_labels || {})[pointKey];
-              flowConfigDraft.builtinMeta[key] = {
-                point: pointKey,
-                name: String(stored || "").trim() || fallback,
-              };
-            }
-          });
-          renderFlowConfigSections();
-          if (statusEl && flowConfigEntities.length) statusEl.textContent = "";
-          overlay.classList.add("open");
-          overlay.setAttribute("aria-hidden", "false");
-        })
-        .catch((err) => {
-          if (loadGen !== flowConfigLoadGen) return;
-          if (statusEl) {
-            const detail = err && err.message ? (" " + err.message) : "";
-            statusEl.textContent = "Konfiguration konnte nicht geladen werden." + detail;
-            statusEl.className = "flow-config-status err";
+            flowConfigDraft.fields[key] = {
+              enabled: entry.enabled !== false,
+              sensors: (entry.sensors || []).map(s => ({
+                entity_id: s.entity_id || "",
+                sign: s.sign || "+",
+              })),
+              role: entry.role || "verbraucher",
+            };
+            flowConfigDraft.customMeta[key] = {
+              id: id,
+              name: entry.name || id,
+              icon: entry.icon || "⚡",
+            };
+            return;
+          }
+          const entry = (cfg.fields || {})[key] || { enabled: false, sensors: [] };
+          const availableIds = new Set(
+            (flowConfigEntities || []).filter(e => e.available !== false).map(e => e.entity_id)
+          );
+          let sensors = (entry.sensors && entry.sensors.length)
+            ? entry.sensors.map(s => ({ entity_id: s.entity_id || "", sign: s.sign || "+" }))
+            : (entry.entity_id ? [{ entity_id: entry.entity_id, sign: "+" }] : []);
+          // HA-Dialoge: nicht mehr lieferbare Entity-IDs aus der Zeile nehmen.
+          // PV, Batterie, Wohnhaus behalten die gespeicherte Wahl, die Liste selbst
+          // kommt aus der direkten Solarman-Lesung.
+          if (!useDirectSensors && flowConfigEntities.length) {
+            sensors = sensors.filter(s => !s.entity_id || availableIds.has(s.entity_id));
+          }
+          if (key === "battery_soc" && sensors.length > 1) {
+            sensors = [sensors[sensors.length - 1]];
+          }
+          const pointKey = flowPointKeyForField(key);
+          flowConfigDraft.fields[key] = {
+            enabled: !!entry.enabled && sensors.some(s => s.entity_id),
+            sensors: sensors,
+            role: savedRoles[pointKey] || defaultRoleForField(key),
+          };
+          if (key !== "battery_power") {
+            const pointDef = FLOW_BUILTIN.find((b) => b.key === pointKey);
+            const fallback = (pointDef && pointDef.label) || (FLOW_FIELD_META[key] || {}).label || key;
+            const stored = (flowConfigDashCfg.flow_builtin_labels || {})[pointKey];
+            flowConfigDraft.builtinMeta[key] = {
+              point: pointKey,
+              name: String(stored || "").trim() || fallback,
+            };
           }
         });
+        renderFlowConfigSections();
+        if (statusEl && flowConfigEntities.length) statusEl.textContent = "";
+        else if (statusEl && entitiesData && entitiesData.message && !flowConfigEntities.length) {
+          statusEl.textContent = entitiesData.message;
+        }
+      }
+
+      fetch("/api/ha/mapping").then(r => r.json()).then(data => {
+        if (loadGen !== flowConfigLoadGen) return;
+        mappingData = data;
+        mappingReady = true;
+        renderLoadedConfig();
+      }).catch((err) => {
+        if (loadGen !== flowConfigLoadGen) return;
+        if (statusEl) {
+          const detail = err && err.message ? (" " + err.message) : "";
+          statusEl.textContent = "Konfiguration konnte nicht geladen werden." + detail;
+          statusEl.className = "flow-config-status err";
+        }
+      });
+      fetch("/api/dashboard/config").then(r => r.json()).then(data => {
+        if (loadGen !== flowConfigLoadGen) return;
+        dashData = data;
+        dashReady = true;
+        renderLoadedConfig();
+      }).catch((err) => {
+        if (loadGen !== flowConfigLoadGen) return;
+        if (statusEl) {
+          const detail = err && err.message ? (" " + err.message) : "";
+          statusEl.textContent = "Konfiguration konnte nicht geladen werden." + detail;
+          statusEl.className = "flow-config-status err";
+        }
+      });
+      loadFlowPickerEntities(useDirectSensors).then(data => {
+        if (loadGen !== flowConfigLoadGen) return;
+        entitiesData = data || { entities: [] };
+        flowConfigEntities = entitiesData.entities || [];
+        if (!flowConfigEntities.length && statusEl) {
+          statusEl.textContent = entitiesData.message || (useDirectSensors
+            ? "Keine Wechselrichter-Sensoren. Die direkte Lesung hat noch keine Sensorliste."
+            : "Keine Home-Assistant-Sensoren geliefert.");
+          statusEl.className = "flow-config-status err";
+        }
+        if (flowConfigLiveTimer) clearInterval(flowConfigLiveTimer);
+        flowConfigLiveTimer = setInterval(() => { reloadEntities(); }, 4000);
+        renderLoadedConfig();
+      }).catch(() => {});
     }
 
     function closeFlowConfigModal() {
@@ -4365,6 +4393,9 @@
     setInterval(updateHaDeviceStatus, 5000);
     setInterval(updateGpioPinStatus, 3000);
     setInterval(updateHashrateChart, 60000);
+    renderFlowGrid(window._lastFlowData);
+    loadCustomFlowMeta().then(() => updateFlowValues());
+    updateFlowValues();
     window.onload = function () {
       initFlowConfigUi();
       initMehrbedarfPanel();
@@ -4381,8 +4412,6 @@
         });
       });
       paintPeakMoney();
-      loadCustomFlowMeta().then(() => updateFlowValues());
-      updateFlowValues();
       updateEnergyStats24h();
       updateEnergyLineChart();
       updateEnergyStats30d();

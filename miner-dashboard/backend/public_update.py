@@ -3875,7 +3875,184 @@ def _enable_home_assistant_autostart(layout: _HaLayout) -> None:
     _check_cmd(["systemctl", "--user", "daemon-reload"], timeout=60)
     _check_cmd(["systemctl", "--user", "enable", "--now", "home-assistant.service"], timeout=60)
     _run_cmd(["loginctl", "enable-linger", str(os.environ.get("USER") or "piminer")], timeout=30)
+
+
+def _ha_owner_file() -> Path:
+    return Path.home() / ".config" / "ha-bridge" / "owner.json"
+
+
+def _load_or_create_owner() -> Dict[str, str]:
+    path = _ha_owner_file()
+    if path.is_file():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("username") and data.get("password"):
+            return {
+                "name": str(data.get("name") or "Home Assistant"),
+                "username": str(data["username"]),
+                "password": str(data["password"]),
+            }
+    owner = {
+        "name": "Home Assistant",
+        "username": "admin",
+        "password": _secrets.token_urlsafe(18),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(owner, indent=2) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+    return owner
+
+
+def _wait_for_onboarding(url: str = HA_POLL_URL) -> bool:
+    status_url = url.rstrip("/") + "/api/onboarding"
+    for _ in range(30):
+        try:
+            request = urllib.request.Request(status_url, headers={"User-Agent": "piminer-standard"})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if isinstance(payload, list):
+                return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+
+def _onboarding_user_pending(url: str = HA_POLL_URL) -> bool:
+    request = urllib.request.Request(
+        url.rstrip("/") + "/api/onboarding",
+        headers={"User-Agent": "piminer-standard"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    if not isinstance(payload, list):
+        return False
+    for step in payload:
+        if isinstance(step, dict) and step.get("step") == "user":
+            return not bool(step.get("done"))
+    return False
+
+
+def _post_json(url: str, payload: Dict[str, Any], token: str = "") -> Dict[str, Any]:
+    headers = {"Content-Type": "application/json", "User-Agent": "piminer-standard"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        raw = response.read().decode("utf-8")
+    if not raw.strip():
+        return {}
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else {}
+
+
+def _exchange_auth_code(base: str, code: str, client_id: str) -> str:
+    import urllib.parse
+
+    body = urllib.parse.urlencode(
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": client_id,
+        }
+    ).encode()
+    request = urllib.request.Request(
+        base + "/auth/token",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "piminer-standard"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    return str(payload.get("access_token") or "")
+
+
+def _write_trusted_login(layout: _HaLayout, user_id: str) -> None:
+    text = (
+        "homeassistant:\n"
+        "  auth_providers:\n"
+        "    - type: trusted_networks\n"
+        "      trusted_networks:\n"
+        "        - 127.0.0.1\n"
+        "        - \"::1\"\n"
+        "      trusted_users:\n"
+        f"        127.0.0.1:\n"
+        f"          - {user_id}\n"
+        f"        \"::1\":\n"
+        f"          - {user_id}\n"
+        "      allow_bypass_login: true\n"
+        "    - type: homeassistant\n"
+        "\n"
+        "default_config:\n"
+    )
+    (layout.config_dir / "configuration.yaml").write_text(text, encoding="utf-8")
+
+
+def _owner_user_id(config_dir: Path) -> str:
+    auth = json.loads((config_dir / ".storage" / "auth").read_text(encoding="utf-8"))
+    users = (auth.get("data") or {}).get("users") or []
+    for user in users:
+        if isinstance(user, dict) and user.get("is_owner") and not user.get("system_generated"):
+            return str(user.get("id") or "")
+    raise RuntimeError("Besitzerkonto fehlt im Login-Speicher.")
+
+
+def _provision_ha_owner(layout: _HaLayout) -> str:
+    """Legt das Besitzerkonto an und öffnet den lokalen Login ohne Formular.
+
+    Die Datenbrücke darf dabei nicht mit einem alten Token anklopfen, sonst
+    sperrt Home Assistant localhost und der Ersteinrichtungs-Login bleibt zu.
+    """
+    _run_cmd(["systemctl", "--user", "stop", "ha-data-bridge.service"], timeout=60)
+    base = HA_POLL_URL.rstrip("/")
+    client_id = base + "/"
+    if not _wait_for_onboarding(base + "/"):
+        raise RuntimeError("Ersteinrichtung antwortet nicht.")
+    if _onboarding_user_pending(base + "/"):
+        owner = _load_or_create_owner()
+        created = _post_json(
+            base + "/api/onboarding/users",
+            {
+                "name": owner["name"],
+                "username": owner["username"],
+                "password": owner["password"],
+                "client_id": client_id,
+                "language": "de",
+            },
+        )
+        access = _exchange_auth_code(base, str(created.get("auth_code") or ""), client_id)
+        if not access:
+            raise RuntimeError("Besitzerkonto ohne Zugangstoken.")
+        for path, body in (
+            ("/api/onboarding/core_config", {}),
+            ("/api/onboarding/analytics", {}),
+            (
+                "/api/onboarding/integration",
+                {"client_id": client_id, "redirect_uri": client_id},
+            ),
+        ):
+            try:
+                _post_json(base + path, body, access)
+            except Exception:
+                pass
+    _stop_home_assistant()
+    user_id = _owner_user_id(layout.config_dir)
+    _write_trusted_login(layout, user_id)
+    token_script = layout.root / "ha_bridge_token.py"
+    if not token_script.is_file():
+        bundled = REPO_ROOT / "homeassistant" / "ha_bridge_token.py"
+        if bundled.is_file():
+            token_script.write_bytes(bundled.read_bytes())
+            token_script.chmod(0o755)
+    if token_script.is_file():
+        _check_cmd([sys.executable, str(token_script), str(layout.config_dir)], timeout=60)
+    _start_home_assistant()
     _run_cmd(["systemctl", "--user", "start", "ha-data-bridge.service"], timeout=60)
+    return "Besitzerkonto angelegt. Lokaler Login ohne Formular, Datenbrücke mit neuem Token."
 
 
 def reinstall_home_assistant_fresh(layout: Optional[_HaLayout] = None) -> str:
@@ -3919,9 +4096,11 @@ def reinstall_home_assistant_fresh(layout: Optional[_HaLayout] = None) -> str:
     (layout.config_dir / "configuration.yaml").write_text("default_config:\n", encoding="utf-8")
     (layout.config_dir / ".HA_VERSION").write_text(version + "\n", encoding="utf-8")
     _enable_home_assistant_autostart(layout)
+    owner_note = _provision_ha_owner(layout)
     return (
         f"Home Assistant {version} neu installiert (Python-venv, Dienst home-assistant.service). "
-        "Config, Datenbank, Integrationen und HACS waren gelöscht. Autostart ist an."
+        "Config, Datenbank, Integrationen und HACS waren gelöscht. Autostart ist an. "
+        + owner_note
     )
 
 
