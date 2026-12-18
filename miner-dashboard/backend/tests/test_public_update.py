@@ -854,3 +854,39 @@ class HacsEntityClean106Tests(unittest.TestCase):
             entities = json.loads((storage / "core.entity_registry").read_text(encoding="utf-8"))["data"]["entities"]
             self.assertEqual([item["domain"] for item in entries], ["hacs"])
             self.assertEqual([item["entity_id"] for item in entities], ["sensor.other"])
+
+
+class HomeAssistantReinstall107Tests(unittest.TestCase):
+    def test_reinstall_runs_once_only_on_version_107_and_not_inside_miner(self):
+        self.assertFalse(pu._ha_root_is_live_install(pu.REPO_ROOT / "homeassistant"))
+        self.assertTrue(pu._ha_root_is_live_install(Path.home() / "homeassistant"))
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            calls = []
+
+            def write_state(version, installed):
+                state_path.write_text(
+                    json.dumps({"local_version": version, "last_installed_version": installed}),
+                    encoding="utf-8",
+                )
+
+            def fake_reinstall():
+                calls.append("reinstall")
+                return "Home Assistant neu installiert."
+
+            write_state(106, 106)
+            with patch.object(pu, "STATE_FILE", state_path), patch.object(
+                pu, "reinstall_home_assistant_fresh", side_effect=fake_reinstall
+            ):
+                self.assertEqual(pu.clean_ha_reinstall_once(106), "")
+                write_state(107, 106)
+                self.assertEqual(pu.clean_ha_reinstall_once(107), "")
+                self.assertEqual(calls, [])
+                write_state(107, 107)
+                note = pu.clean_ha_reinstall_once(107)
+                self.assertIn("neu installiert", note)
+                self.assertEqual(calls, ["reinstall"])
+                self.assertEqual(pu.clean_ha_reinstall_once(107), "")
+                self.assertEqual(calls, ["reinstall"])
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["ha_reinstall_107_done"])

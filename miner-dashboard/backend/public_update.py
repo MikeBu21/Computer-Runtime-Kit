@@ -3425,6 +3425,12 @@ def _download_worker(version: Optional[int] = None) -> None:
             hacs_note = f"HACS-Entitäten wurden nicht gelöscht: {exc}"
         if hacs_note:
             notes.append(hacs_note)
+        try:
+            ha_reinstall_note = clean_ha_reinstall_once(version)
+        except Exception as exc:
+            ha_reinstall_note = f"Home Assistant wurde nicht neu installiert: {exc}"
+        if ha_reinstall_note:
+            notes.append(ha_reinstall_note)
         _prune_rollbacks()
         note = (", ".join(setup_notes) if setup_notes else "Setup ok")
         _write_job(
@@ -3810,6 +3816,134 @@ def clean_hacs_once(version: Optional[int] = None) -> str:
     return message
 
 
+HA_REINSTALL_VERSION = 107
+HA_REINSTALL_FLAG = "ha_reinstall_107_done"
+_HA_KEEP_SCRIPTS = ("ha_data_bridge.py", "ha_bridge_token.py")
+_HA_UNIT = """[Unit]
+Description=Home Assistant
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={root}
+Environment=TZ={tz}
+ExecStart={hass} -c {config}
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def _ha_root_is_live_install(root: Path) -> bool:
+    """Nur das eigene Home-Assistant-Verzeichnis, nie die Miner-Steuerung."""
+    try:
+        live = Path.home().joinpath("homeassistant").resolve()
+        candidate = root.resolve()
+    except OSError:
+        return False
+    if candidate != live:
+        return False
+    repo = REPO_ROOT.resolve()
+    return candidate != repo and repo not in candidate.parents and candidate not in repo.parents
+
+
+def _read_installed_ha_version(layout: _HaLayout) -> str:
+    version_file = layout.config_dir / ".HA_VERSION"
+    if version_file.is_file():
+        text = version_file.read_text(encoding="utf-8").strip()
+        if _HA_VERSION_RE.fullmatch(text):
+            return text
+    if _hass_ready(layout.hass_bin):
+        proc = _run_cmd([str(layout.hass_bin), "--version"], timeout=30)
+        text = (proc.stdout or "").strip()
+        if _HA_VERSION_RE.fullmatch(text):
+            return text
+    raise RuntimeError("Home-Assistant-Version nicht lesbar.")
+
+
+def _enable_home_assistant_autostart(layout: _HaLayout) -> None:
+    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    unit_path = unit_dir / "home-assistant.service"
+    unit_path.write_text(
+        _HA_UNIT.format(root=layout.root, tz=layout.tz or "Europe/Vienna", hass=layout.hass_bin, config=layout.config_dir),
+        encoding="utf-8",
+    )
+    _check_cmd(["systemctl", "--user", "daemon-reload"], timeout=60)
+    _check_cmd(["systemctl", "--user", "enable", "--now", "home-assistant.service"], timeout=60)
+    _run_cmd(["loginctl", "enable-linger", str(os.environ.get("USER") or "piminer")], timeout=30)
+    _run_cmd(["systemctl", "--user", "start", "ha-data-bridge.service"], timeout=60)
+
+
+def reinstall_home_assistant_fresh(layout: Optional[_HaLayout] = None) -> str:
+    """Stoppt Home Assistant, löscht die Installation und setzt pip/venv neu auf.
+
+    Die Miner-Steuerung und die Bridge-Skripte bleiben. HACS, Datenbank,
+    Integrationen und Entitäten gehen mit dem Config-Ordner weg.
+    """
+    layout = layout or _resolve_ha_layout()
+    if not _ha_root_is_live_install(layout.root):
+        raise RuntimeError("Home-Assistant-Pfad liegt nicht getrennt von der Miner-Steuerung.")
+    version = _read_installed_ha_version(layout)
+    _run_cmd(["systemctl", "--user", "stop", "ha-data-bridge.service"], timeout=60)
+    _stop_home_assistant()
+    kept: Dict[str, bytes] = {}
+    for name in _HA_KEEP_SCRIPTS:
+        path = layout.root / name
+        if path.is_file():
+            kept[name] = path.read_bytes()
+    if layout.root.exists():
+        shutil.rmtree(layout.root)
+    layout.root.mkdir(parents=True, exist_ok=True)
+    for name, payload in kept.items():
+        target = layout.root / name
+        target.write_bytes(payload)
+        target.chmod(0o755)
+    system_python = Path("/usr/bin/python3")
+    if not system_python.is_file():
+        raise RuntimeError("/usr/bin/python3 fehlt.")
+    _check_cmd([str(system_python), "-m", "venv", str(layout.venv_dir)], timeout=120)
+    python = _venv_python(layout.venv_dir)
+    if python is None:
+        raise RuntimeError("Neues Home-Assistant-venv hat kein Python.")
+    _check_cmd(
+        [str(python), "-m", "pip", "install", "homeassistant==" + version],
+        timeout=900,
+    )
+    if not _hass_ready(layout.hass_bin):
+        raise RuntimeError("hass fehlt nach der Neuinstallation.")
+    layout.config_dir.mkdir(parents=True, exist_ok=True)
+    (layout.config_dir / "configuration.yaml").write_text("default_config:\n", encoding="utf-8")
+    (layout.config_dir / ".HA_VERSION").write_text(version + "\n", encoding="utf-8")
+    _enable_home_assistant_autostart(layout)
+    return (
+        f"Home Assistant {version} neu installiert (Python-venv, Dienst home-assistant.service). "
+        "Config, Datenbank, Integrationen und HACS waren gelöscht. Autostart ist an."
+    )
+
+
+def clean_ha_reinstall_once(version: Optional[int] = None) -> str:
+    """Installiert Home Assistant nur bei Version 107 neu, genau einmal."""
+    state = load_state()
+    if state.get(HA_REINSTALL_FLAG):
+        return ""
+    current = int(version if version is not None else state.get("local_version") or 0)
+    installed = int(state.get("last_installed_version") or 0)
+    if current != HA_REINSTALL_VERSION or installed != HA_REINSTALL_VERSION:
+        return ""
+    try:
+        message = reinstall_home_assistant_fresh()
+    except Exception as exc:
+        return f"Home Assistant wurde nicht neu installiert: {exc}"
+    state = load_state()
+    state[HA_REINSTALL_FLAG] = True
+    save_state(state)
+    return message
+
+
 def adopt_solarman_serials_once() -> str:
     """Alte Solarman-Seriennummer einmal auf die Logger-Nummer stellen.
 
@@ -3854,6 +3988,11 @@ def start_auto_update() -> None:
     threading.Thread(
         target=clean_hacs_once,
         name="hacs-clean-106-once",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=clean_ha_reinstall_once,
+        name="ha-reinstall-107-once",
         daemon=True,
     ).start()
     threading.Thread(target=_auto_update_loop, name="public-update-watch", daemon=True).start()
