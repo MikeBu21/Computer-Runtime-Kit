@@ -792,3 +792,65 @@ class HomeAssistantClean105Tests(unittest.TestCase):
             self.assertEqual([item["entity_id"] for item in entities], ["sensor.hacs_x"])
             self.assertEqual([item["id"] for item in devices], ["d1"])
             self.assertEqual((config / "automations.yaml").read_text(encoding="utf-8"), "[]\n")
+
+
+class HacsEntityClean106Tests(unittest.TestCase):
+    def test_hacs_entities_are_removed_once_only_on_version_106(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "state.json"
+            config = root / "config"
+            storage = config / ".storage"
+            storage.mkdir(parents=True)
+            (storage / "core.config_entries").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "key": "core.config_entries",
+                        "data": {"entries": [{"domain": "hacs", "entry_id": "hacs-1"}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (storage / "core.entity_registry").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "key": "core.entity_registry",
+                        "data": {
+                            "entities": [
+                                {"entity_id": "update.hacs_update", "platform": "hacs", "config_entry_id": "hacs-1"},
+                                {"entity_id": "switch.hacs_pre_release", "platform": "hacs", "config_entry_id": "hacs-1"},
+                                {"entity_id": "sensor.other", "platform": "sun", "config_entry_id": ""},
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def write_state(version, installed):
+                state_path.write_text(
+                    json.dumps({"local_version": version, "last_installed_version": installed}),
+                    encoding="utf-8",
+                )
+
+            write_state(105, 105)
+            with patch.object(pu, "STATE_FILE", state_path), patch.object(
+                pu, "_HA_CONFIG_DIR", config
+            ), patch.object(pu, "_stop_home_assistant"), patch.object(pu, "_start_home_assistant"):
+                self.assertEqual(pu.clean_hacs_once(105), "")
+                write_state(106, 105)
+                self.assertEqual(pu.clean_hacs_once(106), "")
+                write_state(107, 107)
+                self.assertEqual(pu.clean_hacs_once(107), "")
+                write_state(106, 106)
+                note = pu.clean_hacs_once(106)
+                self.assertIn("HACS-Integration bleibt", note)
+                self.assertEqual(pu.clean_hacs_once(106), "")
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["hacs_clean_106_done"])
+            entries = json.loads((storage / "core.config_entries").read_text(encoding="utf-8"))["data"]["entries"]
+            entities = json.loads((storage / "core.entity_registry").read_text(encoding="utf-8"))["data"]["entities"]
+            self.assertEqual([item["domain"] for item in entries], ["hacs"])
+            self.assertEqual([item["entity_id"] for item in entities], ["sensor.other"])

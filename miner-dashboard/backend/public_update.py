@@ -3419,6 +3419,12 @@ def _download_worker(version: Optional[int] = None) -> None:
             ha_clean_note = f"Home Assistant wurde nicht geleert: {exc}"
         if ha_clean_note:
             notes.append(ha_clean_note)
+        try:
+            hacs_note = clean_hacs_once(version)
+        except Exception as exc:
+            hacs_note = f"HACS-Entitäten wurden nicht gelöscht: {exc}"
+        if hacs_note:
+            notes.append(hacs_note)
         _prune_rollbacks()
         note = (", ".join(setup_notes) if setup_notes else "Setup ok")
         _write_job(
@@ -3735,6 +3741,75 @@ def clean_home_assistant_once(version: Optional[int] = None) -> str:
     return message
 
 
+HACS_ENTITY_VERSION = 106
+HACS_ENTITY_FLAG = "hacs_clean_106_done"
+
+
+def _stop_home_assistant() -> None:
+    subprocess.run(
+        ["systemctl", "--user", "stop", "home-assistant.service"],
+        check=False,
+        timeout=90,
+    )
+
+
+def _start_home_assistant() -> None:
+    subprocess.run(
+        ["systemctl", "--user", "start", "home-assistant.service"],
+        check=False,
+        timeout=30,
+    )
+
+
+def remove_hacs_platform_entities(config_dir: Path) -> str:
+    """Entfernt HACS-Entitäten. Die HACS-Integration bleibt."""
+    entries_path = _ha_storage(config_dir, "core.config_entries")
+    if entries_path.is_file():
+        stored = _read_ha_storage(entries_path)
+        data = stored.get("data") if isinstance(stored.get("data"), dict) else {}
+        domains = [str(item.get("domain") or "") for item in (data.get("entries") or []) if isinstance(item, dict)]
+        if _HACS_DOMAIN not in domains and not (_ha_storage(config_dir, "core.entity_registry")).is_file():
+            return "HACS ist nicht installiert. Keine Entitäten gelöscht."
+    entities_path = _ha_storage(config_dir, "core.entity_registry")
+    if not entities_path.is_file():
+        return "Keine Entitäten-Liste. Nichts zu löschen."
+    entity_store = _read_ha_storage(entities_path)
+    entity_data = entity_store.get("data") if isinstance(entity_store.get("data"), dict) else {}
+    entities = [item for item in (entity_data.get("entities") or []) if isinstance(item, dict)]
+    kept = [item for item in entities if str(item.get("platform") or "") != _HACS_DOMAIN]
+    removed = len(entities) - len(kept)
+    entity_data["entities"] = kept
+    entity_store["data"] = entity_data
+    _write_ha_storage(entities_path, entity_store)
+    return f"HACS-Entitäten gelöscht: {removed}. Die HACS-Integration bleibt."
+
+
+def clean_hacs_once(version: Optional[int] = None) -> str:
+    """Löscht HACS-Entitäten nur beim Installieren von Version 106, genau einmal.
+
+    Der Marker liegt im Update-Stand. Spätere Versionen und jeder Neustart
+    lassen die Aktion aus, sobald der Marker gesetzt ist. HACS selbst bleibt.
+    """
+    state = load_state()
+    if state.get(HACS_ENTITY_FLAG):
+        return ""
+    current = int(version if version is not None else state.get("local_version") or 0)
+    installed = int(state.get("last_installed_version") or 0)
+    if current != HACS_ENTITY_VERSION or installed != HACS_ENTITY_VERSION:
+        return ""
+    _stop_home_assistant()
+    try:
+        message = remove_hacs_platform_entities(_HA_CONFIG_DIR)
+    except Exception as exc:
+        _start_home_assistant()
+        return f"HACS-Entitäten wurden nicht gelöscht: {exc}"
+    _start_home_assistant()
+    state = load_state()
+    state[HACS_ENTITY_FLAG] = True
+    save_state(state)
+    return message
+
+
 def adopt_solarman_serials_once() -> str:
     """Alte Solarman-Seriennummer einmal auf die Logger-Nummer stellen.
 
@@ -3774,6 +3849,11 @@ def start_auto_update() -> None:
     threading.Thread(
         target=clean_home_assistant_once,
         name="ha-clean-105-once",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=clean_hacs_once,
+        name="hacs-clean-106-once",
         daemon=True,
     ).start()
     threading.Thread(target=_auto_update_loop, name="public-update-watch", daemon=True).start()

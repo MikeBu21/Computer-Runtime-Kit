@@ -18,12 +18,12 @@
       "sensors": []
     },
     "wohnhaus": {
-      "enabled": false,
+      "enabled": true,
       "entity_id": "",
       "sensors": []
     },
     "betrieb": {
-      "enabled": true,
+      "enabled": false,
       "entity_id": "",
       "sensors": []
     },
