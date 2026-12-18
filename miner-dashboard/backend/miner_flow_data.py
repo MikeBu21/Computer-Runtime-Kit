@@ -549,9 +549,6 @@ def _haus_from_direct_sample(
         total = sum_signed_sensor_values(ordered, value_by_entity)
         if total is not None:
             return float(total), None, haus_sensors
-        fallback_kw, fallback_text, fallback_names = _ups_kw_from_sample(state_fn)
-        if fallback_kw is not None:
-            return fallback_kw, fallback_text, fallback_names
         if saw_na:
             return None, "NA", haus_sensors
         return None, None, haus_sensors

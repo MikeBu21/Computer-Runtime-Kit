@@ -856,8 +856,8 @@ class HacsEntityClean106Tests(unittest.TestCase):
             self.assertEqual([item["entity_id"] for item in entities], ["sensor.other"])
 
 
-class HomeAssistantReinstall107Tests(unittest.TestCase):
-    def test_reinstall_runs_once_only_on_version_107_and_not_inside_miner(self):
+class HomeAssistantReinstall109Tests(unittest.TestCase):
+    def test_reinstall_runs_once_only_on_version_109_and_not_inside_miner(self):
         self.assertFalse(pu._ha_root_is_live_install(pu.REPO_ROOT / "homeassistant"))
         self.assertTrue(pu._ha_root_is_live_install(Path.home() / "homeassistant"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -874,19 +874,19 @@ class HomeAssistantReinstall107Tests(unittest.TestCase):
                 calls.append("reinstall")
                 return "Home Assistant neu installiert."
 
-            write_state(106, 106)
+            write_state(108, 108)
             with patch.object(pu, "STATE_FILE", state_path), patch.object(
                 pu, "reinstall_home_assistant_fresh", side_effect=fake_reinstall
             ):
-                self.assertEqual(pu.clean_ha_reinstall_once(106), "")
-                write_state(107, 106)
-                self.assertEqual(pu.clean_ha_reinstall_once(107), "")
+                self.assertEqual(pu.clean_ha_reinstall_once(108), "")
+                write_state(109, 108)
+                self.assertEqual(pu.clean_ha_reinstall_once(109), "")
                 self.assertEqual(calls, [])
-                write_state(107, 107)
-                note = pu.clean_ha_reinstall_once(107)
+                write_state(109, 109)
+                note = pu.clean_ha_reinstall_once(109)
                 self.assertIn("neu installiert", note)
                 self.assertEqual(calls, ["reinstall"])
-                self.assertEqual(pu.clean_ha_reinstall_once(107), "")
+                self.assertEqual(pu.clean_ha_reinstall_once(109), "")
                 self.assertEqual(calls, ["reinstall"])
             saved = json.loads(state_path.read_text(encoding="utf-8"))
-            self.assertTrue(saved["ha_reinstall_107_done"])
+            self.assertTrue(saved["ha_reinstall_109_done"])

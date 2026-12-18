@@ -59,8 +59,17 @@ class MappedFlowNameTests(unittest.TestCase):
         self.assertEqual(bound["grid"], "NA")
         self.assertEqual(bound["pv"], "NA")
         self.assertEqual(bound["haus"], "n/a")
+        discarded = {
+            "fields": {
+                "wohnhaus": {
+                    "enabled": True,
+                    "entity_id": "Beispiel",
+                    "sensors": [{"entity_id": "Beispiel", "sign": "+"}],
+                }
+            }
+        }
         ups_only = {"sensors": [{"name": "Load UPS Power", "value": 2, "source": "Solarman direkt"}]}
-        with mock.patch("ha_entity_mapping.load_config", return_value=_opa_mapping()):
+        with mock.patch("ha_entity_mapping.load_config", return_value=discarded):
             bound_ups = direct_flow_tile_binding(ups_only)
         self.assertEqual(bound_ups["haus"], "0.002")
         self.assertIsNone(bound["battery_power_kw"])
