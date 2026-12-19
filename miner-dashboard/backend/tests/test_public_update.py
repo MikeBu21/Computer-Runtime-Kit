@@ -571,9 +571,13 @@ class GithubAuthFileTests(unittest.TestCase):
 
 
 class VersionReleaseTests(unittest.TestCase):
-    def test_version_tags_keep_the_newest_20(self):
-        kept, drop = pu.select_kept_versions(range(1, 31), keep=20)
-        self.assertEqual(kept, list(range(30, 10, -1)))
+    def test_release_keep_is_fifty(self):
+        self.assertEqual(pu.RELEASE_KEEP, 50)
+        self.assertGreater(pu.RELEASE_KEEP, 20)
+
+    def test_version_tags_keep_the_newest_releases(self):
+        kept, drop = pu.select_kept_versions(range(1, 61), keep=pu.RELEASE_KEEP)
+        self.assertEqual(kept, list(range(60, 10, -1)))
         self.assertEqual(drop, list(range(10, 0, -1)))
         self.assertEqual(pu.parse_version_tag("v87"), 87)
         self.assertIsNone(pu.parse_version_tag("v0.87"))
@@ -588,15 +592,15 @@ class VersionReleaseTests(unittest.TestCase):
         self.assertEqual(items[0]["display"], "0.30")
         self.assertEqual(items[1]["tag"], "v20")
 
-    def test_prune_deletes_tags_older_than_the_newest_20(self):
+    def test_prune_deletes_tags_older_than_the_newest_kept(self):
         deleted = []
-        refs = {number: number for number in range(1, 26)}
+        refs = {number: number for number in range(1, 56)}
 
         def fake_delete(url):
             deleted.append(url)
 
         with patch.object(pu, "_version_refs", lambda: refs), patch.object(pu, "_delete_github", fake_delete):
-            dropped = pu.prune_version_releases(20)
+            dropped = pu.prune_version_releases()
         self.assertEqual(dropped, list(range(5, 0, -1)))
         self.assertEqual(len(deleted), 10)
         self.assertTrue(any(url.endswith("/releases/1") for url in deleted))
@@ -613,13 +617,13 @@ class VersionReleaseTests(unittest.TestCase):
                 return 201, {"tag_name": "v90", "id": 90}
             return 200, {"tag_name": "v90"}
 
-        def fake_prune(keep=20):
+        def fake_prune(keep=pu.RELEASE_KEEP):
             pruned.append(keep)
             return []
 
         with patch.object(pu, "_github_api", fake_api), patch.object(
             pu, "prune_version_releases", fake_prune
-        ), patch.object(pu, "_backfill_recent_releases", lambda limit=20: None):
+        ), patch.object(pu, "_backfill_recent_releases", lambda limit=pu.RELEASE_KEEP: None):
             pu.publish_version_release(90)
         method, url, payload = calls[0]
         self.assertEqual(method, "POST")
@@ -627,7 +631,7 @@ class VersionReleaseTests(unittest.TestCase):
         self.assertEqual(payload["tag_name"], "v90")
         self.assertEqual(payload["target_commitish"], "main")
         self.assertEqual(payload["make_latest"], "true")
-        self.assertEqual(pruned, [20])
+        self.assertEqual(pruned, [50])
 
     def test_backfill_tags_older_commits_without_moving_latest(self):
         created = []
@@ -643,7 +647,7 @@ class VersionReleaseTests(unittest.TestCase):
         ), patch.object(pu, "_version_at_ref", lambda ref: versions.get(ref)), patch.object(
             pu, "_create_version_release", fake_create
         ):
-            pu._backfill_recent_releases(20)
+            pu._backfill_recent_releases(pu.RELEASE_KEEP)
         self.assertEqual(created, [(80, "ccc", False)])
 
     def test_upload_stores_release_after_push(self):

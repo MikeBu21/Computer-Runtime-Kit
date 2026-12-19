@@ -2304,6 +2304,10 @@ def _solarman_device(host: str) -> Optional[Dict[str, Any]]:
 # Einmal erkannt, bleibt die Karte auch ohne Home-Assistant-Link auf derselben Adresse.
 _known_phase: Optional[str] = None
 _PHASE_THREE_TOKENS = ("sg04", "lp3", "sg0", "deye_p3")
+# Direkte Solarman-Lesung. Die Phasenerkennung darf nicht nur am HA-Link hängen.
+DIRECT_SHADOW_PATH = Path(
+    os.environ.get("PIMINER_BMS_SHADOW", "/dev/shm/bms_direct_shadow.json")
+)
 
 
 def _phase_text(link: Optional[Dict[str, Any]]) -> str:
@@ -2315,18 +2319,71 @@ def _phase_text(link: Optional[Dict[str, Any]]) -> str:
     ).lower()
 
 
-def _three_phase(link: Optional[Dict[str, Any]]) -> bool:
-    """Drehstrom, wenn Modell oder Gerätename sg0, lp3 oder sg04 enthält.
+def _direct_shadow_sensors() -> List[Dict[str, Any]]:
+    """Sensorzeilen aus der direkten Logger-Lesung. Fehlt die Datei, bleibt die Liste leer."""
+    path = DIRECT_SHADOW_PATH
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    direct = raw.get("direct") if isinstance(raw.get("direct"), dict) else raw
+    sensors = direct.get("sensors") if isinstance(direct, dict) else None
+    if not isinstance(sensors, list):
+        return []
+    return [row for row in sensors if isinstance(row, dict)]
 
-    Fehlt der Link, gilt die zuletzt erkannte Karte. Drehstrom bleibt bei
-    0x0068, 0x006D und 0x00BF, eine einphasige Karte bei 0x00CE.
+
+def _phase_marks(names: List[str]) -> tuple:
+    """L1/L2/L3 in Sensornamen. Rückgabe: (l1, l2, l3)."""
+    seen_l1 = seen_l2 = seen_l3 = False
+    for name in names:
+        text = f" {str(name or '').lower()} "
+        if " l1 " in text:
+            seen_l1 = True
+        if " l2 " in text:
+            seen_l2 = True
+        if " l3 " in text:
+            seen_l3 = True
+    return seen_l1, seen_l2, seen_l3
+
+
+def _direct_three_phase() -> Optional[bool]:
+    """Drehstrom aus der direkten API. None, wenn L1/L2/L3 dort nicht erkennbar sind."""
+    names = [str(row.get("name") or "") for row in _direct_shadow_sensors()]
+    if not any(name.strip() for name in names):
+        return None
+    seen_l1, seen_l2, seen_l3 = _phase_marks(names)
+    if seen_l2 and seen_l3:
+        return True
+    if seen_l1 and not seen_l2 and not seen_l3:
+        return False
+    return None
+
+
+def _three_phase(link: Optional[Dict[str, Any]]) -> bool:
+    """Drehstrom aus HA-Modell, sonst aus der direkten API mit L2 und L3.
+
+    Ein fehlender Solarman-Eintrag in Live-HA kippt die Karte nicht auf einphasig.
+    Ein früherer Merker „single“ gilt nicht, sobald die direkte Lesung L2 und L3 zeigt.
+    Drehstrom bleibt bei 0x0068, 0x006D und 0x00BF, eine einphasige Karte bei 0x00CE.
     """
     global _known_phase
+    direct = _direct_three_phase()
+    if direct is True:
+        _known_phase = "three"
+        return True
     text = _phase_text(link)
     if text.strip():
         three = any(token in text for token in _PHASE_THREE_TOKENS)
         _known_phase = "three" if three else "single"
         return three
+    if direct is False:
+        _known_phase = "single"
+        return False
     if _known_phase == "three":
         return True
     if _known_phase == "single":
@@ -7340,7 +7397,9 @@ def read_register_state() -> Dict[str, Any]:
 def status(record: bool = True) -> Dict[str, Any]:
     _ensure_writer()
     settings = load_settings()
-    item = INVERTERS[settings["inverter"]]
+    base = INVERTERS.get(settings.get("inverter"), INVERTERS[DEFAULT_INVERTER])
+    link = resolve_ha_link(str(settings.get("inverter") or ""), settings.get("known_entry_ids") or [])
+    item = _control_item(base, link)
     live = read_live()
     judgement = assess(live.get("soc_percent"), settings["target_grid_kw"], settings["peak_cap_kw"])
     plan = simulate(

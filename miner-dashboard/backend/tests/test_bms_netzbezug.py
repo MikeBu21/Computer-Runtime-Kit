@@ -12,6 +12,8 @@ import bms_seite
 
 def setUpModule() -> None:
     bms_handoff.testing_allow_register_writes(True)
+    # Live-Schatten auf dieser Maschine zeigt L2/L3. Tests setzen die Phase selbst.
+    bms_seite.DIRECT_SHADOW_PATH = bms_seite.BACKEND_DIR / "tests" / "_no_live_bms_shadow.json"
 
 
 def tearDownModule() -> None:
@@ -2741,6 +2743,98 @@ class SharedMachineRuleTests(unittest.TestCase):
         bms_seite._known_phase = None
         named = _control_item(base, {"name": "SG04 Keller"})
         self.assertEqual(named["register"], 0x0068)
+
+    def test_direct_l2_l3_keeps_three_phase_without_ha_link(self):
+        """Ohne HA-Link erkennt die direkte API den Drehstrom-Hybrid."""
+        import json
+        import tempfile
+        from pathlib import Path
+
+        base = bms_seite.INVERTERS["deye_hybrid"]
+        sensors = [
+            {"name": "Grid Voltage L1", "value": 236.1},
+            {"name": "Grid Voltage L2", "value": 224.2},
+            {"name": "Grid Voltage L3", "value": 235.4},
+            {"name": "Load L2 Power", "value": 246},
+            {"name": "Load L3 Power", "value": 45},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp) / "bms_direct_shadow.json"
+            shadow.write_text(
+                json.dumps({"direct": {"source": "direct", "sensors": sensors}}),
+                encoding="utf-8",
+            )
+            previous = bms_seite.DIRECT_SHADOW_PATH
+            bms_seite.DIRECT_SHADOW_PATH = shadow
+            bms_seite._known_phase = "single"
+            try:
+                self.assertTrue(bms_seite._three_phase(None))
+                item = _control_item(base, None)
+            finally:
+                bms_seite.DIRECT_SHADOW_PATH = previous
+                bms_seite._known_phase = None
+        self.assertEqual(item["register"], 0x0068)
+        self.assertEqual(item["grid_charge_register"], 0x0082)
+        self.assertEqual(item["grid_charge_current_register"], 0x0080)
+        self.assertEqual(item["time_of_use_register"], 0x0092)
+        self.assertEqual(item["grid_peak_enable_register"], 0x00B2)
+        self.assertEqual(item["grid_peak_power_register"], 0x00BF)
+        self.assertEqual(item["max_discharge_register"], 0x006D)
+        rows, _soc, _charging = _import_writes(
+            item,
+            300,
+            {"grid_kw": 4.5, "battery_kw": 0.0, "load_kw": 4.5, "soc_percent": 60.0},
+            16,
+        )
+        written = {int(addr) for addr, _name, _value in rows}
+        self.assertIn(0x0092, written)
+        self.assertIn(0x00BF, written)
+        self.assertIn(0x0080, written)
+        self.assertIn(0x0082, written)
+
+    def test_single_phase_register_only_without_three_phase_evidence(self):
+        base = bms_seite.INVERTERS["deye_hybrid"]
+        bms_seite._known_phase = None
+        previous = bms_seite.DIRECT_SHADOW_PATH
+        bms_seite.DIRECT_SHADOW_PATH = bms_seite.BACKEND_DIR / "tests" / "_no_live_bms_shadow.json"
+        try:
+            single = _control_item(base, {"name": "Mikro", "model": "einphasig"})
+            self.assertEqual(single["register"], 0x00CE)
+            self.assertIsNone(single.get("grid_charge_register"))
+            self.assertIsNone(single.get("grid_peak_power_register"))
+            self.assertIsNone(single.get("time_of_use_register"))
+        finally:
+            bms_seite.DIRECT_SHADOW_PATH = previous
+            bms_seite._known_phase = None
+
+    def test_status_shows_three_phase_register_without_ha_link(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        sensors = [
+            {"name": "Grid Voltage L1", "value": 230.0},
+            {"name": "Grid Voltage L2", "value": 231.0},
+            {"name": "Grid Voltage L3", "value": 229.0},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp) / "shadow.json"
+            shadow.write_text(json.dumps({"direct": {"sensors": sensors}}), encoding="utf-8")
+            previous = bms_seite.DIRECT_SHADOW_PATH
+            bms_seite.DIRECT_SHADOW_PATH = shadow
+            bms_seite._known_phase = None
+            try:
+                with mock.patch.object(bms_seite, "load_settings", return_value={"inverter": "deye_hybrid", "target_grid_kw": 0.3, "peak_cap_kw": 0.3, "known_entry_ids": []}), mock.patch.object(
+                    bms_seite, "resolve_ha_link", return_value=None
+                ), mock.patch.object(bms_seite, "read_live", return_value={}), mock.patch.object(
+                    bms_seite, "_ensure_writer", return_value=None
+                ), mock.patch.object(bms_seite, "_load_log", return_value=[]):
+                    payload = bms_seite.status(record=False)
+            finally:
+                bms_seite.DIRECT_SHADOW_PATH = previous
+                bms_seite._known_phase = None
+        self.assertIn("0x0068", payload["inverter"]["register_text"])
+        self.assertNotIn("0x00CE", payload["inverter"]["register_text"])
 
     def test_failed_announcement_is_not_repeated_per_register(self):
         settings = {"modbus_host": "10.1.1.1", "logger_ip": "10.1.1.1", "logger_serial": 99}

@@ -774,12 +774,105 @@ def electrician_registers_differ(settings: Dict[str, Any], registers: Any) -> bo
     )
 
 
+def _restore_serial(settings: Dict[str, Any]) -> int:
+    """Logger-Seriennummer für Lesen und Schreiben, ohne Home-Assistant-Pflicht."""
+    from bms_seite import _serial_for_logger, _writer_serial
+
+    host = str(settings.get("modbus_host") or "")
+    hinted = _writer_serial(settings)
+    serial = _serial_for_logger(host, hinted, settings, refresh=False)
+    return int(serial or hinted or 0)
+
+
+def _read_restore_word(settings: Dict[str, Any], serial: int, address: int) -> int:
+    from bms_seite import read_holding
+
+    return int(
+        read_holding(
+            str(settings.get("modbus_host") or ""),
+            int(settings.get("modbus_port") or 8899),
+            int(settings.get("modbus_unit") or 1),
+            int(serial),
+            int(address),
+        )
+    ) & 0xFFFF
+
+
+def _verify_electrician_restore(
+    settings: Dict[str, Any],
+    item: Dict[str, Any],
+    serial: int,
+) -> List[str]:
+    """Liest 0x0068, Peak, Netzladen und 0x00B2 und vergleicht mit dem Elektrikerstand."""
+    from bms_seite import (
+        GRID_PEAK_ENABLE_BIT,
+        MICRO_EXPORT_CUTOFF_BIT,
+        _flag_pref,
+        _idle_grid_w,
+        _idle_peak_w,
+        _install_grid_charge,
+    )
+
+    errors: List[str] = []
+    if not serial:
+        return ["Logger-Seriennummer fehlt, Elektrikerwerte ungeprüft."]
+    checks = []
+    register = item.get("register")
+    if register is not None:
+        checks.append((int(register), "Zero Export power", int(_idle_grid_w(settings))))
+    peak_register = item.get("grid_peak_power_register")
+    if peak_register is not None:
+        checks.append((int(peak_register), "Grid Peak shaving", int(_idle_peak_w(settings))))
+    charge_register = item.get("grid_charge_register")
+    if charge_register is not None:
+        checks.append((int(charge_register), "Battery Grid Charging", int(_install_grid_charge(settings))))
+    for address, name, wanted in checks:
+        try:
+            actual = _read_restore_word(settings, serial, address)
+        except OSError as exc:
+            errors.append(f"{name} 0x{address:04X} nicht gelesen: {exc}")
+            continue
+        if actual != (int(wanted) & 0xFFFF):
+            errors.append(f"{name} 0x{address:04X} ist {actual}, erwartet {int(wanted) & 0xFFFF}")
+    enable = item.get("grid_peak_enable_register")
+    if enable is not None:
+        try:
+            actual = _read_restore_word(settings, serial, int(enable))
+        except OSError as exc:
+            errors.append(f"System work switch 0x{int(enable):04X} nicht gelesen: {exc}")
+        else:
+            peak_on = _flag_pref(settings, "install_peak_shaving", True)
+            cutoff_on = _flag_pref(settings, "install_export_cutoff", False)
+            peak_bit = bool(actual & (1 << GRID_PEAK_ENABLE_BIT))
+            cutoff_bit = bool(actual & (1 << MICRO_EXPORT_CUTOFF_BIT))
+            if peak_bit != peak_on or cutoff_bit != cutoff_on:
+                errors.append(
+                    f"System work switch 0x{int(enable):04X} ist {actual}, "
+                    f"erwartet Spitzenkappung {'an' if peak_on else 'aus'} "
+                    f"und Export-Abschaltung {'an' if cutoff_on else 'aus'}"
+                )
+    return errors
+
+
+def _mark_electrician_restore_done(settings: Dict[str, Any]) -> None:
+    from bms_seite import _clear_release_pending, save_settings
+
+    import bms_seite as bms
+
+    bms._needs_release = False
+    bms._release_sent = True
+    _clear_release_pending(settings)
+    settings["electrician_restore_done"] = True
+    save_settings({"electrician_restore_done": True})
+
+
 def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None) -> Dict[str, Any]:
     """Einmal beim Ausschalten prüfen. Danach bleiben manuelle Befehle unangetastet.
 
     Passen die kritischen Elektrikerwerte inkl. Max-Laden und Netzladen, wird nichts
     geschrieben. Weichen sie ab, ein Schreibvorgang mit Abschluss-Verifikation.
     Erst nach erfolgreichem Schreiben (oder wenn nichts nötig war) gilt die Freigabe als erledigt.
+    0x00B2, Peak, 0x0068 und Netzladen müssen dafür wirklich zurückgelesen sein.
     """
     if not settings or settings.get("real_mode"):
         if isinstance(settings, dict):
@@ -802,19 +895,14 @@ def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None)
     )
     if not isinstance(registers, dict) or any(_blank_register(registers.get(key)) for key in needed):
         return {"ok": True, "wrote": False, "message": ""}
-    from bms_seite import save_settings
-
-    if not electrician_registers_differ(settings, registers):
-        settings["electrician_restore_done"] = True
-        save_settings({"electrician_restore_done": True})
-        return {"ok": True, "wrote": False, "message": ""}
     from bms_seite import (
         DEFAULT_INVERTER,
         INVERTERS,
-        _clear_release_pending,
         _control_item,
         _forget_confirmed,
         _idle_grid_w,
+        _read_peak_flags,
+        _release_flag_row,
         _release_writes,
         _send_verified,
         resolve_ha_link,
@@ -823,25 +911,51 @@ def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None)
     base = INVERTERS.get(settings.get("inverter"), INVERTERS[DEFAULT_INVERTER])
     link = resolve_ha_link(str(settings.get("inverter") or ""), settings.get("known_entry_ids") or [])
     item = _control_item(base, link)
-    writes = _release_writes(item, settings, keep_cloud_charge=False)
+    serial = _restore_serial(settings)
     host = str(settings.get("modbus_host") or "")
-    serial = int(link.get("serial") or 0) if isinstance(link, dict) else 0
+    cache_matches = not electrician_registers_differ(settings, registers)
+    if cache_matches:
+        errors = _verify_electrician_restore(settings, item, serial)
+        if not errors:
+            _mark_electrician_restore_done(settings)
+            return {"ok": True, "wrote": False, "message": ""}
+        # Abweichung bei Peak oder 0x00B2: nicht als erledigt werten, sondern schreiben.
+
+    writes = _release_writes(item, settings, keep_cloud_charge=False)
+    peak_flags = _read_peak_flags(item, settings, serial) if serial else None
+    if item.get("grid_peak_enable_register") is not None and peak_flags is None:
+        return {
+            "ok": False,
+            "wrote": False,
+            "message": "Elektrikerwerte nicht geschrieben: 0x00B2 mit Logger-Seriennummer nicht gelesen.",
+        }
+    writes = list(writes) + _release_flag_row(item, peak_flags, settings)
     if not host or not writes:
         return {"ok": False, "wrote": False, "message": "Elektrikerwerte nicht geschrieben."}
-    _forget_confirmed()
-    result = _send_verified(settings, serial, writes, _idle_grid_w(settings))
-    if result.get("command_sent"):
-        import bms_seite as bms
 
-        bms._needs_release = False
-        bms._release_sent = True
-        _clear_release_pending(settings)
-        settings["electrician_restore_done"] = True
-        save_settings({"electrician_restore_done": True})
+    last_message = ""
+    wrote = False
+    for _attempt in range(2):
+        _forget_confirmed()
+        result = _send_verified(settings, serial, writes, _idle_grid_w(settings))
+        wrote = True
+        last_message = str(result.get("write_text") or "")
+        errors = _verify_electrician_restore(settings, item, serial)
+        if result.get("command_sent") and not errors:
+            _mark_electrician_restore_done(settings)
+            return {
+                "ok": True,
+                "wrote": True,
+                "message": last_message,
+                "writes": writes,
+            }
+        if errors:
+            last_message = (last_message + " Prüfung fehlgeschlagen: " + "; ".join(errors)).strip()
+        # Prüfung fehlgeschlagen: nicht abschließen, im selben Aufruf erneut schreiben.
     return {
-        "ok": bool(result.get("command_sent")),
-        "wrote": True,
-        "message": result.get("write_text") or "",
+        "ok": False,
+        "wrote": wrote,
+        "message": last_message or "Elektrikerwerte nach dem Schreiben nicht bestätigt.",
         "writes": writes,
     }
 

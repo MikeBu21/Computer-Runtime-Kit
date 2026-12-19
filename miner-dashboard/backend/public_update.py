@@ -35,8 +35,8 @@ RAW_RELEASE_URL = (
     f"https://raw.githubusercontent.com/{OWNER}/{REPO_NAME}/main/standard_release.json"
 )
 BRANCH = "main"
-# GitHub-Releases (Tags v<Nummer>). Neuere Veröffentlichung behält die letzten 20, ältere Tags fallen weg.
-RELEASE_KEEP = 20
+# GitHub-Releases (Tags v<Nummer>). Neuere Veröffentlichung behält die letzten 50, ältere Tags fallen weg.
+RELEASE_KEEP = 50
 _VERSION_TAG_RE = re.compile(r"^v(\d+)$")
 RAW_ADMIN_INDEX_URL = f"https://raw.githubusercontent.com/{OWNER}/{REPO_NAME}/main/admin/index.json"
 
@@ -1427,7 +1427,7 @@ def _backfill_recent_releases(limit: int = RELEASE_KEEP) -> None:
     """
     code, body = _github_request(
         "GET",
-        f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/commits?per_page=80",
+        f"https://api.github.com/repos/{OWNER}/{REPO_NAME}/commits?per_page=100",
         auth=True,
     )
     if code != 200 or not isinstance(body, list):
