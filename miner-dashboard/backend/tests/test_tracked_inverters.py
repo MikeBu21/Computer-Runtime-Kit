@@ -103,6 +103,51 @@ class TrackedInverterDiscoveryTests(unittest.TestCase):
         self.assertEqual(picked["ip"], "10.0.0.8")
         self.assertEqual(picked["serial"], 42)
 
+    def test_discovery_targets_keep_lan_broadcast_when_hostname_is_loopback(self):
+        """Hostname auf 127.0.1.1 darf die LAN-Broadcast-Adresse nicht verschlucken."""
+        import fcntl
+        import socket
+        import struct
+
+        ifaces = {
+            "lo": {"ip": "127.0.0.1", "bcast": "127.255.255.255", "mask": "255.0.0.0"},
+            "eth0": {"ip": "192.168.0.96", "bcast": "192.168.0.255", "mask": "255.255.255.0"},
+            "tailscale0": {"ip": "100.86.211.24", "bcast": "100.86.211.24", "mask": "255.255.255.255"},
+        }
+
+        def fake_ioctl(_fd, request, ifreq):
+            name = ifreq[:16].split(b"\0", 1)[0].decode("utf-8")
+            info = ifaces[name]
+            if request == 0x8915:
+                addr = info["ip"]
+            elif request == 0x8919:
+                addr = info["bcast"]
+            elif request == 0x891B:
+                addr = info["mask"]
+            else:
+                raise OSError("unbekanntes ioctl")
+            packed = struct.pack("256s", name.encode("utf-8")[:15])
+            return packed[:20] + socket.inet_aton(addr) + packed[24:]
+
+        with mock.patch.object(
+            bms_seite.socket, "gethostname", return_value="piminer"
+        ), mock.patch.object(
+            bms_seite.socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("127.0.1.1", 0))],
+        ), mock.patch.object(
+            bms_seite.socket,
+            "if_nameindex",
+            return_value=[(1, "lo"), (2, "eth0"), (4, "tailscale0")],
+        ), mock.patch.object(fcntl, "ioctl", side_effect=fake_ioctl):
+            targets = bms_seite._discovery_targets("")
+        self.assertIn("192.168.0.255", targets)
+        self.assertIn("255.255.255.255", targets)
+        self.assertNotIn("127.0.1.1", targets)
+        self.assertNotIn("127.255.255.255", targets)
+        self.assertNotIn("100.86.211.24", targets)
+        self.assertFalse(any(item.startswith("100.") for item in targets))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1662,6 +1662,28 @@ class InstallerCeilingTests(unittest.TestCase):
         self.assertEqual(values[0x00BF], 5000)
         self.assertEqual(values[0x00E9], 500)
         self.assertEqual(values[0x0068], 20)
+        soc_rows = [
+            (0x0073, "Battery Shutdown SOC", 40),
+            (0x0074, "Battery Restart SOC", 40),
+            (0x0075, "Battery Low SOC", 40),
+            (0x009A, "Program 1 Power", 20000),
+            (0x0068, "Zero Export power", 9000),
+        ]
+        soc_settings = dict(settings)
+        soc_settings.update(
+            {
+                "install_shutdown_soc": 9,
+                "install_restart_soc": 11,
+                "install_low_soc": 11,
+                "program_power": [12000, 12000, 12000, 12000, 12000, 12000],
+            }
+        )
+        soc_values = _by_addr(bms_seite._cap_rows(soc_rows, soc_settings))
+        self.assertEqual(soc_values[0x0073], 9)
+        self.assertEqual(soc_values[0x0074], 11)
+        self.assertEqual(soc_values[0x0075], 11)
+        self.assertEqual(soc_values[0x009A], 12000)
+        self.assertEqual(soc_values[0x0068], 5000)
 
     def test_feed_sell_cap_is_the_target_without_trim(self):
         live = {"grid_kw": -2.6, "battery_kw": -3.0, "soc_percent": 80.0}
@@ -2724,7 +2746,7 @@ class SharedMachineRuleTests(unittest.TestCase):
             )
         )
         self.assertEqual(kept[0x008E], 2)
-        self.assertEqual(kept[0x0073], 40)
+        self.assertEqual(kept[0x0073], 9)
 
     def test_three_phase_card_stays_without_link_and_single_phase_stays(self):
         base = bms_seite.INVERTERS["deye_hybrid"]
@@ -2736,10 +2758,14 @@ class SharedMachineRuleTests(unittest.TestCase):
         self.assertEqual(missing["register"], 0x0068)
         self.assertEqual(missing["max_discharge_register"], 0x006D)
         self.assertEqual(missing["grid_peak_power_register"], 0x00BF)
+        self.assertEqual(missing["grid_peak_enable_register"], 0x00B2)
+        self.assertEqual(missing["max_import_register"], 0x00E9)
         bms_seite._known_phase = None
         single = _control_item(base, {"name": "Mikro", "model": "einphasig"})
-        self.assertEqual(single["register"], 0x00CE)
-        self.assertEqual(_control_item(base, None)["register"], 0x00CE)
+        self.assertEqual(single["register"], 0x0068)
+        self.assertEqual(single["grid_peak_power_register"], 0x00BF)
+        self.assertEqual(single["max_import_register"], 0x00E9)
+        self.assertEqual(_control_item(base, None)["register"], 0x0068)
         bms_seite._known_phase = None
         named = _control_item(base, {"name": "SG04 Keller"})
         self.assertEqual(named["register"], 0x0068)
@@ -2799,10 +2825,12 @@ class SharedMachineRuleTests(unittest.TestCase):
         bms_seite.DIRECT_SHADOW_PATH = bms_seite.BACKEND_DIR / "tests" / "_no_live_bms_shadow.json"
         try:
             single = _control_item(base, {"name": "Mikro", "model": "einphasig"})
-            self.assertEqual(single["register"], 0x00CE)
-            self.assertIsNone(single.get("grid_charge_register"))
-            self.assertIsNone(single.get("grid_peak_power_register"))
-            self.assertIsNone(single.get("time_of_use_register"))
+            self.assertEqual(single["register"], 0x0068)
+            self.assertEqual(single.get("grid_charge_register"), 0x0082)
+            self.assertEqual(single.get("grid_peak_power_register"), 0x00BF)
+            self.assertEqual(single.get("grid_peak_enable_register"), 0x00B2)
+            self.assertEqual(single.get("max_import_register"), 0x00E9)
+            self.assertEqual(single.get("time_of_use_register"), 0x0092)
         finally:
             bms_seite.DIRECT_SHADOW_PATH = previous
             bms_seite._known_phase = None

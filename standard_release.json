@@ -1,6 +1,6 @@
 {
   "channel": "standard",
-  "created": "2026-12-19T14:36:22+0100",
+  "created": "2026-12-19T15:10:34+0100",
   "files": {
     "AGENTS.md": "80cbbeae8bec122292d37f093e879ceae5d45f6625e7582e0b4e93288a4988ce",
     "Desktop/Alles starten.desktop": "85873226fbffe9a8d4f9d3ecee426a588e89740ad2da39dd5a47651e4c7a37ca",
@@ -23,7 +23,7 @@
     "miner-dashboard/backend/automation_rules.py": "c6959a240882b4d899262b75dc19df50a2c1182d67eb2068840e925a4ebf7f10",
     "miner-dashboard/backend/billing_month_peak.py": "7e0e1c2aad88e68ef4a5770b0604cb596e588ad659b7c6abec9217094d0d4faa",
     "miner-dashboard/backend/bms_handoff.py": "eeb410dd550845997a53051b7a1b8c6f09da1c19159d7ceff98273ac34f14f10",
-    "miner-dashboard/backend/bms_seite.py": "ae4ad8dc5616588157e0a112124e54004a61e17cf6180320183958e3e327592c",
+    "miner-dashboard/backend/bms_seite.py": "2e5c50895047bb6d1d24223a43afd1cf39e2d004347e15fba853545e1297585c",
     "miner-dashboard/backend/boersenhandel.py": "eb524fccc0a5bc488b6b7b3e5eb227a8aca6126dd9a8baae5bae9a480773863c",
     "miner-dashboard/backend/boot_repair_after_powerloss.py": "30b5369d1e3da27be6c5e9f561f8767a7febf4a07ad1cf453e846c9eb60ff866",
     "miner-dashboard/backend/config/energy_chat_ids.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
@@ -205,7 +205,7 @@
     "miner-dashboard/backend/tests/test_battery_protection.py": "7f9a1b24e0e13738535f8eff7edc32a49394b42c4fe9fb39ee8d42a0d99581b0",
     "miner-dashboard/backend/tests/test_billing_month_peak.py": "35d490d4becd191920022aa0ca91d50ee06eeaa8ff3566b76d16fbf1c82aa71c",
     "miner-dashboard/backend/tests/test_bms_handoff.py": "43e353c7f725e90be6251e2cdb4588e1c216f06e494c347a53640063ab902871",
-    "miner-dashboard/backend/tests/test_bms_netzbezug.py": "6d9df4ea17e3db6e8711165eba7750ac25059e630304642a4da9e458684bf125",
+    "miner-dashboard/backend/tests/test_bms_netzbezug.py": "4f042bcb7e3824923663b52e1299f8906e889660b002794932172faacfa8f817",
     "miner-dashboard/backend/tests/test_bms_recovery.py": "28b63745cb54fbd56273650367725e2c6698741f2ae0418e8fb93e4b81ee6772",
     "miner-dashboard/backend/tests/test_boersenhandel_range.py": "d86faac990ac5deea03ce19c8a43096e24ff6e5b7c9fc07c54dbef66ac0c1b87",
     "miner-dashboard/backend/tests/test_consumer_statistics.py": "9c80196274be02f40d4c494c5a8fe2d8820b261042b7ab45b70b1b0316201064",
@@ -285,7 +285,7 @@
     "miner-dashboard/backend/tests/test_survival_and_soc_learning.py": "3ce4aaa683475ac5de00ea8f7061f914dcadfede0f3a6ec5a59482c1a42b161f",
     "miner-dashboard/backend/tests/test_switch_commitment.py": "691eb5408716e5a0a5626789a24d4d885fc46386c13893b80dda02c4d0d7fcd8",
     "miner-dashboard/backend/tests/test_telegram_energy.py": "959e3a5b09a9258bbef51704356b5177c33ff91cbd52cc8a5a693107b6e9ce03",
-    "miner-dashboard/backend/tests/test_tracked_inverters.py": "5f70cf86d2075b779f7143c1eaa74d51e48685984156841302551b366bf8e30d",
+    "miner-dashboard/backend/tests/test_tracked_inverters.py": "1f742afa088579fce41461394f76d2b6523e3d5000801d529f6a0f911462b1cf",
     "miner-dashboard/backend/tests/test_weather_refresh_anchor.py": "eb67aa0b97d3a2e67cf3862ecc5a826125b1c9f8518dfea18a951d75cea9f0a1",
     "miner-dashboard/backend/tests/test_weather_survival.py": "63359a9ea24e0ce54bff221f4fe4bd76b514c7142d2e2a72e5d021e1ecd7e510",
     "miner-dashboard/backend/trust_fleet_ranch.py": "ab262fc7b4add1eb1a699210f1f66549efcc78c0e9326bef448ced33942dc2fd",
@@ -351,5 +351,5 @@
   },
   "format": 2,
   "notes": "Download nutzt den Soft-Scan: nur Token im Programmcode, und der Scan wird nach jedem Update wiederhergestellt. Der Upload-Scan bleibt streng. Standardwerte ohne persönliche Daten.",
-  "version": 113
+  "version": 114
 }

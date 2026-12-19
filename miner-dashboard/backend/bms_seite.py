@@ -696,8 +696,12 @@ def _install_caps(settings: Optional[Dict[str, Any]]) -> Dict[int, int]:
         0x0080: charge_a,
         0x006D: _install_value(settings, "install_max_discharge_a"),
         0x008F: _install_value(settings, "install_max_sell_w"),
+        0x0068: import_w,
         0x00BF: import_w,
         0x00E9: import_w // 10,
+        REG_SHUTDOWN_SOC: _install_value(settings, "install_shutdown_soc"),
+        REG_RESTART_SOC: _install_value(settings, "install_restart_soc"),
+        REG_LOW_SOC: _install_value(settings, "install_low_soc"),
     }
     for index, power in enumerate(_tou_hold_program_powers(settings)):
         caps[REG_PROGRAM_POWER + index] = power
@@ -706,10 +710,20 @@ def _install_caps(settings: Optional[Dict[str, Any]]) -> Dict[int, int]:
 
 def _cap_rows(rows: List[tuple], settings: Optional[Dict[str, Any]]) -> List[tuple]:
     caps = _install_caps(settings)
-    return [
-        (address, name, min(int(value), caps[address]) if address in caps else value)
-        for address, name, value in rows
-    ]
+    capped: List[tuple] = []
+    for address, name, value in rows:
+        try:
+            addr = int(address)
+            word = int(value)
+        except (TypeError, ValueError):
+            capped.append((address, name, value))
+            continue
+        if addr in caps:
+            word = min(word, caps[addr])
+            capped.append((address, name, word))
+        else:
+            capped.append((address, name, value))
+    return capped
 
 
 def _port(value: Any) -> int:
@@ -765,23 +779,65 @@ def _parse_discovery_payload(payload: bytes) -> Optional[Dict[str, Any]]:
 
 
 def _discovery_targets(preferred_host: str = "") -> List[str]:
-    """Unicast- und Broadcast-Ziele für die Logger-Suche."""
+    """Unicast- und Broadcast-Ziele für die Logger-Suche.
+
+    Die lokale Broadcast-Adresse kommt von der LAN-Schnittstelle, nicht vom
+    Hostnamen. piminer steht auf 127.0.1.1; Loopback und Tailscale zählen nicht.
+    """
+    import fcntl
+
     targets: List[str] = []
     preferred = _host(preferred_host)
     if preferred:
         targets.append(preferred)
-    targets.append("255.255.255.255")
+    sock = None
     try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_DGRAM):
-            ip = _host(info[4][0])
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for _index, name in socket.if_nameindex():
+            iface = str(name or "")
+            lowered = iface.lower()
+            if not iface or lowered in {"lo", "lo0"} or lowered.startswith("tailscale"):
+                continue
+            try:
+                ifreq = struct.pack("256s", iface.encode("utf-8")[:15])
+                ip = _host(socket.inet_ntoa(fcntl.ioctl(sock.fileno(), 0x8915, ifreq)[20:24]))
+            except (OSError, ValueError, struct.error):
+                continue
             if not ip or ip.startswith("127."):
                 continue
-            parts = ip.split(".")
-            if len(parts) == 4:
-                targets.append(".".join(parts[:3] + ["255"]))
+            octets = ip.split(".")
+            if len(octets) != 4:
+                continue
+            try:
+                first = int(octets[0])
+                second = int(octets[1])
+            except ValueError:
+                continue
+            if first == 100 and 64 <= second <= 127:
+                continue
+            broadcast = ""
+            try:
+                raw_bcast = fcntl.ioctl(sock.fileno(), 0x8919, ifreq)[20:24]
+                broadcast = _host(socket.inet_ntoa(raw_bcast))
+            except (OSError, ValueError, struct.error):
+                broadcast = ""
+            if not broadcast or broadcast == ip or broadcast.startswith("127."):
+                try:
+                    raw_mask = fcntl.ioctl(sock.fileno(), 0x891B, ifreq)[20:24]
+                    mask = socket.inet_ntoa(raw_mask)
+                    ip_n = struct.unpack("!I", socket.inet_aton(ip))[0]
+                    mask_n = struct.unpack("!I", socket.inet_aton(mask))[0]
+                    broadcast = socket.inet_ntoa(struct.pack("!I", (ip_n | (~mask_n & 0xFFFFFFFF)) & 0xFFFFFFFF))
+                except (OSError, ValueError, struct.error):
+                    broadcast = ".".join(octets[:3] + ["255"])
+            if broadcast and not broadcast.startswith("127.") and broadcast != ip:
+                targets.append(broadcast)
     except OSError:
         pass
+    finally:
+        if sock is not None:
+            sock.close()
+    targets.append("255.255.255.255")
     out: List[str] = []
     for item in targets:
         if item and item not in out:
@@ -2392,41 +2448,26 @@ def _three_phase(link: Optional[Dict[str, Any]]) -> bool:
 
 
 def _control_item(item: Dict[str, Any], link: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Sollregister für den Netzbezug. Der angeschlossene Drehstrom-Niedervolt nutzt 0x0068."""
+    """Sollregister für den Netzbezug. deye_hybrid ist Drehstrom: 0x0068, Peak und Import bleiben."""
+    del link
     chosen = dict(item)
     if chosen.get("id") not in {"deye_hybrid", "deye_p3", "deye_sg04lp3"}:
         return chosen
-    if chosen["id"] == "deye_hybrid" and not _three_phase(link):
-        chosen["register"] = 0x00CE
-        chosen.pop("grid_charge_register", None)
-        chosen.pop("grid_charge_current_register", None)
-        chosen.pop("grid_charge_start_register", None)
-        chosen.pop("time_of_use_register", None)
-        chosen.pop("work_mode_register", None)
-        chosen.pop("energy_pattern_register", None)
-        chosen.pop("solar_sell_register", None)
-        chosen.pop("grid_peak_enable_register", None)
-        chosen.pop("grid_peak_power_register", None)
-        chosen.pop("max_discharge_register", None)
-        chosen.pop("max_export_register", None)
-        chosen.pop("max_import_register", None)
-        chosen.pop("sell_power_register", None)
-    else:
-        chosen["register"] = 0x0068
-        chosen["grid_charge_register"] = 0x0082
-        chosen["grid_charge_current_register"] = 0x0080
-        chosen["grid_charge_start_register"] = 0x007F
-        chosen["time_of_use_register"] = 0x0092
-        chosen["work_mode_register"] = 0x008E
-        chosen["energy_pattern_register"] = 0x008D
-        chosen["solar_sell_register"] = REG_SOLAR_SELL
-        chosen["grid_peak_enable_register"] = 0x00B2
-        chosen["grid_peak_power_register"] = 0x00BF
-        chosen["max_discharge_register"] = 0x006D
-        chosen["max_export_register"] = 0x00E7
-        chosen["max_import_register"] = 0x00E9
-        chosen["sell_power_register"] = 0x008F
-        chosen["microinverter_register"] = REG_MICROINVERTER
+    chosen["register"] = 0x0068
+    chosen["grid_charge_register"] = 0x0082
+    chosen["grid_charge_current_register"] = 0x0080
+    chosen["grid_charge_start_register"] = 0x007F
+    chosen["time_of_use_register"] = 0x0092
+    chosen["work_mode_register"] = 0x008E
+    chosen["energy_pattern_register"] = 0x008D
+    chosen["solar_sell_register"] = REG_SOLAR_SELL
+    chosen["grid_peak_enable_register"] = 0x00B2
+    chosen["grid_peak_power_register"] = 0x00BF
+    chosen["max_discharge_register"] = 0x006D
+    chosen["max_export_register"] = 0x00E7
+    chosen["max_import_register"] = 0x00E9
+    chosen["sell_power_register"] = 0x008F
+    chosen["microinverter_register"] = REG_MICROINVERTER
     chosen["register_name"] = "Zero Export power"
     chosen["writable"] = True
     chosen["encoding"] = "watts"
@@ -3870,8 +3911,16 @@ def _append_purchase_hold(
         amps = max(_grid_charge_amps(int(target_w), cap), min(cap, max(0, int(min_amps))))
         writes.append((int(current), "Battery Grid Charging Current", max(1, amps)))
     if peak is not None and int(target_w) > 0 and (replace or _last_written(writes, int(peak)) is None):
-        trim = 0 if replace else int(_peak_trim_w)
-        writes.append((int(peak), "Grid Peak shaving", max(0, int(target_w) + trim)))
+        import_w = _install_value(settings, "install_max_import_w")
+        writes.append((int(peak), "Grid Peak shaving", min(import_w, max(0, int(target_w)))))
+    if item.get("max_import_register") is not None:
+        writes.append(
+            (
+                int(item["max_import_register"]),
+                "Grid Max Import power",
+                max(0, _install_value(settings, "install_max_import_w") // 10),
+            )
+        )
     writes.extend(_force_peak_on_row(item, peak_flags))
 
 
@@ -3909,8 +3958,10 @@ def _import_writes(
         mode = _choose_import_mode(target_w, live, settings)
         if mode == "charge":
             _track_peak_trim(target_w, live)
-        peak_w = max(0, target_w + _peak_trim_w)
+        peak_w = max(0, int(target_w))
         amps = None
+    import_w = _install_value(settings, "install_max_import_w")
+    peak_w = min(import_w, max(0, int(peak_w)))
     rows: List[tuple] = []
     if item.get("work_mode_register") is not None:
         rows.append((int(item["work_mode_register"]), "Work Mode", WORK_MODE_ZERO_EXPORT_CT))
@@ -3921,18 +3972,21 @@ def _import_writes(
             (int(item["solar_sell_register"]), "Solar Sell", _install_solar_sell(settings))
         )
     if item.get("max_import_register") is not None:
-        # Scale 10, nur lose Obergrenze. Den Soll hält die Spitzenkappung.
-        basis = peak_w if immediate else target_w + PEAK_TRIM_MAX_W + 500
-        ceiling = max(1, _install_value(settings, "install_max_import_w") // 10)
-        loose = min(ceiling, max(1, (basis + 9) // 10))
-        rows.append((int(item["max_import_register"]), "Grid Max Import power", loose))
+        # 0x00E9 ist die harte Max-Import-Grenze in 10-W-Schritten, nicht der Soll.
+        rows.append(
+            (
+                int(item["max_import_register"]),
+                "Grid Max Import power",
+                max(0, import_w // 10),
+            )
+        )
     # Ein Lade-Soll lässt 0x006C auf wenigen Ampere stehen. Der Zukauf braucht die Elektriker-Decke.
     rows.append((REG_MAX_CHARGE, "Battery Max Charging Current", charge_cap))
     if item.get("time_of_use_register") is not None:
         rows.append((int(item["time_of_use_register"]), "Time of Use", TOU_WEEK_ENABLED))
     if item.get("grid_peak_power_register") is not None:
         rows.append((int(item["grid_peak_power_register"]), "Grid Peak shaving", peak_w))
-    rows.extend(_peak_enable_row(item, peak_flags))
+    rows.extend(_force_peak_on_row(item, peak_flags))
     if immediate or mode == "charge":
         _tou_throttle_w = None
         if not immediate:
