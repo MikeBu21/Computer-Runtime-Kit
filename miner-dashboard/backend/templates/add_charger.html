@@ -1,0 +1,172 @@
+{% extends "base.html" %}
+
+{% block title %}Ladestation hinzufügen{% endblock %}
+
+{% block extra_head %}
+  <style>
+    .add-device-error {
+      margin-bottom: 1rem;
+      padding: 0.75rem 1rem;
+      border-radius: 10px;
+      background: rgba(244, 67, 54, 0.12);
+      border: 1px solid rgba(244, 67, 54, 0.35);
+      color: #ff8a80;
+      font-size: 0.9rem;
+    }
+    .add-device-ok {
+      margin-bottom: 1rem;
+      padding: 0.75rem 1rem;
+      border-radius: 10px;
+      background: rgba(0, 230, 118, 0.1);
+      border: 1px solid rgba(0, 230, 118, 0.25);
+      color: var(--accent);
+      font-size: 0.9rem;
+    }
+    .add-device-hint {
+      display: block;
+      color: var(--muted);
+      font-size: 0.76rem;
+      margin-bottom: 0.65rem;
+    }
+    .guide-steps {
+      margin: 0;
+      padding-left: 1.2rem;
+      color: var(--text);
+    }
+    .guide-steps li { margin-bottom: 0.45rem; }
+    .charger-list { margin: 0; padding: 0; list-style: none; }
+    .charger-list li {
+      display: flex;
+      justify-content: space-between;
+      gap: 0.75rem;
+      align-items: center;
+      padding: 0.7rem 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .charger-list li:last-child { border-bottom: 0; }
+    .key-row { display: flex; gap: 0.5rem; }
+    .key-row .form-control { flex: 1; }
+  </style>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <h2>Ladestation hinzufügen</h2>
+    <p>Go-e Charger mit Cloud-API-Key und lokaler IP anbinden</p>
+  </div>
+
+  {% if error %}
+  <div class="add-device-error">{{ error }}</div>
+  {% endif %}
+  {% if message %}
+  <div class="add-device-ok">{{ message }}</div>
+  {% endif %}
+
+  <div class="panel" style="max-width: 720px;">
+    <h3 class="panel-title">Schritt für Schritt</h3>
+    <p style="color: var(--muted); font-size: 0.9rem;">
+      Hier verbindest du deine Go-e-Wallbox mit diesem Dashboard. Du brauchst die Go-e-App, die 6-stellige Seriennummer und den Cloud-API-Key.
+      Für Überschussladen muss die Wallbox zusätzlich im selben Heimnetz wie dieser Pi sein. Das Auto selbst trägst du danach unter Überschussladen ein, mit der Frage „Hast du ein Auto?“.
+    </p>
+    <ol class="guide-steps">
+      <li>Wallbox einschalten und in der Go-e-App öffnen. Firmware unter Einstellungen → Firmware prüfen und bei Bedarf aktualisieren.</li>
+      <li>Einstellungen → Verbindung → API Einstellungen öffnen.</li>
+      <li>„Cloud Verbindung aktivieren“ und „Cloud HTTP aktivieren“ einschalten.</li>
+      <li>„API key“ öffnen, Key erzeugen und kopieren. Ein neuer Key macht den alten ungültig. Den Key wie ein Passwort behandeln.</li>
+      <li>Seriennummer ablesen: 6 Ziffern in der App oder auf dem Typenschild.</li>
+      <li>Ebenfalls unter API Einstellungen die lokale HTTP API v2 erlauben.</li>
+      <li>IP-Adresse der Wallbox notieren: in der App unter Verbindung oder im Router. Im Router eine feste IP vergeben.</li>
+      <li>Werte hier eintragen, „Verbindung testen“, dann „Ladestation hinzufügen“.</li>
+    </ol>
+    <p class="add-device-hint" style="margin-top: 0.85rem;">
+      Cloud-Weg: Seriennummer und API-Key. Lokaler Weg: IP-Adresse. Beide Wege gehören dazu. Die Wallbox nie per Portfreigabe ins Internet stellen.
+    </p>
+  </div>
+
+  <div class="panel" style="max-width: 720px;">
+    <h3 class="panel-title">Go-e Charger</h3>
+    <form method="post" id="add_charger_form">
+      <div class="mb-3">
+        <label class="form-label">Hersteller</label>
+        <input type="text" class="form-control" value="Go-e Charger" readonly>
+        <small class="add-device-hint">Derzeit wird nur die Go-e unterstützt, zum Beispiel Gemini, V3, Core oder Pro.</small>
+      </div>
+      <div class="mb-3">
+        <label for="label" class="form-label">Anzeigename (optional)</label>
+        <input type="text" class="form-control" id="label" name="label" placeholder="z. B. Wallbox Garage">
+      </div>
+      <div class="mb-3">
+        <label for="serial" class="form-label">Seriennummer</label>
+        <input type="text" class="form-control" id="serial" name="serial" inputmode="numeric" maxlength="6" placeholder="123456" required>
+        <small class="add-device-hint">Genau 6 Ziffern, führende Nullen sind erlaubt.</small>
+      </div>
+      <div class="mb-3">
+        <label for="api_key" class="form-label">Cloud-API-Key</label>
+        <div class="key-row">
+          <input type="password" class="form-control" id="api_key" name="api_key" autocomplete="off" required>
+          <button type="button" class="btn-secondary-custom" id="toggle_key">Anzeigen</button>
+        </div>
+        <small class="add-device-hint">Aus der Go-e-App: Einstellungen → Verbindung → API Einstellungen → API key.</small>
+      </div>
+      <div class="mb-3">
+        <label for="host" class="form-label">Lokale IP oder Hostname</label>
+        <input type="text" class="form-control" id="host" name="host" placeholder="192.168.1.40" required>
+        <small class="add-device-hint">Ohne diese Adresse kann das Dashboard später keinen PV-Überschuss an die Wallbox senden.</small>
+      </div>
+      <div class="mb-3">
+        <label for="note" class="form-label">Notiz (optional)</label>
+        <input type="text" class="form-control" id="note" name="note" placeholder="Kurzbeschreibung">
+      </div>
+      <div id="test_result" class="add-device-hint"></div>
+      <div class="action-row">
+        <button type="button" class="btn-secondary-custom" id="test_btn">Verbindung testen</button>
+        <button type="submit" class="btn-primary-custom">Ladestation hinzufügen</button>
+        <a href="/" class="btn-secondary-custom">Zurück</a>
+      </div>
+    </form>
+  </div>
+
+  {% if chargers %}
+  <div class="panel" style="max-width: 720px;">
+    <h3 class="panel-title">Bereits hinzugefügte Ladestationen</h3>
+    <ul class="charger-list">
+      {% for charger in chargers %}
+      <li>
+        <div>
+          <strong>{{ charger.label }}</strong>
+          <div class="add-device-hint">Serie {{ charger.serial }} · {{ charger.host }} · Key {{ charger.api_key_masked }}</div>
+        </div>
+        <form method="post" action="/delete_charger" onsubmit="return confirm('Diese Ladestation entfernen?');">
+          <input type="hidden" name="serial" value="{{ charger.serial }}">
+          <button type="submit" class="btn-danger-custom">Entfernen</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  <script>
+    const keyInput = document.getElementById("api_key");
+    const toggle = document.getElementById("toggle_key");
+    toggle.addEventListener("click", () => {
+      const hidden = keyInput.type === "password";
+      keyInput.type = hidden ? "text" : "password";
+      toggle.textContent = hidden ? "Verbergen" : "Anzeigen";
+    });
+    document.getElementById("test_btn").addEventListener("click", async () => {
+      const box = document.getElementById("test_result");
+      box.textContent = "Prüfe Verbindung…";
+      const body = new FormData(document.getElementById("add_charger_form"));
+      try {
+        const res = await fetch("/api/goe/test", { method: "POST", body });
+        const data = await res.json();
+        box.textContent = data.message || data.error || "Keine Antwort";
+        box.style.color = data.ok ? "var(--accent)" : "#ff8a80";
+      } catch (err) {
+        box.textContent = "Verbindungstest fehlgeschlagen.";
+        box.style.color = "#ff8a80";
+      }
+    });
+  </script>
+{% endblock %}

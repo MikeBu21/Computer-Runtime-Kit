@@ -184,6 +184,64 @@ class ImportHoldTests(unittest.TestCase):
     def test_peak_cap_field_does_not_cap_the_target(self):
         self.assertEqual(simulate(0.5, 0.1, 6.0, 2.0)["target_grid_kw"], 6.0)
 
+    def test_margareta_grid_over_target_does_not_hold_or_write_76a(self):
+        """Netz 5,1 kW bei Soll 1,33 kW: nicht 76 A und nicht halten."""
+        live = {
+            "grid_kw": 5.1,
+            "battery_kw": 3.8,
+            "load_kw": 0.96,
+            "pv_kw": 0.0,
+            "soc_percent": 81.0,
+        }
+        plan = simulate(5.1, 3.8, 1.33, 1.33)
+        self.assertNotEqual(plan["action"], "halten")
+        rows, _soc, _charging = _import_writes(_item(), 1330, live, 16)
+        values = _by_addr(rows)
+        self.assertEqual(values[0x00BF], 1330)
+        self.assertLess(values[0x0080], 76)
+        self.assertLessEqual(values[0x0080] * bms_seite.PACK_VOLT, 1330)
+        if values[0x0080] == 0:
+            self.assertEqual(values[0x0082], 0)
+        else:
+            self.assertEqual(values[0x0082], 1)
+
+    def test_lukas_hold_stays_possible_when_grid_matches_target(self):
+        """Soll 2,9 kW, Netz 2,85 kW, Batterie nahe 0: Halten bleibt möglich."""
+        plan = simulate(2.85, 0.0, 2.9, 2.9)
+        self.assertEqual(plan["action"], "halten")
+        live = {"grid_kw": 2.85, "battery_kw": 0.0, "load_kw": 2.9, "soc_percent": 70.0}
+        rows, _soc, _charging = _import_writes(_item(), 2900, live, 16)
+        values = _by_addr(rows)
+        self.assertEqual(values[0x00BF], 2900)
+        self.assertEqual(bms_seite._hold_mode, "charge")
+        self.assertEqual(values[0x0082], 1)
+
+    def test_grid_under_target_may_charge_only_up_to_the_target(self):
+        """Netz 0,9 kW bei Soll 1,33 kW: Laden bleibt erlaubt, aber nicht über den Soll."""
+        live = {"grid_kw": 0.9, "battery_kw": 0.0, "load_kw": 0.9, "soc_percent": 60.0}
+        rows, _soc, _charging = _import_writes(_item(), 1330, live, 16)
+        values = _by_addr(rows)
+        self.assertEqual(values[0x0082], 1)
+        self.assertGreater(values[0x0080], 0)
+        need = bms_seite._battery_need_w(1330, live)
+        self.assertIsNotNone(need)
+        self.assertLessEqual(values[0x0080], bms_seite._amps_for(need + bms_seite.CHARGE_HEADROOM_W, 240))
+
+    def test_charge_and_peak_stay_under_electrician_caps(self):
+        settings = {
+            "install_max_charge_a": 40,
+            "install_max_import_w": 2000,
+            "install_max_discharge_a": 80,
+            "install_max_sell_w": 3000,
+        }
+        live = {"grid_kw": 0.2, "battery_kw": 0.0, "soc_percent": 50.0}
+        rows, _soc, _charging = _import_writes(_item(), 8000, live, 16, settings=settings)
+        values = _by_addr(rows)
+        self.assertLessEqual(values[0x0080], 40)
+        self.assertLessEqual(values[0x00BF], 2000)
+        capped = _by_addr(bms_seite._cap_rows([(0x0068, "Zero Export power", 8000)], settings))
+        self.assertLessEqual(capped[0x0068], 2000)
+
 
 class FeedHoldTests(unittest.TestCase):
     def setUp(self):

@@ -1,0 +1,224 @@
+{% extends "base.html" %}
+
+{% block title %}Überschussladen konfigurieren{% endblock %}
+
+{% block extra_head %}
+  <style>
+    .add-device-error {
+      margin-bottom: 1rem;
+      padding: 0.75rem 1rem;
+      border-radius: 10px;
+      background: rgba(244, 67, 54, 0.12);
+      border: 1px solid rgba(244, 67, 54, 0.35);
+      color: #ff8a80;
+      font-size: 0.9rem;
+    }
+    .add-device-ok {
+      margin-bottom: 1rem;
+      padding: 0.75rem 1rem;
+      border-radius: 10px;
+      background: rgba(0, 230, 118, 0.1);
+      border: 1px solid rgba(0, 230, 118, 0.25);
+      color: var(--accent);
+      font-size: 0.9rem;
+    }
+    .add-device-hint {
+      display: block;
+      color: var(--muted);
+      font-size: 0.76rem;
+      margin-bottom: 0.65rem;
+    }
+    .guide-steps { margin: 0; padding-left: 1.2rem; color: var(--text); }
+    .guide-steps li { margin-bottom: 0.45rem; }
+    .live-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 0.75rem;
+    }
+    .live-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.75rem;
+    }
+    .live-card span { display: block; color: var(--muted); font-size: 0.76rem; }
+    .live-card strong { color: #fff; font-size: 1.05rem; }
+    .mode-option {
+      display: block;
+      padding: 0.8rem 0.9rem;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 0.6rem;
+      background: #0f141b;
+    }
+    .mode-option strong { color: #fff; }
+    .mode-option p { margin: 0.3rem 0 0; color: var(--muted); font-size: 0.85rem; }
+  </style>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <h2>Überschussladen konfigurieren</h2>
+    <p>Eigene PV dieses Standorts für die Go-e nutzen. Die Energiegemeinschaft bleibt bei PV gesperrt.</p>
+  </div>
+
+  {% if error %}
+  <div class="add-device-error">{{ error }}</div>
+  {% endif %}
+  {% if message %}
+  <div class="add-device-ok">{{ message }}</div>
+  {% endif %}
+
+  <div class="panel" style="max-width: 760px;">
+    <h3 class="panel-title">Schritt für Schritt</h3>
+    <p style="color: var(--muted); font-size: 0.9rem;">
+      Überschussladen heißt: Das Auto lädt mit Strom, der sonst ungenutzt bliebe. Du wählst, welcher Überschuss gilt, und wie stark das Auto höchstens laden darf.
+      Die Wallbox braucht dafür alle paar Sekunden die aktuellen Werte von PV, Netz und Speicher. Deshalb muss die Ladestation lokal erreichbar sein.
+    </p>
+    <ol class="guide-steps">
+      <li>Zuerst unter Geräte hinzufügen → Ladestation hinzufügen die Go-e koppeln, inklusive lokaler IP.</li>
+      <li>In der Go-e-App die lokale HTTP API v2 eingeschaltet lassen.</li>
+      <li>Hier „Hast du ein Auto?“ einschalten, wenn du das Laden später per Telegram starten willst.</li>
+      <li>Überschuss-Modus wählen. Modus A wartet, bis der Speicher voll ist. Modus B lässt den Steuerungsalgorithmus früher und gezielt laden.</li>
+      <li>Maximale Ladeleistung eintragen, zum Beispiel 11 kW. Das Auto lädt nie stärker als dieser Wert.</li>
+      <li>Die übrigen Schwellen prüfen. Für den Start die vorgeschlagenen Werte lassen: Ziel -200 W, Start ab etwa 1400 W.</li>
+      <li>Auto anstecken. Überschussladen einschalten und speichern.</li>
+      <li>Prüfen: Die Live-Kacheln müssen PV, Netz und Akkustand zeigen, und der Hinweis „Wallbox erhält Energiedaten“ muss grün sein.</li>
+      <li>Optional in Telegram „Laden beginnen“ tippen, wenn das Auto sofort laden soll. Ohne diesen Tipp lädt es nur mit Überschuss.</li>
+      <li>Wenn das Laden nicht startet: Auto angesteckt? Speicher in Modus A schon voll? Mehr Einspeisung abwarten, Mindestleistung senken, oder Phasen auf Automatisch stellen.</li>
+    </ol>
+  </div>
+
+  {% if not chargers %}
+  <div class="panel" style="max-width: 760px;">
+    <p style="margin: 0 0 0.8rem;">Noch keine Ladestation vorhanden.</p>
+    <a class="btn-primary-custom" href="/add_charger">Ladestation hinzufügen</a>
+  </div>
+  {% endif %}
+
+  <div class="panel" style="max-width: 760px;">
+    <h3 class="panel-title">Live</h3>
+    <div class="live-grid" id="live_grid">
+      <div class="live-card"><span>PV</span><strong id="live_pv">–</strong></div>
+      <div class="live-card"><span>Netz</span><strong id="live_grid_kw">–</strong></div>
+      <div class="live-card"><span>Speicher</span><strong id="live_bat">–</strong></div>
+      <div class="live-card"><span>Akkustand</span><strong id="live_soc">–</strong></div>
+      <div class="live-card"><span>Wallbox</span><strong id="live_car">–</strong></div>
+      <div class="live-card"><span>Ladeleistung</span><strong id="live_power">–</strong></div>
+    </div>
+    <p class="add-device-hint" id="live_ids" style="margin-top: 0.8rem;">Status wird gelesen…</p>
+    <p class="add-device-hint" id="live_manual"></p>
+    {% if settings.manual_start %}
+    <form method="post" action="/api/ueberschussladen/stop">
+      <button type="submit" class="btn-secondary-custom">Manuelles Laden beenden</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <div class="panel" style="max-width: 760px;">
+    <h3 class="panel-title">Einstellungen</h3>
+    <form method="post">
+      <div class="mb-3">
+        <label class="form-check-label">
+          <input class="form-check-input" type="checkbox" name="has_car" value="1" {% if settings.has_car %}checked{% endif %}>
+          Hast du ein Auto?
+        </label>
+        <small class="add-device-hint">Nur wenn das aktiv ist, erscheint in Telegram der Befehl „Laden beginnen“.</small>
+      </div>
+      <div class="mb-3">
+        <label class="form-check-label">
+          <input class="form-check-input" type="checkbox" name="enabled" value="1" {% if settings.enabled %}checked{% endif %}>
+          Überschussladen einschalten
+        </label>
+        <small class="add-device-hint">Ohne Telegram-Start geht nur Überschuss ins Auto, und nur wenn es angesteckt ist.</small>
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="charger_serial">Ladestation</label>
+        <select class="form-control" id="charger_serial" name="charger_serial">
+          <option value="">— wählen —</option>
+          {% for charger in chargers %}
+          <option value="{{ charger.serial }}" {% if settings.charger_serial == charger.serial %}selected{% endif %}>{{ charger.label }} ({{ charger.serial }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="mb-3">
+        <label class="form-label">Überschuss-Modus</label>
+        <label class="mode-option">
+          <input type="radio" name="surplus_mode" value="battery_full_remainder" {% if settings.surplus_mode == 'battery_full_remainder' %}checked{% endif %}>
+          <strong> Nur Rest nach vollem Speicher</strong>
+          <p>Alles, was sonst ins Netz geht, sobald der Speicher voll ist, geht ins Auto. Haus und Speicher haben Vorrang.</p>
+        </label>
+        <label class="mode-option">
+          <input type="radio" name="surplus_mode" value="control_algorithm" {% if settings.surplus_mode == 'control_algorithm' %}checked{% endif %}>
+          <strong> Steuerungsalgorithmus</strong>
+          <p>Der bestehende Algorithmus entscheidet wie bei Minern, wann früher geladen wird und wie viel Energie wann ins Auto gehen soll.</p>
+        </label>
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="max_charge_kw">Maximale Ladeleistung (kW)</label>
+        <input class="form-control" id="max_charge_kw" name="max_charge_kw" type="number" min="1.4" max="22" step="0.1" value="{{ settings.max_charge_kw }}" required>
+        <small class="add-device-hint">Obergrenze für das Auto. Entspricht etwa {{ max_amp }} A bei der gewählten Phase. Go-e erlaubt 6–32 A.</small>
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="min_feed_w">Mindest-Einspeisung vor Start (W)</label>
+        <input class="form-control" id="min_feed_w" name="min_feed_w" type="number" min="0" step="50" value="{{ settings.min_feed_w }}">
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="pgt_w">Netz-Zielwert (W)</label>
+        <input class="form-control" id="pgt_w" name="pgt_w" type="number" step="10" value="{{ settings.pgt_w }}">
+        <small class="add-device-hint">Negativ heißt Einspeisung. Die Wallbox versucht, nahe diesem Wert zu bleiben.</small>
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="min_amp">Minimaler Ladestrom (A)</label>
+        <input class="form-control" id="min_amp" name="min_amp" type="number" min="6" max="32" value="{{ settings.min_amp }}">
+      </div>
+      <div class="mb-3">
+        <label class="form-label" for="psm">Phasen</label>
+        <select class="form-control" id="psm" name="psm">
+          <option value="0" {% if settings.psm == 0 %}selected{% endif %}>Automatisch</option>
+          <option value="1" {% if settings.psm == 1 %}selected{% endif %}>Nur 1-phasig</option>
+          <option value="2" {% if settings.psm == 2 %}selected{% endif %}>Nur 3-phasig</option>
+        </select>
+      </div>
+      <p class="add-device-hint">
+        Ohne Sonne lädt das Auto im Überschussmodus nicht. Sofortladen geht nur über Telegram „Laden beginnen“.
+        Die maximale Ladeleistung gilt immer. Miner und Wallbox sehen denselben Standort.
+        In Modus A hat der volle Speicher Vorrang. In Modus B teilt der Algorithmus das Budget.
+      </p>
+      <div class="action-row">
+        <button type="submit" class="btn-primary-custom">Speichern</button>
+        <a href="/energiegemeinschaft" class="btn-secondary-custom">Zurück</a>
+      </div>
+    </form>
+  </div>
+
+  <script>
+    function fmt(value, unit) {
+      if (value === null || value === undefined || value === "") return "–";
+      return Number(value).toFixed(2) + " " + unit;
+    }
+    async function refreshLive() {
+      try {
+        const res = await fetch("/api/ueberschussladen/status");
+        const data = await res.json();
+        const live = data.live || {};
+        document.getElementById("live_pv").textContent = fmt(live.pv_kw, "kW");
+        document.getElementById("live_grid_kw").textContent = fmt(live.grid_kw, "kW");
+        document.getElementById("live_bat").textContent = fmt(live.battery_kw, "kW");
+        document.getElementById("live_soc").textContent = live.soc_percent == null ? "–" : Number(live.soc_percent).toFixed(0) + " %";
+        const charger = data.charger || {};
+        document.getElementById("live_car").textContent = charger.car_label || "–";
+        document.getElementById("live_power").textContent = fmt(charger.power_kw, "kW");
+        const ids = document.getElementById("live_ids");
+        const runtime = data.runtime || {};
+        ids.textContent = runtime.message || "Noch keine Laufzeitmeldung";
+        ids.style.color = data.ids_fresh ? "var(--accent)" : "var(--muted)";
+        document.getElementById("live_manual").textContent = (data.settings && data.settings.manual_start) ? "Manuell per Telegram gestartet" : "";
+      } catch (err) {
+        document.getElementById("live_ids").textContent = "Live-Status gerade nicht lesbar.";
+      }
+    }
+    refreshLive();
+    setInterval(refreshLive, 5000);
+  </script>
+{% endblock %}

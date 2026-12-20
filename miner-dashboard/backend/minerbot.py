@@ -653,6 +653,16 @@ def generate_command_list():
     if is_wanted():
         commands_msg += "/notstrom -> Notstrom-Arregat am Wechselrichter, erst nach Insel-Bestätigung\n"
     commands_msg += "/status -> Bericht Miner, Geräte und Gibbo-Pins"
+    try:
+        from ueberschussladen import load_settings
+
+        surplus = load_settings()
+        if surplus.get("has_car"):
+            commands_msg += "\n/laden -> Laden beginnen"
+            if surplus.get("manual_start"):
+                commands_msg += "\n/ladenstopp -> Laden beenden"
+    except Exception:
+        pass
     return commands_msg
 
 
@@ -677,6 +687,16 @@ def energy_reply_markup() -> ReplyKeyboardMarkup:
                 KeyboardButton("Gibbo resume"),
             ]
         )
+    try:
+        from ueberschussladen import load_settings
+
+        surplus = load_settings()
+        if surplus.get("has_car"):
+            rows.append([KeyboardButton("Laden beginnen")])
+            if surplus.get("manual_start"):
+                rows.append([KeyboardButton("Laden beenden")])
+    except Exception:
+        pass
     return ReplyKeyboardMarkup(
         rows,
         resize_keyboard=True,
@@ -730,6 +750,36 @@ async def _reply_energy(update: Update, kind: str) -> None:
             "Die Energiedaten konnten gerade nicht gelesen werden.",
             reply_markup=markup,
         )
+
+
+async def laden_beginnen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    save_chat_id(update.effective_chat.id)
+    message = update.effective_message
+    if message is None:
+        return
+    from ueberschussladen import start_manual
+
+    try:
+        result = start_manual()
+        text = result.get("message") or "Laden begonnen."
+    except Exception as exc:
+        text = str(exc)
+    await message.reply_text(text, reply_markup=energy_reply_markup())
+
+
+async def laden_beenden(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    save_chat_id(update.effective_chat.id)
+    message = update.effective_message
+    if message is None:
+        return
+    from ueberschussladen import stop_manual
+
+    try:
+        result = stop_manual()
+        text = result.get("message") or "Laden beendet."
+    except Exception as exc:
+        text = str(exc)
+    await message.reply_text(text, reply_markup=energy_reply_markup())
 
 
 async def energy_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1427,6 +1477,10 @@ def _build_application(token: str) -> Application:
     app.add_handler(CommandHandler(["ertrag", "ertrag_heute", "ertragheute"], energy_today))
     app.add_handler(CommandHandler(["morgen", "ertrag_morgen", "ertragmorgen"], energy_tomorrow))
     app.add_handler(CommandHandler(["statistik", "energiestatistik"], energy_chart))
+    app.add_handler(CommandHandler(["laden"], laden_beginnen))
+    app.add_handler(CommandHandler(["ladenstopp", "laden_stopp"], laden_beenden))
+    app.add_handler(MessageHandler(filters.Regex(r"(?i)^(laden beginnen|laden)$"), laden_beginnen))
+    app.add_handler(MessageHandler(filters.Regex(r"(?i)^(laden beenden|ladenstopp)$"), laden_beenden))
     app.add_handler(CommandHandler(["notstrom"], notstrom_prompt))
     app.add_handler(MessageHandler(filters.Regex(r"(?i)^(notstrom|notstrom-arregat)$"), notstrom_prompt))
     app.add_handler(CallbackQueryHandler(notstrom_callback, pattern=r"^notstrom:"))

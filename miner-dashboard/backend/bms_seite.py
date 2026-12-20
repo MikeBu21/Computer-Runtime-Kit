@@ -3066,6 +3066,13 @@ def simulate(
         action = "entladen"
     else:
         action = "halten"
+    # Netz über dem Soll ist kein Halt, auch wenn die Batterie den Mehrbezug gerade selbst lädt.
+    if (
+        grid_kw is not None
+        and action == "halten"
+        and float(grid_kw) > float(soll) + (_hold_deadband_w(soll) / 1000.0)
+    ):
+        action = "entladen"
     return {
         "target_grid_kw": soll,
         "peak_shave_kw": shaved,
@@ -3574,24 +3581,49 @@ def _amps_for(watts: float, cap: int) -> int:
     return max(1, min(cap, int((watts + PACK_VOLT - 1) // PACK_VOLT)))
 
 
+def _grid_over_target(target_w: int, live: Optional[Dict[str, Any]]) -> bool:
+    """Netzbezug liegt klar über dem Soll. Die Totzone folgt dem Soll."""
+    grid = _grid_w(live)
+    if grid is None:
+        return False
+    return int(grid) > int(target_w) + _hold_deadband_w(int(target_w) / 1000.0)
+
+
+def _allowed_charge_w(target_w: int, live: Optional[Dict[str, Any]]) -> Optional[int]:
+    """Ladeleistung, die den Netz-Soll nicht übersteuert.
+
+    Unter dem Soll bleibt die PV-Reserve. Liegt das Netz schon über dem Soll,
+    gilt nur der Rest bis zum Soll, ohne die 4000-W-Reserve.
+    """
+    need = _battery_need_w(target_w, live)
+    if need is None:
+        return None
+    if _grid_over_target(target_w, live):
+        return max(0, int(need))
+    return int(need) + CHARGE_HEADROOM_W
+
+
 def _needed_charge_amps(
     target_w: int,
     live: Optional[Dict[str, Any]],
     settings: Optional[Dict[str, Any]] = None,
 ) -> int:
-    """Netzladestrom mit Reserve. Steigt sofort, fällt in kleinen Schritten."""
+    """Netzladestrom mit Reserve. Steigt sofort, fällt in kleinen Schritten.
+
+    Über dem Soll fällt der Strom sofort auf den Rest bis zum Soll.
+    """
     global _commanded_amps
     charge_cap = _max_charge_a(settings)
     soc = None if not live else live.get("soc_percent")
     if soc is not None and float(soc) >= SOC_FULL:
         _commanded_amps = 0
         return 0
-    need = _battery_need_w(target_w, live)
-    if need is None:
+    allowed = _allowed_charge_w(target_w, live)
+    if allowed is None:
         goal = _grid_charge_amps(target_w, charge_cap)
     else:
-        goal = _amps_for(need + CHARGE_HEADROOM_W, charge_cap)
-    if goal >= _commanded_amps:
+        goal = _amps_for(allowed, charge_cap)
+    if _grid_over_target(target_w, live) or goal >= _commanded_amps:
         _commanded_amps = goal
     else:
         _commanded_amps = max(goal, _commanded_amps - AMP_STEP_DOWN)
@@ -3686,6 +3718,16 @@ def _choose_import_mode(
     if _hold_mode not in ("charge", "discharge"):
         _hold_mode = "charge"
     if need is None:
+        return _hold_mode
+    grid_over = _grid_over_target(target_w, live)
+    battery = None if not live else live.get("battery_kw")
+    charging = battery is not None and float(battery) > 0.05
+    # Über dem Soll nicht im Lademodus bleiben, nur weil die eigene Ladung need wieder nahe 0 zieht.
+    # Lädt die Batterie, bleibt der Modus Laden und der Strom wird begrenzt.
+    # Ohne Ladung und mit Netz über dem Soll muss entladen werden.
+    if grid_over and can_discharge and not charging and need <= MODE_SWITCH_W:
+        _hold_mode = "discharge"
+        _discharge_amps = _amps_for(max(0, -need), discharge_cap)
         return _hold_mode
     if _hold_mode == "charge" and need < -MODE_SWITCH_W and can_discharge:
         _hold_mode = "discharge"
@@ -6083,6 +6125,9 @@ def apply_write(
         charge_needed = (not discharge_above_target) and (
             collapsed or _hold_mode == "charge"
         )
+        # Netz klar über dem Soll: Netzladen nicht erneut erzwingen.
+        if grid_above_target and not collapsed and _grid_over_target(target_w, live):
+            charge_needed = False
         if purchase and soc_now is not None and charge_needed:
             # Zeitschaltuhr und Netzladestart über dem Ladestand. Der Sockel bleibt aus.
             tou_soc, tou_charging = 100, 1

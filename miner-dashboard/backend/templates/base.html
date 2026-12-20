@@ -584,8 +584,8 @@
       <div class="sidebar-nav navbar-nav">
         <a class="nav-link nav-link-main{% if request.path == '/' %} active{% endif %}" href="/">📊 Dashboard</a>
 
-        {% set energy_paths = ['/energie', '/boersenhandel', '/energiegemeinschaft'] %}
-        {% set energy_open = request.path in energy_paths or request.path.startswith('/energie') or request.path.startswith('/wechselrichter-bms') %}
+        {% set energy_paths = ['/energie', '/boersenhandel', '/energiegemeinschaft', '/energiegemeinschaft/ueberschussladen'] %}
+        {% set energy_open = request.path in energy_paths or request.path.startswith('/energie') or request.path.startswith('/energiegemeinschaft') or request.path.startswith('/wechselrichter-bms') %}
         <div class="nav-group" data-nav-group>
           <button type="button" class="nav-group-toggle" aria-expanded="{{ 'true' if energy_open else 'false' }}" aria-controls="nav_energy_group" data-nav-group-toggle>
             <span>⚡ Energie</span>
@@ -595,12 +595,13 @@
             <a class="nav-link nav-link-leaf{% if request.path == '/energie' %} active{% endif %}" href="/energie">🎛️ Steuerung</a>
             <a class="nav-link nav-link-leaf{% if request.path == '/boersenhandel' %} active{% endif %}" href="/boersenhandel">📈 Börsenhandel<canvas id="nav_price_spark" class="nav-spark" width="52" height="16" aria-hidden="true"></canvas></a>
             <a class="nav-link nav-link-leaf{% if request.path == '/energiegemeinschaft' %} active{% endif %}" href="/energiegemeinschaft">🤝 Energiegemeinschaft<canvas id="nav_community_wave" class="nav-spark" width="52" height="16" aria-hidden="true"></canvas></a>
+            <a class="nav-link nav-link-leaf{% if request.path == '/energiegemeinschaft/ueberschussladen' %} active{% endif %}" href="/energiegemeinschaft/ueberschussladen">Überschussladen konfigurieren</a>
             <a class="nav-link nav-link-leaf{% if request.path == '/wechselrichter-bms/netzbezug' %} active{% endif %}" href="/wechselrichter-bms/netzbezug">🔋 Netzbezug</a>
             <a class="nav-link nav-link-leaf{% if request.path == '/energie/datenquelle' %} active{% endif %}" href="/energie/datenquelle">Datenquelle hinzufügen</a>
           </div>
         </div>
 
-        {% set devices_paths = ['/add_miner', '/add_device', '/smartmeter'] %}
+        {% set devices_paths = ['/add_miner', '/add_device', '/add_charger', '/smartmeter'] %}
         {% set devices_open = request.path in devices_paths %}
         <div class="nav-group" data-nav-group>
           <button type="button" class="nav-group-toggle" aria-expanded="{{ 'true' if devices_open else 'false' }}" aria-controls="nav_devices_group" data-nav-group-toggle>
@@ -610,6 +611,7 @@
           <div id="nav_devices_group" class="nav-group-body{% if devices_open %} is-open{% endif %}" data-nav-group-body {% if not devices_open %}hidden{% endif %}>
             <a class="nav-link nav-link-leaf{% if request.path == '/add_miner' %} active{% endif %}" href="/add_miner">➕ Miner hinzufügen</a>
             <a class="nav-link nav-link-leaf{% if request.path == '/add_device' %} active{% endif %}" href="/add_device">🔌 Sonstige Geräte hinzufügen</a>
+            <a class="nav-link nav-link-leaf{% if request.path == '/add_charger' %} active{% endif %}" href="/add_charger">Ladestation hinzufügen</a>
             <a class="nav-link nav-link-leaf{% if request.path == '/smartmeter' %} active{% endif %}" href="/smartmeter">⚡ Smart Meter hinzufügen</a>
           </div>
         </div>

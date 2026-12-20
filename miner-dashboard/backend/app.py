@@ -496,6 +496,131 @@ def energiegemeinschaft_page():
     return render_template("energiegemeinschaft.html")
 
 
+def _require_login():
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
+    return None
+
+
+@app.route("/add_charger", methods=["GET", "POST"])
+def add_charger_page():
+    denied = _require_login()
+    if denied:
+        return denied
+    from goe_charger import add_charger, public_chargers
+
+    if request.method == "POST":
+        try:
+            saved = add_charger(
+                request.form.get("serial"),
+                request.form.get("api_key"),
+                request.form.get("host"),
+                label=request.form.get("label") or "",
+                note=request.form.get("note") or "",
+            )
+            msg = saved.get("message") or "Ladestation hinzugefügt."
+            return redirect("/add_charger?message=" + quote(msg))
+        except Exception as exc:
+            return redirect("/add_charger?error=" + quote(str(exc)))
+    return render_template(
+        "add_charger.html",
+        chargers=public_chargers(),
+        error=request.args.get("error"),
+        message=request.args.get("message"),
+    )
+
+
+@app.route("/api/goe/test", methods=["POST"])
+def api_goe_test():
+    if not session.get("logged_in"):
+        return jsonify({"ok": False, "error": "Nicht angemeldet"}), 401
+    from goe_charger import test_connection
+
+    try:
+        result = test_connection(
+            request.form.get("serial"),
+            request.form.get("api_key"),
+            request.form.get("host"),
+        )
+        return jsonify(result)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "message": str(exc)}), 400
+
+
+@app.route("/delete_charger", methods=["POST"])
+def delete_charger():
+    denied = _require_login()
+    if denied:
+        return denied
+    from goe_charger import remove_charger
+
+    try:
+        remove_charger(request.form.get("serial"))
+        return redirect("/add_charger?message=" + quote("Ladestation entfernt."))
+    except Exception as exc:
+        return redirect("/add_charger?error=" + quote(str(exc)))
+
+
+@app.route("/energiegemeinschaft/ueberschussladen", methods=["GET", "POST"])
+def ueberschussladen_page():
+    denied = _require_login()
+    if denied:
+        return denied
+    from goe_charger import public_chargers
+    from ueberschussladen import kw_to_amp, load_settings, save_settings
+
+    if request.method == "POST":
+        try:
+            save_settings(
+                {
+                    "enabled": request.form.get("enabled") in ("1", "true", "on"),
+                    "has_car": request.form.get("has_car") in ("1", "true", "on"),
+                    "charger_serial": request.form.get("charger_serial") or "",
+                    "surplus_mode": request.form.get("surplus_mode") or "",
+                    "max_charge_kw": request.form.get("max_charge_kw"),
+                    "min_feed_w": request.form.get("min_feed_w"),
+                    "pgt_w": request.form.get("pgt_w"),
+                    "min_amp": request.form.get("min_amp"),
+                    "psm": request.form.get("psm"),
+                }
+            )
+            return redirect("/energiegemeinschaft/ueberschussladen?message=" + quote("Überschussladen gespeichert."))
+        except Exception as exc:
+            return redirect("/energiegemeinschaft/ueberschussladen?error=" + quote(str(exc)))
+    settings = load_settings()
+    return render_template(
+        "ueberschussladen.html",
+        settings=settings,
+        chargers=public_chargers(),
+        max_amp=kw_to_amp(float(settings["max_charge_kw"]), int(settings["psm"])),
+        error=request.args.get("error"),
+        message=request.args.get("message"),
+    )
+
+
+@app.route("/api/ueberschussladen/status")
+def api_ueberschussladen_status():
+    if not session.get("logged_in"):
+        return jsonify({"ok": False, "error": "Nicht angemeldet"}), 401
+    from ueberschussladen import public_status
+
+    return jsonify(public_status())
+
+
+@app.route("/api/ueberschussladen/stop", methods=["POST"])
+def api_ueberschussladen_stop():
+    denied = _require_login()
+    if denied:
+        return denied
+    from ueberschussladen import stop_manual
+
+    try:
+        stop_manual()
+        return redirect("/energiegemeinschaft/ueberschussladen?message=" + quote("Manuelles Laden beendet."))
+    except Exception as exc:
+        return redirect("/energiegemeinschaft/ueberschussladen?error=" + quote(str(exc)))
+
+
 @app.route('/api/energiegemeinschaft')
 def api_energiegemeinschaft():
     from boersenhandel import load_settings as load_market, price_view
@@ -3293,6 +3418,13 @@ def start_ha_dashboard_thread():
 
 start_energy_stats_thread()
 start_ha_dashboard_thread()
+
+try:
+    from ueberschussladen import start_runtime_thread
+
+    start_runtime_thread()
+except Exception as exc:
+    print(f"[Überschussladen] Start fehlgeschlagen: {exc}", flush=True)
 
 
 def get_ip():
