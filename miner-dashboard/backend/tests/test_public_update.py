@@ -465,7 +465,7 @@ class HaRepairTests(unittest.TestCase):
             repo = root / "repo"
             repo.mkdir()
             jobs = []
-            saved = {}
+            saved = {"local_version": 1}
 
             def fake_clone(dest, job_key):
                 dest = Path(dest)
@@ -502,12 +502,13 @@ class HaRepairTests(unittest.TestCase):
                 "apply_runtime_setup": lambda dest_root=None: ["ok"],
                 "restart_control_services_soon": lambda: None,
                 "save_state": lambda state: saved.update(state),
-                "load_state": lambda: {"local_version": 1},
+                "load_state": lambda: dict(saved),
                 "_resolve_ha_layout": lambda: layout,
                 "_venv_python_version": lambda python: "3.11.2",
                 "_requires_python": lambda version: ">=3.13.2",
                 "_run_cmd": fake_run,
                 "_poll_home_assistant": lambda *a, **k: True,
+                "require_release_signature": lambda report: None,
             }
             with contextlib.ExitStack() as stack:
                 for name, value in patches.items():
@@ -919,3 +920,60 @@ class HomeAssistantReinstall112Tests(unittest.TestCase):
             self.assertIn("allow_bypass_login: true", text)
             self.assertIn("trusted_networks", text)
             self.assertIn("owner-id", text)
+
+
+def test_require_release_signature_accepts_only_ok():
+    pu.require_release_signature({"signature": "ok"})
+    for verdict in ("missing", "invalid", "no-key", ""):
+        try:
+            pu.require_release_signature({"signature": verdict})
+        except RuntimeError as exc:
+            assert "Update abgebrochen" in str(exc)
+            assert "nicht installiert" in str(exc)
+        else:
+            raise AssertionError(f"Signatur {verdict!r} hätte abbrechen müssen")
+
+
+def test_download_worker_stops_before_copy_when_signature_missing():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        download = root / "download"
+        repo = root / "repo"
+        repo.mkdir()
+        jobs = []
+        copied = {"called": False}
+
+        def fake_clone(dest, job_key, version=None):
+            dest = Path(dest)
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "standard_release.json").write_text(
+                json.dumps({"version": 21, "notes": "n"}),
+                encoding="utf-8",
+            )
+
+        def fake_copy(*args, **kwargs):
+            copied["called"] = True
+            return {"copied": 1, "unchanged": 0, "replaced": [], "created": [], "personal_overwritten": []}
+
+        patches = {
+            "_clone_release": fake_clone,
+            "DOWNLOAD_DIR": download,
+            "ADMIN_WORK_DIR": root / "admin-work",
+            "_ram_dir": lambda: root,
+            "_cleanup_legacy_workdirs": lambda: None,
+            "_copy_download": fake_copy,
+            "_write_job": lambda **fields: jobs.append(dict(fields)),
+            "load_state": lambda: {"local_version": 1},
+            "save_state": lambda state: None,
+        }
+        with contextlib.ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(patch.object(pu, name, value))
+            pu._download_worker()
+
+        assert copied["called"] is False
+        assert jobs
+        assert jobs[-1].get("phase") == "error"
+        assert "Release-Signatur fehlt" in str(jobs[-1].get("message") or "")
+        assert "nicht installiert" in str(jobs[-1].get("message") or "")
+        assert not (repo / "standard_release.json").exists()

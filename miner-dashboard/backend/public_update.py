@@ -1787,10 +1787,26 @@ def report_notes(report: Dict[str, Any]) -> List[str]:
         notes.append(f"Hinweis: Prüfsumme weicht ab in {len(mismatch)} Datei(en), z. B. {mismatch[0]}.")
     signature = report.get("signature")
     if signature == "invalid":
-        notes.append("Release-Signatur ungültig: Systemstartskripte werden nicht installiert, Programmcode schon.")
+        notes.append("Release-Signatur ungültig: Installation wird abgebrochen.")
     elif signature in {"missing", "no-key"}:
-        notes.append("Release ohne prüfbare Signatur: Systemstartskripte werden nicht installiert, Programmcode schon.")
+        notes.append("Release ohne prüfbare Signatur: Installation wird abgebrochen.")
     return notes
+
+
+def require_release_signature(report: Dict[str, Any]) -> None:
+    """Hartes Gate: ohne gültige Signatur wird kein Programmcode installiert."""
+    signature = str(report.get("signature") or "missing")
+    if signature == "ok":
+        return
+    if signature == "invalid":
+        reason = "Release-Signatur ungültig"
+    elif signature == "no-key":
+        reason = "Prüfschlüssel fehlt"
+    else:
+        reason = "Release-Signatur fehlt"
+    raise RuntimeError(
+        f"Update abgebrochen: {reason}. Programmcode wurde nicht installiert."
+    )
 
 
 def _drop_personal_files(snapshot: Path, problems: Iterable[str]) -> List[str]:
@@ -3376,6 +3392,7 @@ def _download_worker(version: Optional[int] = None) -> None:
         if version <= 0:
             remote = fetch_remote_version()
             version = int(remote) if remote else previous_version + 1
+        require_release_signature(report)
         # DOWNLOAD_SCAN_SOFT_V1: Token-Funde, Syntax, Prüfsummen und Format sind nur Hinweise.
         notes.extend(report_notes(report))
         crypt_message = wait_for_crypt("downloading")
