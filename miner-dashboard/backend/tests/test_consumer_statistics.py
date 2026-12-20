@@ -54,6 +54,7 @@ class ConsumerSumTests(unittest.TestCase):
             (em / "wohnhaus_value.txt").write_text("1.0", encoding="utf-8")
             (em / "pv_value.txt").write_text("3.0", encoding="utf-8")
             (em / "energy_value.txt").write_text("0.2", encoding="utf-8")
+            previous_ram = os.environ.get("MINER_RAM_CACHE")
             os.environ["MINER_RAM_CACHE"] = "0"
 
             cfg = _cfg(
@@ -93,6 +94,10 @@ class ConsumerSumTests(unittest.TestCase):
                         },
                     ):
                         flow = miner_flow_data.build_flow_response(str(base))
+            if previous_ram is None:
+                os.environ.pop("MINER_RAM_CACHE", None)
+            else:
+                os.environ["MINER_RAM_CACHE"] = previous_ram
 
         self.assertEqual(flow["role_sums"]["verbraucher"], 2.0)
         self.assertEqual(flow["verbrauch_gesamt"], "2")
@@ -172,8 +177,8 @@ class ConsumerStatisticsTests(unittest.TestCase):
             if ser.get("enabled")
         }
         self.assertEqual(lines.get("flow.verbrauch_gesamt"), "Verbrauch gesamt")
-        self.assertEqual(lines.get("field.wohnhaus"), "Gartenhaus")
-        self.assertEqual(lines.get("custom.ups"), "UPS NOTSTROM Haus")
+        self.assertEqual(lines.get("field.wohnhaus"), "Gartenhaus · Verbraucher")
+        self.assertEqual(lines.get("custom.ups"), "UPS NOTSTROM Haus · Verbraucher")
 
         options = {
             opt["value"]: opt["label"] for opt in dashboard_config.source_options_for_flow(cfg)
@@ -181,6 +186,33 @@ class ConsumerStatisticsTests(unittest.TestCase):
         self.assertEqual(options["field.wohnhaus"], "Gartenhaus")
         self.assertEqual(options["custom.ups"], "UPS NOTSTROM Haus")
         self.assertEqual(options["flow.verbrauch_gesamt"], "Verbrauch gesamt")
+
+    def test_pies_follow_selected_flow_roles(self):
+        cfg = _cfg(
+            flow_hidden_builtins=["betrieb"],
+            custom_flow_fields=[
+                {
+                    "id": "wr2",
+                    "name": "WR2",
+                    "enabled": True,
+                    "role": "erzeugung",
+                    "sensors": [],
+                }
+            ],
+        )
+        con_sources = [
+            sl["source"] for sl in cfg["pie_consumption"] if sl.get("enabled")
+        ]
+        gen_sources = [
+            sl["source"] for sl in cfg["pie_generation"] if sl.get("enabled")
+        ]
+        self.assertIn("field.wohnhaus", con_sources)
+        self.assertNotIn("computed.grid_bezug", con_sources)
+        self.assertNotIn("field.kelag", con_sources)
+        self.assertIn("field.pv", gen_sources)
+        self.assertIn("custom.wr2", gen_sources)
+        self.assertIn("computed.grid_bezug", gen_sources)
+        self.assertIn("computed.battery_ladung", gen_sources)
 
     def test_unrenamed_wohnhaus_keeps_default_label(self):
         cfg = _cfg()

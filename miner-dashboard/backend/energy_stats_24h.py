@@ -412,7 +412,11 @@ def accumulate_from_flow(base_dir: str) -> Dict[str, Any]:
                 if verkauf_kw is not None:
                     con["verkauf"] = round(con.get("verkauf", 0.0) + verkauf_kw * hours, 4)
 
-            verbrauch_kw = _parse_kw(flow.get("verbrauch_gesamt"))
+            from miner_flow_data import role_sum_if_present
+
+            verbrauch_kw = role_sum_if_present(flow, "verbraucher")
+            if verbrauch_kw is not None:
+                verbrauch_kw = max(0.0, float(verbrauch_kw))
             if verbrauch_kw is not None:
                 state["verbrauch_gesamt_kwh"] = round(
                     float(state.get("verbrauch_gesamt_kwh", 0.0)) + verbrauch_kw * hours,
@@ -490,6 +494,70 @@ def _live_slice_kwh_estimate(base_dir: str, source: str) -> float:
         return 0.0
 
 
+def _integrate_signed_samples(samples: list, key: str, mode: str) -> float:
+    total = 0.0
+    prev = None
+    for sample in samples:
+        if not isinstance(sample, dict) or sample.get(key) is None:
+            continue
+        try:
+            minute = float(sample.get("m") or 0)
+            raw = float(sample.get(key))
+        except (TypeError, ValueError):
+            continue
+        if mode == "positive":
+            value = max(0.0, raw)
+        elif mode == "negative":
+            value = max(0.0, -raw)
+        else:
+            value = max(0.0, raw)
+        if prev is not None and minute > prev[0]:
+            total += (prev[1] + value) / 2.0 * (minute - prev[0]) / 60.0
+        prev = (minute, value)
+    return round(total, 4)
+
+
+def _backfill_role_chart_kwh(state: Dict[str, Any], base_dir: str, dash_cfg: Dict[str, Any]) -> None:
+    """Neue Rollenscheiben übernehmen die schon gemessene Tagesenergie."""
+    try:
+        from energy_timeseries_24h import load_timeseries_state
+        from dashboard_config import consumer_points, enabled_pie_slices
+    except Exception:
+        return
+    ts = load_timeseries_state(base_dir)
+    if ts.get("date") != state.get("date"):
+        return
+    samples = list(ts.get("samples") or [])
+    if len(samples) < 2:
+        return
+    chart_kwh: Dict[str, float] = state.setdefault("chart_kwh", {})
+    consumers = consumer_points(dash_cfg)
+    measured = {
+        "flow.verbrauch_gesamt": _integrate_signed_samples(samples, "betrieb", "positive"),
+        "computed.grid_bezug": _integrate_signed_samples(samples, "netz", "positive"),
+        "computed.grid_verkauf": _integrate_signed_samples(samples, "netz", "negative"),
+        "computed.battery_ladung": _integrate_signed_samples(samples, "battery_kw", "positive"),
+        "computed.battery_entladung": _integrate_signed_samples(samples, "battery_kw", "negative"),
+        "field.pv": _integrate_signed_samples(samples, "erzeugung", "positive"),
+        "computed.erzeugung": _integrate_signed_samples(samples, "erzeugung", "positive"),
+    }
+    if len(consumers) == 1:
+        measured[consumers[0]["source"]] = measured["flow.verbrauch_gesamt"]
+    for chart in ("generation", "consumption"):
+        for sl in enabled_pie_slices(dash_cfg, chart):
+            source = str(sl.get("source") or "")
+            value = measured.get(source)
+            if value is None or value <= 0:
+                continue
+            sid = sl["id"]
+            stored = float(chart_kwh.get(sid, 0.0))
+            if value > stored:
+                chart_kwh[sid] = value
+    role_total = measured.get("flow.verbrauch_gesamt") or 0.0
+    if role_total > float(state.get("verbrauch_gesamt_kwh", 0.0)):
+        state["verbrauch_gesamt_kwh"] = role_total
+
+
 def get_stats_24h(base_dir: str) -> Dict[str, Any]:
     from dashboard_config import enabled_pie_slices, load_config as load_dash_config
     from dashboard_sources import build_pie_response
@@ -499,6 +567,7 @@ def get_stats_24h(base_dir: str) -> Dict[str, Any]:
     gen = _format_generation(state["generation_kwh"])
     dash_cfg = load_dash_config()
     _sync_chart_kwh_from_legacy(state, dash_cfg)
+    _backfill_role_chart_kwh(state, base_dir, dash_cfg)
     chart_kwh = dict(state.get("chart_kwh") or {})
     for key in ("pie_generation", "pie_consumption"):
         for sl in enabled_pie_slices(dash_cfg, key.replace("pie_", "")):

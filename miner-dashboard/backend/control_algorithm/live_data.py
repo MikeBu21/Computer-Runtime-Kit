@@ -101,13 +101,13 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
             )
             if battery_power is None:
                 battery_power = direct_numbers.get("battery_kw")
+            # Verbrauch ist nur die Rollenübersicht Verbraucher, mit den
+            # eingestellten Plus-/Minus-Sensoren. Kein einzelner Lastsensor.
             house_kw = (
                 role_sum_if_present(flow, "verbraucher")
                 if role_sum_if_present
-                else direct_numbers.get("house_kw")
+                else None
             )
-            if house_kw is None:
-                house_kw = direct_numbers.get("house_kw")
             verbrauch = house_kw
             erzeugung_kw = pv_kw
             hydro_kw = hydro_raw
@@ -158,15 +158,9 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
         if grid_kw is None:
             grid_kw = grid_raw
 
-        verbrauch = _parse_float(flow.get("verbrauch_gesamt"))
-        if verbrauch is None:
-            verbrauch = _parse_float(role_sums.get("verbraucher"))
-        # Hauslast = Summe Rolle Verbraucher (früher nur Wohnhaus)
+        # Hauslast und Tagesverbrauch = Rollenübersicht Verbraucher.
         house_kw = _parse_float(role_sums.get("verbraucher"))
-        if house_kw is None:
-            house_kw = _parse_float(flow.get("haus") or flow.get("wohnhaus"))
-        if verbrauch is None:
-            verbrauch = house_kw
+        verbrauch = house_kw
 
         bat_role = _parse_float(role_sums.get("speicher"))
         if bat_role is not None:

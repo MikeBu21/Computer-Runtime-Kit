@@ -356,11 +356,11 @@ def build_flow_response(
         dash_cfg=dash_cfg,
     )
 
-    # Verbraucher-Summe ersetzt den früheren reinen Wohnhaus-Wert
+    # Verbraucher-Summe ist die Rollenübersicht, kein einzelner Wohnhaus-Sensor.
     verbrauch_f = role_sums.get("verbraucher")
     has_verbraucher = any(d.get("role") == "verbraucher" for d in role_details)
     if not has_verbraucher:
-        verbrauch_f = haus_f
+        verbrauch_f = None
 
     if verbrauch_f is None:
         verbrauch_gesamt = "n/a"
@@ -813,8 +813,15 @@ def apply_direct_role_alignment(
         "wohnhaus": "verbraucher",
         "battery": "speicher",
     }
+    hidden = set()
+    try:
+        from dashboard_config import hidden_builtins, load_config as load_dash_config
+
+        hidden = hidden_builtins(load_dash_config())
+    except Exception:
+        hidden = set()
     for point, value in point_values.items():
-        if point in seen or value is None:
+        if point in seen or value is None or point in hidden:
             continue
         updated.append({"point": point, "role": defaults[point], "kw": round(float(value), 3)})
     flow["role_details"] = updated

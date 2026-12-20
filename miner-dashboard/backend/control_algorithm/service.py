@@ -512,7 +512,7 @@ def _maybe_persist_energy_budget_snapshots(
                 )
     except Exception:
         pass
-    # Heutige Verbrauchsdaten sichern/aktualisieren (extrapoliert), damit Profile greifen
+    # Heutige gemessene Verbrauchsdaten sichern, Schätzstände aus Tagesarchiven ersetzen
     try:
         from control_algorithm.consumption_history import seed_today_consumption_history
 

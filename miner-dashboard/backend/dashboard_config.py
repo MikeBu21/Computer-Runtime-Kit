@@ -604,6 +604,153 @@ def sync_consumer_statistics(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if ser.get("managed") == "consumer" and ser.get("source") not in sources:
             ser["enabled"] = False
     cfg["line_series"] = lines
+    return sync_flow_role_pies(cfg)
+
+
+def flow_role_points(cfg: Optional[Dict[str, Any]], role: str) -> List[Dict[str, str]]:
+    """Sichtbare Stromfluss-Punkte einer Rolle, mit dem gesetzten Namen."""
+    from flow_roles import builtin_role, custom_field_role
+
+    cfg = cfg or {}
+    hidden = hidden_builtins(cfg)
+    points: List[Dict[str, str]] = []
+    for key in BUILTIN_FLOW_KEYS:
+        if key in hidden:
+            continue
+        if builtin_role(cfg, key) != role:
+            continue
+        source = "flow.battery_power" if key == "battery" else f"field.{key}"
+        points.append({"point": key, "source": source, "label": builtin_label(cfg, key)})
+    for field in cfg.get("custom_flow_fields") or []:
+        if not isinstance(field, dict) or not field.get("enabled", True):
+            continue
+        if custom_field_role(field) != role:
+            continue
+        fid = str(field.get("id") or "").strip()
+        if not fid:
+            continue
+        name = str(field.get("name") or fid).strip() or fid
+        points.append({"point": f"custom:{fid}", "source": f"custom.{fid}", "label": name})
+    return points
+
+
+def _upsert_role_slice(
+    rows: List[Dict[str, Any]],
+    *,
+    source: str,
+    label: str,
+    color: str,
+    managed: str,
+    role: str,
+    prefix: str,
+) -> None:
+    match = next((row for row in rows if row.get("source") == source), None)
+    if match is None:
+        rows.append(
+            {
+                "id": _fresh_stat_id(rows, _stat_slug(prefix, source.replace(".", "_"))),
+                "label": label,
+                "source": source,
+                "color": color,
+                "enabled": True,
+                "managed": managed,
+                "role": role,
+            }
+        )
+        return
+    match["label"] = label
+    match["source"] = source
+    match["enabled"] = True
+    match["managed"] = managed
+    match["role"] = role
+    match.setdefault("color", color)
+
+
+def sync_flow_role_pies(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Kreisdiagramme folgen den im Stromfluss gewählten Rollen.
+
+    Verbraucher stehen im Verbrauchskreis. Erzeuger, Netz und Batterie
+    stehen im Erzeugungskreis. Die Verbrauchssumme bleibt die Rollensumme.
+    """
+    consumer_sources = {point["source"] for point in consumer_points(cfg)}
+    pie_con = [dict(sl) for sl in (cfg.get("pie_consumption") or []) if isinstance(sl, dict)]
+    for sl in pie_con:
+        if sl.get("managed") in ("consumer", "wohnhaus_sensor", "verbrauch_gesamt"):
+            continue
+        source = str(sl.get("source") or "")
+        if source in consumer_sources:
+            continue
+        # Netz, Erzeugung und Batterie gehören nicht in die Verbrauchsverteilung.
+        sl["enabled"] = False
+    cfg["pie_consumption"] = pie_con
+
+    pie_gen = [dict(sl) for sl in (cfg.get("pie_generation") or []) if isinstance(sl, dict)]
+    wanted_gen = set()
+    colors = ("#ffc107", "#42a5f5", "#66bb6a", "#ab47bc", "#26c6da")
+    for idx, point in enumerate(flow_role_points(cfg, "erzeugung")):
+        wanted_gen.add(point["source"])
+        _upsert_role_slice(
+            pie_gen,
+            source=point["source"],
+            label=point["label"],
+            color=colors[idx % len(colors)],
+            managed="producer",
+            role="erzeugung",
+            prefix="gen",
+        )
+    netz_points = flow_role_points(cfg, "netz")
+    if netz_points:
+        for source, label, color in (
+            ("computed.grid_bezug", "Netzbezug", "#8b9cb3"),
+            ("computed.grid_verkauf", "Einspeisung", "#26c6da"),
+        ):
+            wanted_gen.add(source)
+            _upsert_role_slice(
+                pie_gen,
+                source=source,
+                label=label,
+                color=color,
+                managed="grid",
+                role="netz",
+                prefix="gen",
+            )
+    if flow_role_points(cfg, "speicher"):
+        for source, label, color in (
+            ("computed.battery_ladung", "Ladung Batterie", "#66bb6a"),
+            ("computed.battery_entladung", "Entladung", "#ff7043"),
+        ):
+            wanted_gen.add(source)
+            _upsert_role_slice(
+                pie_gen,
+                source=source,
+                label=label,
+                color=color,
+                managed="storage",
+                role="speicher",
+                prefix="gen",
+            )
+    for sl in pie_gen:
+        managed = sl.get("managed")
+        source = str(sl.get("source") or "")
+        if managed in ("producer", "grid", "storage") and source not in wanted_gen:
+            sl["enabled"] = False
+        elif source in ("field.pv", "field.wasserkraft", "computed.erzeugung") and source not in wanted_gen:
+            # Standard-Erzeugerscheiben nur, solange der Punkt die Rolle Erzeugung hat.
+            if source != "computed.erzeugung" or not wanted_gen:
+                sl["enabled"] = source in wanted_gen
+        elif source in (
+            "computed.battery_ladung",
+            "computed.battery_entladung",
+            "flow.battery_power",
+        ) and "computed.battery_ladung" not in wanted_gen:
+            sl["enabled"] = False
+        elif source in (
+            "computed.grid_bezug",
+            "computed.grid_verkauf",
+            "field.kelag",
+        ) and "computed.grid_bezug" not in wanted_gen:
+            sl["enabled"] = False
+    cfg["pie_generation"] = pie_gen
     return cfg
 
 

@@ -225,6 +225,11 @@ def resolve_source_value(
     if src.startswith("field."):
         key = src[6:]
         meta = __import__("ha_entity_mapping", fromlist=["FIELD_DEFINITIONS"]).FIELD_DEFINITIONS.get(key, {})
+        from flow_roles import point_key_for_field
+
+        aligned = _aligned_flow_point_kw(flow, point_key_for_field(key) or key)
+        if aligned is not None and meta.get("value_type") != "percent":
+            return aligned
         if _field_is_direct_names_only(key, ha_cfg):
             if meta.get("value_type") == "percent":
                 return _field_live_percent(key, ha_cfg, snapshot)
@@ -257,6 +262,9 @@ def resolve_source_value(
         return None
 
     if src.startswith("custom."):
+        aligned = _aligned_flow_point_kw(flow, "custom:" + src[7:])
+        if aligned is not None:
+            return aligned
         custom_id = src[7:]
         for field in dash_cfg.get("custom_flow_fields") or []:
             if field.get("id") == custom_id and field.get("enabled"):
@@ -310,6 +318,12 @@ def resolve_source_value(
         return _parse_kw(raw)
 
     if src == "computed.erzeugung":
+        role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else None
+        if role_sums and role_sums.get("erzeugung") is not None:
+            try:
+                return round(float(role_sums["erzeugung"]), 3)
+            except (TypeError, ValueError):
+                pass
         numbers = _direct_role_numbers()
         if numbers and numbers.get("pv_kw") is not None:
             return round(float(numbers["pv_kw"]), 3)
@@ -337,6 +351,9 @@ def resolve_source_value(
         return round((pv or 0.0) + (hydro or 0.0), 3)
 
     if src == "computed.grid_bezug":
+        role_grid = _role_sum_kw(flow, "netz")
+        if role_grid is not None:
+            return _grid_bezug_kw(role_grid)
         numbers = _direct_role_numbers()
         if numbers and numbers.get("grid_kw") is not None:
             return _grid_bezug_kw(numbers["grid_kw"])
@@ -352,6 +369,9 @@ def resolve_source_value(
         return _grid_bezug_kw(grid)
 
     if src == "computed.grid_verkauf":
+        role_grid = _role_sum_kw(flow, "netz")
+        if role_grid is not None:
+            return _grid_verkauf_kw(role_grid)
         numbers = _direct_role_numbers()
         if numbers and numbers.get("grid_kw") is not None:
             return _grid_verkauf_kw(numbers["grid_kw"])
@@ -367,6 +387,9 @@ def resolve_source_value(
         return _grid_verkauf_kw(grid)
 
     if src == "computed.battery_ladung":
+        role_battery = _role_sum_kw(flow, "speicher")
+        if role_battery is not None:
+            return _battery_ladung_kw(role_battery)
         numbers = _direct_role_numbers()
         if numbers and numbers.get("battery_kw") is not None:
             return _battery_ladung_kw(numbers["battery_kw"])
@@ -376,6 +399,9 @@ def resolve_source_value(
         return _battery_ladung_kw(p)
 
     if src == "computed.battery_entladung":
+        role_battery = _role_sum_kw(flow, "speicher")
+        if role_battery is not None:
+            return _battery_entladung_kw(role_battery)
         numbers = _direct_role_numbers()
         if numbers and numbers.get("battery_kw") is not None:
             return _battery_entladung_kw(numbers["battery_kw"])
@@ -385,6 +411,28 @@ def resolve_source_value(
         return _battery_entladung_kw(p)
 
     return None
+
+
+def _aligned_flow_point_kw(flow: Dict[str, Any], point: str) -> Optional[float]:
+    """kW eines Stromfluss-Punkts aus derselben Rollenliste wie die Übersicht."""
+    details = flow.get("role_details") if isinstance(flow.get("role_details"), list) else []
+    for item in details:
+        if isinstance(item, dict) and item.get("point") == point and item.get("kw") is not None:
+            try:
+                return float(item["kw"])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _role_sum_kw(flow: Dict[str, Any], role: str) -> Optional[float]:
+    sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else None
+    if not sums or sums.get(role) is None:
+        return None
+    try:
+        return float(sums[role])
+    except (TypeError, ValueError):
+        return None
 
 
 def resolve_custom_flow_values(

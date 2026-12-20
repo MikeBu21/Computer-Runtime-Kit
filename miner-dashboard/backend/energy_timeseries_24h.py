@@ -215,7 +215,16 @@ def _load_state(path: Path, base_dir: Optional[str] = None) -> Dict[str, Any]:
     day = str(state.get("date") or "")
     if day and day != today:
         if base_dir:
-            archive_timeseries_day(base_dir, day, state.get("samples") or [])
+            samples = state.get("samples") or []
+            archive_timeseries_day(base_dir, day, samples)
+            try:
+                from control_algorithm.consumption_history import (
+                    archive_day_from_timeseries,
+                )
+
+                archive_day_from_timeseries(base_dir, day, samples)
+            except Exception:
+                pass
         return _empty_state(today)
     if day != today:
         return _empty_state(today)
@@ -306,14 +315,10 @@ def record_sample(base_dir: str, force: bool = False) -> None:
         netz = finite_number(flow.get("grid"))
     if netz is not None:
         point.setdefault("netz", round(netz, 2))
-    # Verbrauch = vorzeichenbehaftete Summe Rolle Verbraucher (Minus-Sensoren bleiben Negativbeitrag)
+    # Verbrauch = Rollenübersicht Verbraucher, inklusive der eingestellten Vorzeichen.
     verbrauch = role_sum_if_present(flow, "verbraucher")
-    if verbrauch is None:
-        verbrauch = finite_number(flow.get("verbrauch_gesamt"))
-    if verbrauch is None:
-        verbrauch = finite_number(flow.get("haus") or flow.get("wohnhaus"))
     if verbrauch is not None:
-        point.setdefault("betrieb", round(verbrauch, 2))
+        point["betrieb"] = round(verbrauch, 2)
     soc_held = finite_number(soc_val if soc_val is not None else flow.get("battery_soc"))
     if soc_held is not None:
         point.setdefault("soc", round(soc_held, 1))
@@ -481,7 +486,10 @@ def _build_timeseries_payload(
 
 
 def _with_live_minute(
-    state: Dict[str, Any], now_m: int, series_cfg: List[Dict[str, Any]]
+    state: Dict[str, Any],
+    now_m: int,
+    series_cfg: List[Dict[str, Any]],
+    base_dir: str = "",
 ) -> Dict[str, Any]:
     """Setzt nur die aktuelle Minute in der Antwort auf die direkte Lesung.
 
@@ -517,7 +525,16 @@ def _with_live_minute(
 
     put("erzeugung", numbers.get("pv_kw"), 2)
     put("netz", numbers.get("grid_kw"), 2)
-    put("betrieb", numbers.get("house_kw"), 2)
+    role_verbrauch = None
+    try:
+        from miner_flow_data import apply_direct_role_alignment, build_flow_response, role_sum_if_present
+
+        live_flow = build_flow_response(base_dir, battery_soc_loader=None, battery_power_kw=None)
+        apply_direct_role_alignment(live_flow)
+        role_verbrauch = role_sum_if_present(live_flow, "verbraucher")
+    except Exception:
+        role_verbrauch = None
+    put("betrieb", role_verbrauch, 2)
     put("soc", numbers.get("soc_percent"), 1)
     put("battery_kw", numbers.get("battery_kw"), 2)
     for series in series_cfg or []:
@@ -576,7 +593,7 @@ def get_timeseries_24h(base_dir: str, day: Optional[str] = None) -> Dict[str, An
     if wanted == today or wanted == str(live.get("date") or ""):
         state = live if str(live.get("date") or "") == today else _empty_state(today)
         if str(state.get("date") or "") == today:
-            state = _with_live_minute(state, now_m, series_cfg)
+            state = _with_live_minute(state, now_m, series_cfg, base_dir)
         end_m = min(now_m, MINUTES_PER_DAY - 1)
         return _build_timeseries_payload(
             state,
@@ -592,7 +609,7 @@ def get_timeseries_24h(base_dir: str, day: Optional[str] = None) -> Dict[str, An
         # Unbekanntes Datum: auf heute fallen und Navigation mitliefern.
         state = live if str(live.get("date") or "") == today else _empty_state(today)
         if str(state.get("date") or "") == today:
-            state = _with_live_minute(state, now_m, series_cfg)
+            state = _with_live_minute(state, now_m, series_cfg, base_dir)
         end_m = min(now_m, MINUTES_PER_DAY - 1)
         payload = _build_timeseries_payload(
             state,

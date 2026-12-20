@@ -75,6 +75,9 @@ def days_for_weekday_profiles(
             continue
         if not_before is not None and dd < not_before:
             continue
+        # Schätzstände mit hochgerechneten Reststunden sind kein gemessener Verbrauch.
+        if d.get("seeded"):
+            continue
         out.append(d)
     return out
 
@@ -229,7 +232,7 @@ def build_day_record(day_str: str, samples: List[Dict[str, Any]]) -> Dict[str, A
         weekday = date.fromisoformat(day_str).weekday()
     except ValueError:
         weekday = 0
-    hourly_verbrauch = integrate_kw_by_hour(samples, "betrieb")
+    hourly_verbrauch = integrate_role_consumption_by_hour(samples)
     hourly_total, hourly_miner, hourly_base = integrate_base_miner_kwh_by_hour(samples)
     hourly_hydro = integrate_kw_by_hour(samples, "hydro_kw")
     total = round(sum(hourly_verbrauch), 4)
@@ -373,6 +376,46 @@ def archive_day_from_timeseries(
     return True
 
 
+def rebuild_measured_history_from_archives(
+    base_dir: str,
+    history: Optional[Dict[str, Any]] = None,
+    *,
+    save: bool = True,
+) -> int:
+    """Ersetzt Schätzstände durch die gemessene Tageskurve, soweit ein Archiv da ist."""
+    try:
+        from energy_timeseries_24h import _load_archived_day
+    except Exception:
+        return 0
+    own = history is None
+    if history is None:
+        history = load_history(base_dir)
+    replaced = 0
+    days = list(history.get("days") or [])
+    for index, day in enumerate(days):
+        if not isinstance(day, dict) or not day.get("seeded"):
+            continue
+        day_str = str(day.get("date") or "")
+        if not day_str or day_str >= date.today().isoformat():
+            continue
+        archived = _load_archived_day(base_dir, day_str)
+        samples = list((archived or {}).get("samples") or [])
+        if len(samples) < 2:
+            continue
+        record = build_day_record(day_str, samples)
+        if record["total_verbrauch_kwh"] <= 0:
+            continue
+        record["seeded"] = False
+        days[index] = record
+        replaced += 1
+    if replaced:
+        history["days"] = days
+        update_weekday_profiles(history)
+        if save or own:
+            save_history(base_dir, history)
+    return replaced
+
+
 def maybe_archive_timeseries_on_rollover(base_dir: str, prev_date: str) -> None:
     """Fallback-Archivierung beim Stats-Rollover."""
     try:
@@ -492,7 +535,7 @@ def _today_live_profile(base_dir: str) -> Optional[Dict[str, Any]]:
 def seed_today_consumption_history(base_dir: str) -> Dict[str, Any]:
     """
     Schreibt/aktualisiert den heutigen Tag in consumption_history.json
-    (extrapolierte 24h-Kurve), damit ab sofort Wochentagsprofile und Planung greifen.
+    mit dem bisher gemessenen Verbrauch der Rolle Verbraucher.
     """
     try:
         from energy_timeseries_24h import load_timeseries_state
@@ -506,24 +549,14 @@ def seed_today_consumption_history(base_dir: str) -> Dict[str, Any]:
     if day_str != date.today().isoformat() or len(samples) < 2:
         return {"ok": False, "error": "Keine ausreichende Tages-Zeitreihe für heute."}
 
+    # Nur die bisher gemessene Rollensumme speichern. Fehlende Stunden
+    # bleiben 0 und werden nicht mit einem Tagesmittel aufgefüllt.
     record = build_day_record(day_str, samples)
-    now_hour = datetime.now().hour
-    record["hourly_base_kwh"] = _extrapolate_hourly_full_day(
-        list(record["hourly_base_kwh"]), now_hour=now_hour
-    )
-    record["hourly_hydro_kwh"] = _extrapolate_hourly_full_day(
-        list(record["hourly_hydro_kwh"]), now_hour=now_hour
-    )
-    record["hourly_verbrauch_kwh"] = _extrapolate_hourly_full_day(
-        list(record["hourly_verbrauch_kwh"]), now_hour=now_hour
-    )
-    record["total_base_kwh"] = round(sum(record["hourly_base_kwh"]), 4)
-    record["total_verbrauch_kwh"] = round(sum(record["hourly_verbrauch_kwh"]), 4)
-    record["hourly_verbrauch_pct"] = _hourly_fractions(record["hourly_verbrauch_kwh"])
-    record["hourly_base_pct"] = _hourly_fractions(record["hourly_base_kwh"])
     record["seeded"] = True
     record["seeded_at"] = datetime.now().isoformat(timespec="seconds")
 
+    history = load_history(base_dir)
+    rebuild_measured_history_from_archives(base_dir, history, save=True)
     history = load_history(base_dir)
     existing = next(
         (day for day in (history.get("days") or []) if str(day.get("date")) == day_str),
@@ -549,6 +582,7 @@ def seed_today_consumption_history(base_dir: str) -> Dict[str, Any]:
     except Exception:
         max_days = 60
     trim_fifo(history, max_days)
+    rebuild_measured_history_from_archives(base_dir, history, save=False)
     update_weekday_profiles(history)
     save_history(base_dir, history)
     return {
@@ -1244,21 +1278,46 @@ WEEKDAY_NAMES = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Sam
 
 
 def _sample_betrieb_kw(sample: Dict[str, Any]) -> float:
-    """Betrieb/Last kW aus Timeseries-Punkt (Fallback auf Dashboard-Linie)."""
-    try:
-        betrieb = float(sample.get("betrieb") or 0)
-    except (TypeError, ValueError):
-        betrieb = 0.0
-    if betrieb > 0.05:
-        return betrieb
-    for key in ("line_verbrauch", "line_last", "line_wohnhaus"):
+    """Verbrauch aus der gespeicherten Rollenübersicht Verbraucher.
+
+    Ein einzelner Wohnhaus- oder Lastsensor wird nicht ersatzweise genommen.
+    Fehlt die Rollensumme, gilt nur die Linie Verbrauch gesamt.
+    """
+    betrieb = None
+    if sample.get("betrieb") is not None:
         try:
-            val = float(sample.get(key) or 0)
+            betrieb = float(sample.get("betrieb"))
         except (TypeError, ValueError):
+            betrieb = None
+    if betrieb is not None and abs(betrieb) > 0.05:
+        return betrieb
+    try:
+        line = float(sample.get("line_verbrauch") or 0)
+    except (TypeError, ValueError):
+        line = 0.0
+    if abs(line) > 0.05:
+        return line
+    return 0.0 if betrieb is None else betrieb
+
+
+def integrate_role_consumption_by_hour(samples: List[Dict[str, Any]]) -> List[float]:
+    """Integriert die Rollenübersicht Verbraucher zu kWh je Stunde."""
+    result = [0.0] * HOURS_PER_DAY
+    if len(samples) < 2:
+        return result
+    for i in range(1, len(samples)):
+        s0, s1 = samples[i - 1], samples[i]
+        m0 = float(s0.get("m") or 0)
+        m1 = float(s1.get("m") or 0)
+        if m1 <= m0:
             continue
-        if val > 0.05:
-            return val
-    return max(0.0, betrieb)
+        dt_h = (m1 - m0) / 60.0
+        avg_kw = (_sample_betrieb_kw(s0) + _sample_betrieb_kw(s1)) / 2.0
+        mid_m = (m0 + m1) / 2.0
+        hour = int(mid_m // 60)
+        if 0 <= hour < HOURS_PER_DAY:
+            result[hour] += avg_kw * dt_h
+    return [round(v, 4) for v in result]
 
 
 def _today_timeseries_samples(base_dir: str) -> List[Dict[str, Any]]:

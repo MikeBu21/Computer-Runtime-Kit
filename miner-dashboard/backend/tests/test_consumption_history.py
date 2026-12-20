@@ -196,6 +196,24 @@ class TestConsumptionHistory(unittest.TestCase):
             self.assertFalse(day.get("seeded"))
             self.assertGreater(day["total_verbrauch_kwh"], 1.0)
 
+    def test_seed_stores_measured_hours_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().isoformat()
+            samples = [
+                {"m": 0, "betrieb": 2.0, "miner_kw": 0.0},
+                {"m": 60, "betrieb": 2.0, "miner_kw": 0.0},
+            ]
+            with patch(
+                "energy_timeseries_24h.load_timeseries_state",
+                return_value={"date": today, "samples": samples},
+            ):
+                result = seed_today_consumption_history(tmp)
+            self.assertTrue(result.get("ok"))
+            day = load_history(tmp)["days"][0]
+            self.assertTrue(day.get("seeded"))
+            self.assertAlmostEqual(day["total_verbrauch_kwh"], 2.0, places=3)
+            self.assertEqual(day["hourly_verbrauch_kwh"][2:], [0.0] * 22)
+
     def test_seed_does_not_replace_archived_day(self):
         with tempfile.TemporaryDirectory() as tmp:
             today = date.today().isoformat()
@@ -323,8 +341,8 @@ class TestConsumptionHistory(unittest.TestCase):
                     {
                         "date": today,
                         "samples": [
-                            {"m": 0, "betrieb": 50.0, "miner_kw": 10.0},
-                            {"m": 60, "betrieb": 50.0, "miner_kw": 10.0},
+                            {"m": 0, "betrieb": 50.0},
+                            {"m": 60, "betrieb": 50.0},
                         ],
                     }
                 ),
