@@ -289,53 +289,37 @@ def record_sample(base_dir: str, force: bool = False) -> None:
             point[series["id"]] = round(float(val), 2)
 
     # Legacy-Felder: Rollensummen inkl. Sensor-Vorzeichen (+/−), Fallback auf alte Keys
+    from miner_flow_data import role_sum_if_present
+    from solarman_sensors import finite_number
+
     role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else {}
     role_details = flow.get("role_details") if isinstance(flow.get("role_details"), list) else []
-    pv = _parse_kw_signed(flow.get("pv"))
-    hydro = _parse_kw_signed(flow.get("hydro"))
-    try:
-        erzeugung = float(role_sums["erzeugung"]) if "erzeugung" in role_sums else (pv + hydro)
-    except (TypeError, ValueError):
-        erzeugung = pv + hydro
-    point.setdefault("erzeugung", round(erzeugung, 2))
-    try:
-        netz = float(role_sums["netz"]) if "netz" in role_sums else _parse_kw_signed(flow.get("grid"))
-    except (TypeError, ValueError):
-        netz = _parse_kw_signed(flow.get("grid"))
-    point.setdefault("netz", round(netz, 2))
+    pv = finite_number(flow.get("pv"))
+    hydro = finite_number(flow.get("hydro"))
+    erzeugung = role_sum_if_present(flow, "erzeugung")
+    if erzeugung is None and (pv is not None or hydro is not None):
+        erzeugung = (pv or 0.0) + (hydro or 0.0)
+    if erzeugung is not None:
+        point.setdefault("erzeugung", round(erzeugung, 2))
+    netz = role_sum_if_present(flow, "netz")
+    if netz is None:
+        netz = finite_number(flow.get("grid"))
+    if netz is not None:
+        point.setdefault("netz", round(netz, 2))
     # Verbrauch = vorzeichenbehaftete Summe Rolle Verbraucher (Minus-Sensoren bleiben Negativbeitrag)
-    has_verbraucher = any(
-        isinstance(d, dict) and d.get("role") == "verbraucher" for d in role_details
-    )
-    verbrauch: float
-    if has_verbraucher and "verbraucher" in role_sums:
-        try:
-            verbrauch = float(role_sums["verbraucher"])
-        except (TypeError, ValueError):
-            verbrauch = 0.0
-    else:
-        verbrauch = _parse_kw_signed(flow.get("verbrauch_gesamt"))
-        if verbrauch == 0:
-            verbrauch = _parse_kw_signed(flow.get("haus") or flow.get("wohnhaus"))
-        if verbrauch == 0:
-            verbrauch = _enline_kw_from_files(
-                base_dir,
-                "wohnhaus",
-                ["wohnhaus_value.txt", "haus_value.txt"],
-            )
-        if verbrauch == 0:
-            for key in ("line_verbrauch", "line_last", "line_wohnhaus"):
-                try:
-                    verbrauch = max(verbrauch, float(point.get(key) or 0))
-                except (TypeError, ValueError):
-                    pass
-        if verbrauch == 0:
-            verbrauch = _parse_kw_signed(flow.get("haus") or flow.get("wohnhaus"))
-    point.setdefault("betrieb", round(verbrauch, 2))
-    if soc_val is not None:
-        point.setdefault("soc", round(soc_val, 1))
-    if battery_kw is not None:
-        point["battery_kw"] = round(float(battery_kw), 2)
+    verbrauch = role_sum_if_present(flow, "verbraucher")
+    if verbrauch is None:
+        verbrauch = finite_number(flow.get("verbrauch_gesamt"))
+    if verbrauch is None:
+        verbrauch = finite_number(flow.get("haus") or flow.get("wohnhaus"))
+    if verbrauch is not None:
+        point.setdefault("betrieb", round(verbrauch, 2))
+    soc_held = finite_number(soc_val if soc_val is not None else flow.get("battery_soc"))
+    if soc_held is not None:
+        point.setdefault("soc", round(soc_held, 1))
+    battery_held = finite_number(battery_kw if battery_kw is not None else flow.get("battery_power_kw"))
+    if battery_held is not None:
+        point["battery_kw"] = round(battery_held, 2)
 
     # Miner-Leistung für Steuerungsalgorithmus (Grundverbrauch = betrieb − miner_kw)
     try:

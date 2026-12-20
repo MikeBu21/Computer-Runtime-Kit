@@ -2582,8 +2582,13 @@
     }
 
     function fmtFlowKw(v) {
-      if (v === "NA") return "NA";
-      return (v && v !== "n/a") ? v + " kW" : "n/a";
+      if (v === null || v === undefined || v === "") return "n/a";
+      const text = String(v).trim();
+      const low = text.toLowerCase();
+      if (!text || low === "n/a" || low === "na" || low === "nan") return "n/a";
+      const number = Number(text);
+      if (!isFinite(number)) return "n/a";
+      return text + " kW";
     }
 
     function flowDeleteBtn(attrs) {
@@ -2632,7 +2637,7 @@
 
     function buildCustomNodeHtml(field, flowData) {
       const val = (flowData.custom_fields || {})[field.id];
-      const display = val ? (val.display || "n/a") : "n/a";
+      const display = fmtFlowKw(val ? (val.display || "n/a") : "n/a").replace(/ kW$/, "");
       const slot = field.slot != null ? field.slot : 3;
       const nodeId = "custom:" + field.id;
       return (
@@ -3187,7 +3192,7 @@
             const id = el.dataset.customId;
             const val = (data.custom_fields || {})[id];
             const display = val ? (val.display || "n/a") : "n/a";
-            el.innerText = display !== "n/a" ? display + " kW" : "n/a";
+            el.innerText = fmtFlowKw(display);
           });
           if (data.battery_soc !== undefined) {
             setBatteryDisplay({

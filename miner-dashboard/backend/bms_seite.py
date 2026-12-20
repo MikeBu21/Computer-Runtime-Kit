@@ -2922,9 +2922,9 @@ def _read_live_now() -> Dict[str, Any]:
     }
 
 
-# Wie lange ein fehlender Ladestand oder Netzwert aus der letzten guten Probe kommt.
-# Drei Schreibtakte. Eine leere Zwischenlesung löscht den Zukauf nicht.
-MEASUREMENT_HOLD_SEC = 18.0
+# Wie lange ein fehlender Messwert aus der letzten guten Probe kommt.
+# Eine leere Zwischenlesung löscht den Zukauf nicht.
+MEASUREMENT_HOLD_SEC = 60.0
 _last_good_live: Dict[str, Any] = {}
 
 
@@ -2947,13 +2947,13 @@ def _hold_missing_measurements(
     except (TypeError, ValueError):
         age = MEASUREMENT_HOLD_SEC + 1
     if previous and age <= MEASUREMENT_HOLD_SEC:
-        for key in ("soc_percent", "grid_kw", "battery_kw"):
+        for key in ("soc_percent", "grid_kw", "battery_kw", "pv_kw", "load_kw"):
             if merged.get(key) is None and previous.get(key) is not None:
                 merged[key] = previous[key]
                 merged["measurement_held"] = True
-    if any(sample.get(key) is not None for key in ("soc_percent", "grid_kw", "battery_kw")):
+    if any(sample.get(key) is not None for key in ("soc_percent", "grid_kw", "battery_kw", "pv_kw", "load_kw")):
         stored = dict(previous)
-        for key in ("soc_percent", "grid_kw", "battery_kw"):
+        for key in ("soc_percent", "grid_kw", "battery_kw", "pv_kw", "load_kw"):
             if sample.get(key) is not None:
                 stored[key] = sample[key]
         stored["sampled_at"] = clock

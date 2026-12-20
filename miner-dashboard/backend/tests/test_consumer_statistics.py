@@ -144,6 +144,11 @@ class ConsumerStatisticsTests(unittest.TestCase):
         self.assertNotIn("Wohnhaus", labels)
         self.assertAlmostEqual(stats["total"]["kw"], 2.0)
         self.assertAlmostEqual(sum(item["kw"] for item in stats["items"]), stats["total"]["kw"])
+        missing = dashboard_config._consumer_point_kw(
+            {"role_details": [{"point": "wohnhaus", "role": "verbraucher", "kw": None}]},
+            "wohnhaus",
+        )
+        self.assertIsNone(missing)
 
         enabled = [sl for sl in cfg["pie_consumption"] if sl.get("enabled")]
         sources = [sl["source"] for sl in enabled]

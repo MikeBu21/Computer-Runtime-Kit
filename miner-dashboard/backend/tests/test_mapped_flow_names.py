@@ -53,11 +53,14 @@ class MappedFlowNameTests(unittest.TestCase):
         self.assertNotIn("Beispiel", str(bound))
 
     def test_missing_names_stay_empty(self):
+        from miner_flow_data import clear_flow_hold
+
+        clear_flow_hold()
         sample = {"sensors": [{"name": "Daily Production", "value": 3, "source": "Solarman direkt"}]}
         with mock.patch("ha_entity_mapping.load_config", return_value=_opa_mapping()):
             bound = direct_flow_tile_binding(sample)
-        self.assertEqual(bound["grid"], "NA")
-        self.assertEqual(bound["pv"], "NA")
+        self.assertEqual(bound["grid"], "n/a")
+        self.assertEqual(bound["pv"], "n/a")
         self.assertEqual(bound["haus"], "n/a")
         discarded = {
             "fields": {

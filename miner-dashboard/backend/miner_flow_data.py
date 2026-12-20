@@ -13,7 +13,30 @@ gleiche Rollen werden intern summiert.
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_FLOW_HOLD_SEC = 60.0
+_FLOW_HOLD: Dict[str, Tuple[float, float]] = {}
+
+
+def clear_flow_hold() -> None:
+    _FLOW_HOLD.clear()
+
+
+def _hold_flow_channel(name: str, value: Optional[float], now: Optional[float] = None) -> Optional[float]:
+    """Letzten endlichen Kanalwert bis 60 s halten."""
+    from solarman_sensors import finite_number
+
+    clock = time.time() if now is None else float(now)
+    number = finite_number(value)
+    if number is not None:
+        _FLOW_HOLD[name] = (clock, number)
+        return number
+    saved = _FLOW_HOLD.get(name)
+    if saved is not None and clock - saved[0] <= _FLOW_HOLD_SEC:
+        return saved[1]
+    return None
 
 
 def _em_dir(base_dir: str) -> str:
@@ -442,9 +465,12 @@ _DIRECT_FLOW_SENSOR_NAMES = (
 
 def _format_direct_kw(value: Optional[float]) -> str:
     """kW für die vier Stromfluss-Kacheln, in derselben Genauigkeit wie die Direktlesung."""
-    if value is None:
+    from solarman_sensors import finite_number
+
+    number = finite_number(value)
+    if number is None:
         return "n/a"
-    rounded = round(float(value), 3)
+    rounded = round(number, 3)
     if rounded == 0:
         return "0"
     text = f"{rounded:.3f}".rstrip("0").rstrip(".")
@@ -454,12 +480,11 @@ def _format_direct_kw(value: Optional[float]) -> str:
 
 
 def _direct_sensor_number(row: Optional[Dict[str, Any]]) -> Optional[float]:
-    if not isinstance(row, dict) or row.get("value") in (None, ""):
+    from solarman_sensors import finite_number
+
+    if not isinstance(row, dict):
         return None
-    try:
-        return float(row["value"])
-    except (TypeError, ValueError):
-        return None
+    return finite_number(row.get("value"))
 
 
 def _mapped_field_direct_sensors(field_key: str) -> List[Dict[str, str]]:
@@ -508,11 +533,18 @@ def _mapped_wohnhaus_direct_sensors() -> List[Dict[str, str]]:
 
 def _ups_kw_from_sample(state_fn) -> Tuple[Optional[float], Optional[str], List[str]]:
     """Load UPS Power in kW. 0 und 0,001 kW bleiben Zahlen."""
+    from solarman_sensors import finite_number
+
     raw = state_fn("Load UPS Power")
-    if isinstance(raw, (int, float)):
-        return float(raw) / 1000.0, None, ["Load UPS Power"]
+    number = finite_number(raw)
+    if number is not None:
+        held = _hold_flow_channel("sensor:Load UPS Power", number / 1000.0)
+        return held, None, ["Load UPS Power"]
+    held = _hold_flow_channel("sensor:Load UPS Power", None)
+    if held is not None:
+        return held, None, ["Load UPS Power"]
     if raw == "NA":
-        return None, "NA", ["Load UPS Power"]
+        return None, "n/a", ["Load UPS Power"]
     return None, None, []
 
 
@@ -530,28 +562,40 @@ def _haus_from_direct_sample(
     if mapped:
         from flow_roles import sum_signed_sensor_values
 
+        from solarman_sensors import finite_number
+
         value_by_entity: Dict[str, Optional[float]] = {}
         ordered: List[Dict[str, str]] = []
         haus_sensors: List[str] = []
-        saw_na = False
+        missing = False
         for item in mapped:
             name = item["name"]
             haus_sensors.append(name)
             ordered.append({"entity_id": name, "sign": item.get("sign") or "+"})
             raw = state_fn(name)
-            if raw == "NA":
-                saw_na = True
-                continue
-            if not isinstance(raw, (int, float)):
+            number = finite_number(raw)
+            held = _hold_flow_channel(
+                "sensor:" + name,
+                None if number is None else number / 1000.0,
+            )
+            if held is None:
+                missing = True
                 continue
             # sum_signed arbeitet in kW wie compute_field_value
-            value_by_entity[name] = float(raw) / 1000.0
+            value_by_entity[name] = held
+        if missing:
+            held_total = _hold_flow_channel("haus", None)
+            if held_total is not None:
+                return held_total, None, haus_sensors
+            return None, "n/a", haus_sensors
         total = sum_signed_sensor_values(ordered, value_by_entity)
         if total is not None:
-            return float(total), None, haus_sensors
-        if saw_na:
-            return None, "NA", haus_sensors
-        return None, None, haus_sensors
+            held_total = _hold_flow_channel("haus", float(total))
+            return held_total, None, haus_sensors
+        held_total = _hold_flow_channel("haus", None)
+        if held_total is not None:
+            return held_total, None, haus_sensors
+        return None, "n/a", haus_sensors
 
     return _ups_kw_from_sample(state_fn)
 
@@ -587,7 +631,7 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
         row = by_name.get(name)
         if not isinstance(row, dict):
             return None
-        if row.get("value") == "NA":
+        if str(row.get("value") or "").strip().upper() in {"NA", "N/A"}:
             return "NA"
         return _direct_sensor_number(row)
 
@@ -597,19 +641,36 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
         if not mapped:
             return None, None, names
         from flow_roles import sum_signed_sensor_values
+        from solarman_sensors import finite_number
 
         ordered: List[Dict[str, str]] = []
         values: Dict[str, Optional[float]] = {}
+        missing = False
         for item in mapped:
             raw = _state(item["name"])
-            if raw == "NA" or not isinstance(raw, (int, float)):
-                return None, "NA", names
+            number = finite_number(raw)
+            held = _hold_flow_channel(
+                "sensor:" + item["name"],
+                None if number is None else (number if field_key == "battery_soc" else number / 1000.0),
+            )
             ordered.append({"entity_id": item["name"], "sign": item.get("sign") or "+"})
-            values[item["name"]] = float(raw) / 1000.0
+            if held is None:
+                missing = True
+                continue
+            values[item["name"]] = held
+        if missing:
+            held_total = _hold_flow_channel(field_key, None)
+            if held_total is not None:
+                return held_total, None, names
+            return None, "n/a", names
         total = sum_signed_sensor_values(ordered, values)
         if total is None:
-            return None, "NA", names
-        return float(total), None, names
+            held_total = _hold_flow_channel(field_key, None)
+            if held_total is not None:
+                return held_total, None, names
+            return None, "n/a", names
+        held_total = _hold_flow_channel(field_key, float(total))
+        return held_total, None, names
 
     pv_kw, pv_text, pv_sensors = _mapped_kw("pv")
     grid_kw, grid_text, grid_sensors = _mapped_kw("kelag")
@@ -622,10 +683,12 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
         soc_missing = True
     else:
         raw_soc = _state(soc_mapped[0]["name"])
-        if raw_soc == "NA" or not isinstance(raw_soc, (int, float)):
+        from solarman_sensors import finite_number
+
+        soc_now = finite_number(raw_soc)
+        soc = _hold_flow_channel("battery_soc", soc_now)
+        if soc is None:
             soc_missing = True
-        else:
-            soc = float(raw_soc)
     battery_kw, battery_text, battery_sensors = _mapped_kw("battery_power")
     if battery_kw is None or abs(battery_kw) < 0.0005:
         battery_mode = "idle"
@@ -660,12 +723,9 @@ def direct_flow_tile_binding(sample: Optional[Dict[str, Any]] = None) -> Optiona
 
 
 def _direct_kw_number(text: Any) -> Optional[float]:
-    if text in (None, "", "n/a"):
-        return None
-    try:
-        return float(str(text).replace(",", "."))
-    except (TypeError, ValueError):
-        return None
+    from solarman_sensors import finite_number
+
+    return finite_number(text)
 
 
 def direct_role_numbers(sample: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
@@ -790,21 +850,45 @@ def apply_direct_flow_tiles(flow: Dict[str, Any], sample: Optional[Dict[str, Any
     """Überschreibt nur die vier Kachelwerte. Rollensummen bleiben unberührt."""
     bound = direct_flow_tile_binding(sample)
     if not bound:
-        flow["pv"] = "n/a"
-        flow["grid"] = "n/a"
-        flow["haus"] = "n/a"
-        flow["battery_soc"] = None
-        flow["battery_mode"] = "idle"
-        flow["battery_display_kw"] = None
-        flow["battery_power_kw"] = None
+        held_pv = _hold_flow_channel("tile:pv", None)
+        held_grid = _hold_flow_channel("tile:grid", None)
+        held_haus = _hold_flow_channel("tile:haus", None)
+        held_bat = _hold_flow_channel("tile:battery", None)
+        held_soc = _hold_flow_channel("tile:soc", None)
+        flow["pv"] = _format_direct_kw(held_pv)
+        flow["grid"] = _format_direct_kw(held_grid)
+        flow["haus"] = _format_direct_kw(held_haus)
+        flow["battery_soc"] = None if held_soc is None else held_soc
+        flow["battery_power_kw"] = held_bat
+        if held_bat is None or abs(held_bat) < 0.0005:
+            flow["battery_mode"] = "idle"
+            flow["battery_display_kw"] = None if held_bat is None else 0.0
+        elif held_bat < 0:
+            flow["battery_mode"] = "discharging"
+            flow["battery_display_kw"] = round(held_bat, 3)
+        else:
+            flow["battery_mode"] = "charging"
+            flow["battery_display_kw"] = round(held_bat, 3)
         flow["node_source"] = None
         return flow
-    flow["pv"] = bound["pv"]
-    flow["grid"] = bound["grid"]
-    flow["haus"] = bound["haus"]
-    flow["battery_soc"] = bound["battery_soc"]
-    flow["battery_mode"] = bound["battery_mode"]
-    flow["battery_display_kw"] = bound["battery_display_kw"]
-    flow["battery_power_kw"] = bound["battery_power_kw"]
+    pv_kw = _hold_flow_channel("tile:pv", _direct_kw_number(bound.get("pv")))
+    grid_kw = _hold_flow_channel("tile:grid", _direct_kw_number(bound.get("grid")))
+    haus_kw = _hold_flow_channel("tile:haus", _direct_kw_number(bound.get("haus")))
+    bat_kw = _hold_flow_channel("tile:battery", bound.get("battery_power_kw"))
+    soc_kw = _hold_flow_channel("tile:soc", _direct_kw_number(bound.get("battery_soc")))
+    flow["pv"] = _format_direct_kw(pv_kw)
+    flow["grid"] = _format_direct_kw(grid_kw)
+    flow["haus"] = _format_direct_kw(haus_kw)
+    flow["battery_soc"] = None if soc_kw is None else soc_kw
+    flow["battery_power_kw"] = bat_kw
+    if bat_kw is None or abs(bat_kw) < 0.0005:
+        flow["battery_mode"] = "idle"
+        flow["battery_display_kw"] = None if bat_kw is None else 0.0
+    elif bat_kw < 0:
+        flow["battery_mode"] = "discharging"
+        flow["battery_display_kw"] = round(bat_kw, 3)
+    else:
+        flow["battery_mode"] = "charging"
+        flow["battery_display_kw"] = round(bat_kw, 3)
     flow["node_source"] = bound["source"]
     return flow

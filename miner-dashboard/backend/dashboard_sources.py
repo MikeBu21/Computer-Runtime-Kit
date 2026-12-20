@@ -330,8 +330,10 @@ def resolve_source_value(
         if pv is None and hydro is None:
             pv = _parse_kw(flow.get("pv"))
             hydro = _parse_kw(flow.get("hydro"))
-            if pv <= 0 and hydro <= 0:
+            if (pv is None or pv <= 0) and (hydro is None or hydro <= 0):
                 return None
+        if pv is None and hydro is None:
+            return None
         return round((pv or 0.0) + (hydro or 0.0), 3)
 
     if src == "computed.grid_bezug":
@@ -389,22 +391,27 @@ def resolve_custom_flow_values(
     dash_cfg: Dict[str, Any],
     snapshot: Optional[Dict[str, Any]],
 ) -> Dict[str, Dict[str, Any]]:
+    from miner_flow_data import _format_direct_kw, _hold_flow_channel
+    from solarman_sensors import finite_number
+
     out: Dict[str, Dict[str, Any]] = {}
     for field in dash_cfg.get("custom_flow_fields") or []:
         if not field.get("enabled"):
             continue
-        val = _custom_field_value(field, snapshot)
+        val = finite_number(_custom_field_value(field, snapshot))
+        held = _hold_flow_channel("custom:" + str(field.get("id") or ""), val)
+        display = _format_direct_kw(held)
         out[field["id"]] = {
             "id": field["id"],
             "name": field.get("name"),
             "icon": field.get("icon", "⚡"),
-            "value_kw": val,
-            "display": f"{val:.3f}" if val is not None else "n/a",
+            "value_kw": held,
+            "display": display,
         }
     return out
 
 
-def integration_kw_for_pie(source: str, flow: Dict[str, Any], battery_kw: Optional[float]) -> float:
+def integration_kw_for_pie(source: str, flow: Dict[str, Any], battery_kw: Optional[float]) -> Optional[float]:
     """kW-Wert für kWh-Akkumulation."""
     if source in ("flow.battery_soc", "field.battery_soc"):
         return 0.0
@@ -415,7 +422,7 @@ def integration_kw_for_pie(source: str, flow: Dict[str, Any], battery_kw: Option
         battery_soc=flow.get("battery_soc") if isinstance(flow.get("battery_soc"), (int, float)) else None,
     )
     if val is None:
-        return 0.0
+        return None
     # Netz/Kelag: Bezug und Einspeisung getrennt über computed.* — Feldwert kann negativ sein
     if source == "field.kelag":
         return abs(float(val))

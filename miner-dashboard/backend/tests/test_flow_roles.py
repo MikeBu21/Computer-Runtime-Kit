@@ -184,6 +184,46 @@ class MinerFlowRoleSumTests(unittest.TestCase):
         self.assertEqual(aligned["haus"], "1")
         self.assertEqual(miner_flow_data.role_sum_if_present(aligned, "verbraucher"), 1.4)
 
+    def test_format_direct_kw_rejects_nan(self):
+        self.assertEqual(miner_flow_data._format_direct_kw(float("nan")), "n/a")
+        self.assertEqual(miner_flow_data._format_direct_kw(float("inf")), "n/a")
+
+    def test_flow_tiles_hold_last_good_values(self):
+        miner_flow_data.clear_flow_hold()
+        sample = {
+            "sensors": [
+                {"name": "PV1 Power", "value": 400, "unit": "W"},
+                {"name": "PV2 Power", "value": 100, "unit": "W"},
+                {"name": "Total Grid Power", "value": 200, "unit": "W"},
+                {"name": "Battery SOC", "value": 50, "unit": "%"},
+                {"name": "Battery Power", "value": -300, "unit": "W"},
+                {"name": "Total Load Power", "value": 800, "unit": "W"},
+            ]
+        }
+        mapping = {
+            "fields": {
+                "pv": {
+                    "enabled": True,
+                    "sensors": [
+                        {"entity_id": "PV1 Power", "sign": "+"},
+                        {"entity_id": "PV2 Power", "sign": "+"},
+                    ],
+                },
+                "kelag": {"enabled": True, "sensors": [{"entity_id": "Total Grid Power", "sign": "+"}]},
+                "wohnhaus": {"enabled": True, "sensors": [{"entity_id": "Total Load Power", "sign": "+"}]},
+                "battery_soc": {"enabled": True, "sensors": [{"entity_id": "Battery SOC", "sign": "+"}]},
+                "battery_power": {"enabled": True, "sensors": [{"entity_id": "Battery Power", "sign": "+"}]},
+            }
+        }
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapping):
+            first = miner_flow_data.apply_direct_flow_tiles({}, sample)
+            missing = miner_flow_data.apply_direct_flow_tiles({}, {"sensors": []})
+        self.assertEqual(first["pv"], "0.5")
+        self.assertEqual(missing["pv"], "0.5")
+        self.assertEqual(missing["grid"], "0.2")
+        self.assertEqual(missing["haus"], "0.8")
+        miner_flow_data.clear_flow_hold()
+
 
 if __name__ == "__main__":
     unittest.main()

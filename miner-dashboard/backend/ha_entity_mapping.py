@@ -560,22 +560,19 @@ def _direct_sensor_raw(name: str) -> Optional[float]:
     if not needle:
         return None
     try:
-        from bms_handoff import direct_is_fresh, last_direct
+        from bms_handoff import last_direct
+        from solarman_sensors import SENSOR_HOLD_SEC, finite_number, readings_expired
     except Exception:
         return None
     sample = last_direct()
-    if not isinstance(sample, dict) or not direct_is_fresh(sample):
+    if not isinstance(sample, dict) or not sample:
+        return None
+    if readings_expired(sample.get("sampled_at"), limit=SENSOR_HOLD_SEC):
         return None
     for row in sample.get("sensors") or []:
         if not isinstance(row, dict) or str(row.get("name") or "") != needle:
             continue
-        value = row.get("value")
-        if value in (None, "", "NA"):
-            return None
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
+        return finite_number(row.get("value"))
     return None
 
 
@@ -639,8 +636,9 @@ def compute_field_value(
             entity_id, value_type=value_type, snapshot=snapshot, ha_parser=parser
         )
         ordered.append({"entity_id": entity_id, "sign": sensor.get("sign") or "+"})
-        if val is not None:
-            value_by_entity[entity_id] = float(val)
+        if val is None:
+            return None
+        value_by_entity[entity_id] = float(val)
 
     total = sum_signed_sensor_values(ordered, value_by_entity)
     if total is None:

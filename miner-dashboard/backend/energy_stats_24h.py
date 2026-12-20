@@ -85,32 +85,35 @@ _LEGACY_CON_MAP = {
 }
 
 
-def _parse_kw(raw: Any) -> float:
-    if raw is None or raw == "" or raw == "n/a":
-        return 0.0
-    try:
-        return max(0.0, float(str(raw).replace(",", ".").strip()))
-    except ValueError:
-        return 0.0
+def _parse_kw(raw: Any) -> Optional[float]:
+    from solarman_sensors import finite_number
+
+    number = finite_number(raw)
+    if number is None:
+        return None
+    return max(0.0, number)
 
 
-def _parse_kw_signed(raw: Any) -> float:
-    if raw is None or raw == "" or raw == "n/a":
-        return 0.0
-    try:
-        return float(str(raw).replace(",", ".").strip())
-    except ValueError:
-        return 0.0
+def _parse_kw_signed(raw: Any) -> Optional[float]:
+    from solarman_sensors import finite_number
+
+    return finite_number(raw)
 
 
 def _grid_bezug_kw(raw: Any) -> float:
     """Netzbezug (positiver Netz-/Kelag-Wert)."""
-    return max(0.0, _parse_kw_signed(raw))
+    signed = _parse_kw_signed(raw)
+    if signed is None:
+        return None
+    return max(0.0, signed)
 
 
 def _grid_verkauf_kw(raw: Any) -> float:
     """Einspeisung ins Netz (negativer Netz-Wert als positive kW)."""
-    return max(0.0, -_parse_kw_signed(raw))
+    signed = _parse_kw_signed(raw)
+    if signed is None:
+        return None
+    return max(0.0, -signed)
 
 
 def _generation_defaults() -> Dict[str, float]:
@@ -221,8 +224,13 @@ def _integrate_timeseries_kw(samples: list, key: str) -> float:
         if dm <= 0:
             continue
         dt_h = dm / 60.0
-        v0 = float(samples[i - 1].get(key) or 0)
-        v1 = float(samples[i].get(key) or 0)
+        if samples[i - 1].get(key) is None or samples[i].get(key) is None:
+            continue
+        try:
+            v0 = float(samples[i - 1].get(key))
+            v1 = float(samples[i].get(key))
+        except (TypeError, ValueError):
+            continue
         total += (v0 + v1) / 2.0 * dt_h
     return round(total, 4)
 
@@ -249,8 +257,11 @@ def _maybe_backfill_from_timeseries(
     erzeug_kwh = _integrate_timeseries_kw(samples, "erzeugung")
     pv_kw = _parse_kw(flow.get("pv"))
     hydro_kw = _parse_kw(flow.get("hydro"))
-    denom = pv_kw + hydro_kw
-    pv_frac = (pv_kw / denom) if denom > 0.5 else 0.88
+    if pv_kw is None and hydro_kw is None:
+        pv_frac = 0.88
+    else:
+        denom = (pv_kw or 0.0) + (hydro_kw or 0.0)
+        pv_frac = ((pv_kw or 0.0) / denom) if denom > 0.5 else 0.88
 
     gen = state["generation_kwh"]
     cur_erzeug = float(gen.get("pv", 0)) + float(gen.get("hydro", 0))
@@ -353,6 +364,8 @@ def accumulate_from_flow(base_dir: str) -> Dict[str, Any]:
 
             for sl in enabled_pie_slices(dash_cfg, "generation"):
                 kw = integration_kw_for_pie(sl.get("source", ""), flow, battery_kw)
+                if kw is None:
+                    continue
                 sid = sl["id"]
                 chart_kwh[sid] = round(float(chart_kwh.get(sid, 0.0)) + kw * hours, 4)
                 legacy = _LEGACY_GEN_MAP.get(sid)
@@ -361,6 +374,8 @@ def accumulate_from_flow(base_dir: str) -> Dict[str, Any]:
 
             for sl in enabled_pie_slices(dash_cfg, "consumption"):
                 kw = integration_kw_for_pie(sl.get("source", ""), flow, battery_kw)
+                if kw is None:
+                    continue
                 sid = sl["id"]
                 chart_kwh[sid] = round(float(chart_kwh.get(sid, 0.0)) + kw * hours, 4)
                 legacy = _LEGACY_CON_MAP.get(sid)
@@ -368,30 +383,41 @@ def accumulate_from_flow(base_dir: str) -> Dict[str, Any]:
                     con[legacy] = round(float(con.get(legacy, 0.0)) + kw * hours, 4)
 
             if not enabled_pie_slices(dash_cfg, "generation"):
-                gen["pv"] = round(gen.get("pv", 0.0) + _parse_kw(flow.get("pv")) * hours, 4)
-                gen["hydro"] = round(gen.get("hydro", 0.0) + _parse_kw(flow.get("hydro")) * hours, 4)
-                gen["ladung"] = round(
-                    gen.get("ladung", 0.0) + _battery_ladung_kw(battery_kw) * hours, 4
-                )
-                gen["entladung"] = round(
-                    gen.get("entladung", 0.0) + _battery_entladung_kw(battery_kw) * hours, 4
-                )
+                pv_now = _parse_kw(flow.get("pv"))
+                hydro_now = _parse_kw(flow.get("hydro"))
+                if pv_now is not None:
+                    gen["pv"] = round(gen.get("pv", 0.0) + pv_now * hours, 4)
+                if hydro_now is not None:
+                    gen["hydro"] = round(gen.get("hydro", 0.0) + hydro_now * hours, 4)
+                if battery_kw is not None:
+                    gen["ladung"] = round(
+                        gen.get("ladung", 0.0) + _battery_ladung_kw(battery_kw) * hours, 4
+                    )
+                    gen["entladung"] = round(
+                        gen.get("entladung", 0.0) + _battery_entladung_kw(battery_kw) * hours, 4
+                    )
 
             if not enabled_pie_slices(dash_cfg, "consumption"):
                 grid_raw = flow.get("grid")
                 betrieb_kw = _parse_kw(flow.get("betrieb_anzeige"))
-                con["betrieb"] = round(con.get("betrieb", 0.0) + betrieb_kw * hours, 4)
-                con["haus"] = round(con.get("haus", 0.0) + _parse_kw(flow.get("haus")) * hours, 4)
-                con["netz"] = round(con.get("netz", 0.0) + _grid_bezug_kw(grid_raw) * hours, 4)
-                con["verkauf"] = round(
-                    con.get("verkauf", 0.0) + _grid_verkauf_kw(grid_raw) * hours, 4
-                )
+                haus_kw = _parse_kw(flow.get("haus"))
+                bezug_kw = _grid_bezug_kw(grid_raw)
+                verkauf_kw = _grid_verkauf_kw(grid_raw)
+                if betrieb_kw is not None:
+                    con["betrieb"] = round(con.get("betrieb", 0.0) + betrieb_kw * hours, 4)
+                if haus_kw is not None:
+                    con["haus"] = round(con.get("haus", 0.0) + haus_kw * hours, 4)
+                if bezug_kw is not None:
+                    con["netz"] = round(con.get("netz", 0.0) + bezug_kw * hours, 4)
+                if verkauf_kw is not None:
+                    con["verkauf"] = round(con.get("verkauf", 0.0) + verkauf_kw * hours, 4)
 
             verbrauch_kw = _parse_kw(flow.get("verbrauch_gesamt"))
-            state["verbrauch_gesamt_kwh"] = round(
-                float(state.get("verbrauch_gesamt_kwh", 0.0)) + verbrauch_kw * hours,
-                4,
-            )
+            if verbrauch_kw is not None:
+                state["verbrauch_gesamt_kwh"] = round(
+                    float(state.get("verbrauch_gesamt_kwh", 0.0)) + verbrauch_kw * hours,
+                    4,
+                )
 
         state["date"] = today
         state["bootstrapped"] = True
@@ -455,7 +481,7 @@ def _live_slice_kwh_estimate(base_dir: str, source: str) -> float:
         except Exception:
             pass
         kw = integration_kw_for_pie(source, flow, battery_kw)
-        if kw <= 0:
+        if kw is None or kw <= 0:
             return 0.0
         now = datetime.now()
         hours = (now.hour * 60 + now.minute + now.second / 60.0) / 60.0

@@ -478,19 +478,26 @@ class FeedHoldTests(unittest.TestCase):
         self.assertIn("Zukauf gehalten", result["write_text"])
 
     def test_empty_reading_keeps_the_last_good_measurement(self):
-        bms_seite._last_good_live = {"soc_percent": 41.0, "grid_kw": 0.03, "sampled_at": 1000.0}
+        bms_seite._last_good_live = {
+            "soc_percent": 41.0,
+            "grid_kw": 0.03,
+            "pv_kw": 0.4,
+            "sampled_at": 1000.0,
+        }
         held = bms_seite._hold_missing_measurements(
-            {"soc_percent": None, "grid_kw": None, "battery_kw": None},
-            now=1010.0,
+            {"soc_percent": None, "grid_kw": None, "battery_kw": None, "pv_kw": None},
+            now=1030.0,
         )
         self.assertEqual(held["soc_percent"], 41.0)
         self.assertEqual(held["grid_kw"], 0.03)
+        self.assertEqual(held["pv_kw"], 0.4)
         self.assertTrue(held["measurement_held"])
         expired = bms_seite._hold_missing_measurements(
-            {"soc_percent": None, "grid_kw": None},
+            {"soc_percent": None, "grid_kw": None, "pv_kw": None},
             now=1000.0 + bms_seite.MEASUREMENT_HOLD_SEC + 1,
         )
         self.assertIsNone(expired["soc_percent"])
+        self.assertIsNone(expired.get("pv_kw"))
         bms_seite._last_good_live = {}
 
     def test_off_target_export_forgets_a_stale_confirm(self):

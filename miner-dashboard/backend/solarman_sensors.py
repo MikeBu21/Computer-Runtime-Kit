@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import math
 import time
 
 import yaml
@@ -262,12 +263,33 @@ def clear_sensor_hold() -> None:
     _HOLD.clear()
 
 
-def _is_reading(value: Any) -> bool:
+def finite_number(value: Any) -> Optional[float]:
+    """Endliche Zahl oder None. NaN, Inf, NA und leere Texte sind keine Messung."""
     if isinstance(value, bool) or value is None:
-        return False
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.upper() in {"NA", "N/A", "NAN", "NONE", "NULL"}:
+            return None
+        try:
+            value = float(text.replace(",", "."))
+        except ValueError:
+            return None
     if isinstance(value, (int, float)):
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        return number
+    return None
+
+
+def _is_reading(value: Any) -> bool:
+    if finite_number(value) is not None:
         return True
-    return isinstance(value, str) and bool(value.strip()) and value.strip().upper() != "NA"
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return bool(text) and text.upper() not in {"NA", "N/A", "NAN", "NONE", "NULL"}
 
 
 def hold_sensor_rows(
@@ -290,17 +312,26 @@ def hold_sensor_rows(
         item = dict(row)
         name = str(item.get("name") or "")
         value = item.get("value")
-        if name and _is_reading(value):
+        number = finite_number(value)
+        if name and number is not None:
+            _HOLD[name] = (clock, number)
+            item["value"] = number
+            kept.append(item)
+            continue
+        if name and _is_reading(value) and number is None and not isinstance(value, (int, float)):
             _HOLD[name] = (clock, value)
             kept.append(item)
             continue
         saved = _HOLD.get(name) if name else None
-        if saved is not None and isinstance(saved[1], (int, float)) and fresh:
-            item["value"] = saved[1]
+        saved_number = finite_number(saved[1]) if saved is not None else None
+        if saved is not None and saved_number is not None and fresh:
+            item["value"] = saved_number
         elif saved is not None and clock - saved[0] <= SENSOR_HOLD_SEC:
-            item["value"] = saved[1]
+            item["value"] = saved_number if saved_number is not None else saved[1]
         elif saved is not None:
             item["value"] = "NA"
+        elif value is not None and number is None and isinstance(value, (int, float)):
+            item["value"] = None
         kept.append(item)
     return kept
 

@@ -342,25 +342,64 @@ class SensorDecodeTests(unittest.TestCase):
             fresh=True,
         )
         self.assertEqual(still_small[0]["value"], 1)
+        nan_rows = hold_sensor_rows(
+            [{"name": "Total Grid Power", "value": float("nan"), "unit": "W"}],
+            now=1060.0,
+        )
+        self.assertEqual(nan_rows[0]["value"], 700)
         clear_sensor_hold()
 
-        from miner_flow_data import direct_flow_tile_binding
+        from miner_flow_data import clear_flow_hold, direct_flow_tile_binding
 
-        bound = direct_flow_tile_binding(
-            {
-                "sensors": [
-                    {"name": "PV1 Power", "value": "NA", "unit": "W"},
-                    {"name": "PV2 Power", "value": 10, "unit": "W"},
-                    {"name": "Microinverter Power", "value": "NA", "unit": "W"},
-                    {"name": "Total Grid Power", "value": "NA", "unit": "W"},
-                    {"name": "Battery SOC", "value": 50, "unit": "%"},
-                    {"name": "Battery Power", "value": 0, "unit": "W"},
-                    {"name": "Total Load Power", "value": 100, "unit": "W"},
-                ]
+        mapping = {
+            "fields": {
+                "pv": {
+                    "enabled": True,
+                    "sensors": [
+                        {"entity_id": "PV1 Power", "sign": "+"},
+                        {"entity_id": "PV2 Power", "sign": "+"},
+                    ],
+                },
+                "kelag": {
+                    "enabled": True,
+                    "sensors": [{"entity_id": "Total Grid Power", "sign": "+"}],
+                },
             }
-        )
-        self.assertEqual(bound["pv"], "NA")
-        self.assertEqual(bound["grid"], "NA")
+        }
+        clear_flow_hold()
+        with mock.patch("ha_entity_mapping.load_config", return_value=mapping):
+            first = direct_flow_tile_binding(
+                {
+                    "sensors": [
+                        {"name": "PV1 Power", "value": 95, "unit": "W"},
+                        {"name": "PV2 Power", "value": 10, "unit": "W"},
+                        {"name": "Total Grid Power", "value": 700, "unit": "W"},
+                        {"name": "Battery SOC", "value": 50, "unit": "%"},
+                        {"name": "Battery Power", "value": 0, "unit": "W"},
+                        {"name": "Total Load Power", "value": 100, "unit": "W"},
+                    ]
+                }
+            )
+            bound = direct_flow_tile_binding(
+                {
+                    "sensors": [
+                        {"name": "PV1 Power", "value": "NA", "unit": "W"},
+                        {"name": "PV2 Power", "value": 10, "unit": "W"},
+                        {"name": "Microinverter Power", "value": "NA", "unit": "W"},
+                        {"name": "Total Grid Power", "value": "NA", "unit": "W"},
+                        {"name": "Battery SOC", "value": 50, "unit": "%"},
+                        {"name": "Battery Power", "value": 0, "unit": "W"},
+                        {"name": "Total Load Power", "value": 100, "unit": "W"},
+                    ]
+                }
+            )
+        self.assertEqual(first["pv"], "0.105")
+        self.assertEqual(bound["pv"], "0.105")
+        self.assertEqual(bound["grid"], "0.7")
+        clear_flow_hold()
+        from solarman_sensors import clear_sensor_hold
+
+        clear_sensor_hold()
 
 
 if __name__ == "__main__":

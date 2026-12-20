@@ -11,12 +11,9 @@ from control_algorithm.config import BACKEND_DIR
 
 
 def _parse_float(raw: Any) -> Optional[float]:
-    if raw is None or raw == "" or raw == "n/a":
-        return None
-    try:
-        return float(str(raw).replace(",", ".").strip())
-    except ValueError:
-        return None
+    from solarman_sensors import finite_number
+
+    return finite_number(raw)
 
 
 def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
@@ -67,7 +64,9 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
             from miner_flow_data import direct_role_numbers
 
             sample = last_direct()
-            if direct_is_fresh(sample):
+            from solarman_sensors import readings_expired
+
+            if sample and not readings_expired(sample.get("sampled_at")):
                 direct_numbers = direct_role_numbers(sample)
         except Exception:
             direct_numbers = None
@@ -139,23 +138,20 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
             return _apply_watchdog(snapshot, ha_usable)
 
         measurements_usable = ha_usable
-        if pv_raw is None:
-            pv_raw = 0.0
-        if hydro_raw is None:
-            hydro_raw = 0.0
-        if grid_raw is None:
-            grid_raw = 0.0
 
         erzeugung_kw = _parse_float(role_sums.get("erzeugung"))
-        if erzeugung_kw is None:
+        if erzeugung_kw is None and pv_raw is not None and hydro_raw is not None:
             erzeugung_kw = pv_raw + hydro_raw
 
         # Zusatz-Produzenten (Rolle Erzeugung) in pv_kw falten, damit bestehende
         # pv_kw-/pv+hydro-Pfade die Rollensumme sehen, ohne Hydro-Forecast zu brechen.
-        hydro_in_erz = hydro_raw if roles.get("wasserkraft", "erzeugung") == "erzeugung" else 0.0
-        pv_in_erz = pv_raw if roles.get("pv", "erzeugung") == "erzeugung" else 0.0
-        extra_erz = float(erzeugung_kw) - pv_in_erz - hydro_in_erz
-        pv_kw = pv_in_erz + max(0.0, extra_erz)
+        hydro_in_erz = hydro_raw if roles.get("wasserkraft", "erzeugung") == "erzeugung" else None
+        pv_in_erz = pv_raw if roles.get("pv", "erzeugung") == "erzeugung" else None
+        if erzeugung_kw is None or pv_in_erz is None:
+            pv_kw = pv_in_erz
+        else:
+            extra_erz = float(erzeugung_kw) - pv_in_erz - (hydro_in_erz or 0.0)
+            pv_kw = pv_in_erz + max(0.0, extra_erz)
         hydro_kw = hydro_in_erz
 
         grid_kw = _parse_float(role_sums.get("netz"))
@@ -183,7 +179,13 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
                 direct = last_direct()
             except Exception:
                 direct = {}
-            if direct_is_fresh(direct):
+            try:
+                from solarman_sensors import readings_expired
+
+                held = bool(direct) and not readings_expired(direct.get("sampled_at"))
+            except Exception:
+                held = direct_is_fresh(direct)
+            if held:
                 soc = direct.get("soc_percent")
                 pv_known = direct.get("pv_kw")
                 grid_known = direct.get("grid_kw")
@@ -197,17 +199,20 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
             else:
                 pv_kw = pv_known
                 grid_kw = grid_known
+                measurements_usable = False
+        if soc is None or pv_kw is None or grid_kw is None:
+            measurements_usable = False
         snapshot = {
             "measurements_usable": measurements_usable,
             "soc_percent": soc,
-            "pv_kw": pv_kw if pv_kw is not None else (0.0 if measurements_usable else None),
-            "grid_kw": grid_kw if grid_kw is not None else (0.0 if measurements_usable else None),
-            "verbrauch_kw": verbrauch if verbrauch is not None else (0.0 if measurements_usable else None),
-            "battery_power_kw": battery_power if battery_power is not None else (0.0 if measurements_usable else None),
-            "house_kw": house_kw if house_kw is not None else (0.0 if measurements_usable else None),
-            "wohnhaus_kw": house_kw if house_kw is not None else (0.0 if measurements_usable else None),
-            "hydro_kw": hydro_kw if hydro_kw is not None else (0.0 if measurements_usable else None),
-            "erzeugung_kw": float(erzeugung_kw or 0.0) if measurements_usable else erzeugung_kw,
+            "pv_kw": pv_kw,
+            "grid_kw": grid_kw,
+            "verbrauch_kw": verbrauch,
+            "battery_power_kw": battery_power,
+            "house_kw": house_kw,
+            "wohnhaus_kw": house_kw,
+            "hydro_kw": hydro_kw,
+            "erzeugung_kw": erzeugung_kw,
             "role_sums": role_sums,
             "miner_status": _combined_device_status(),
             "aktueller_verbrauch_kw": flow.get("verbrauch_gesamt")

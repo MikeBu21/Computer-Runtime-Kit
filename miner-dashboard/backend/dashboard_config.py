@@ -400,33 +400,23 @@ def consumer_points(cfg: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
     return points
 
 
-def _consumer_point_kw(flow: Dict[str, Any], point: str) -> float:
+def _consumer_point_kw(flow: Dict[str, Any], point: str) -> Optional[float]:
+    from solarman_sensors import finite_number
+
     details = flow.get("role_details") if isinstance(flow.get("role_details"), list) else []
     for item in details:
         if not isinstance(item, dict):
             continue
         if item.get("point") == point and item.get("role") == "verbraucher":
-            try:
-                return float(item.get("kw") or 0.0)
-            except (TypeError, ValueError):
-                return 0.0
+            return finite_number(item.get("kw"))
     if point.startswith("custom:"):
         fid = point.split(":", 1)[1]
         custom = flow.get("custom_fields") if isinstance(flow.get("custom_fields"), dict) else {}
         entry = custom.get(fid) if isinstance(custom.get(fid), dict) else {}
-        try:
-            val = entry.get("value_kw")
-            return float(val) if val is not None else 0.0
-        except (TypeError, ValueError):
-            return 0.0
+        return finite_number(entry.get("value_kw"))
     if point == "wohnhaus":
-        raw = flow.get("haus")
-        if raw not in (None, "", "n/a"):
-            try:
-                return float(str(raw).replace(",", "."))
-            except (TypeError, ValueError):
-                return 0.0
-    return 0.0
+        return finite_number(flow.get("haus"))
+    return None
 
 
 def build_consumer_statistics(
@@ -435,16 +425,20 @@ def build_consumer_statistics(
     """Verbrauch gesamt plus jedes Verbraucherfeld. Die Einzelwerte ergeben die Summe."""
     flow = flow or {}
     items: List[Dict[str, Any]] = []
+    present: List[float] = []
     for point in consumer_points(cfg):
+        kw = _consumer_point_kw(flow, point["point"])
         items.append(
             {
                 "point": point["point"],
                 "label": point["label"],
                 "source": point["source"],
-                "kw": round(_consumer_point_kw(flow, point["point"]), 3),
+                "kw": None if kw is None else round(kw, 3),
             }
         )
-    total_kw = round(sum(float(item["kw"]) for item in items), 3)
+        if kw is not None:
+            present.append(kw)
+    total_kw = round(sum(present), 3) if present else None
     return {
         "total": {
             "label": "Verbrauch gesamt",
