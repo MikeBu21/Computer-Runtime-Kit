@@ -3644,6 +3644,47 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         self.assertEqual(values[0x0082], 0)
         self.assertEqual(values[0x00B2] & (1 << bms_seite.GRID_PEAK_ENABLE_BIT), 0)
 
+    def test_grid_above_target_keeps_discharge_without_grid_charge_bit(self):
+        """SoC 93, Soll 0,46 kW, Netz 6,8 kW: Entladen bleibt möglich, kein Netz-Laden."""
+        settings = self._settings()
+        settings["target_grid_kw"] = 0.46
+        settings["program_soc"] = [15] * 6
+        live = {
+            "soc_percent": 93.0,
+            "grid_kw": 6.8,
+            "battery_kw": 0.014,
+            "load_kw": 6.8,
+        }
+        written, _result = self._run_write(settings, live, 0x2AEA)
+        values = dict(written)
+        self.assertEqual(values[0x00A6], 15)
+        self.assertEqual(values[0x00AB], 15)
+        self.assertEqual(values[0x00AC], 0)
+        self.assertEqual(values[0x00B1], 0)
+        self.assertEqual(values[0x0082], 0)
+        self.assertNotIn(0x007F, values)
+        self.assertGreater(values[0x006D], 0)
+        self.assertIsNotNone(bms_seite._tou_throttle_w)
+
+    def test_collapsed_grid_under_target_still_enables_grid_charge(self):
+        """Gegenprobe: Netz unter dem Soll und collapsed. Grid/100 und Netz-Laden bleiben."""
+        settings = self._settings()
+        settings["target_grid_kw"] = 0.46
+        settings["program_soc"] = [15] * 6
+        live = {
+            "soc_percent": 93.0,
+            "grid_kw": 0.0,
+            "battery_kw": -0.2,
+            "load_kw": 0.4,
+        }
+        self.assertTrue(bms_seite._grid_collapsed_under_target(460, live))
+        written, _result = self._run_write(settings, live, 0x2AEA)
+        values = dict(written)
+        self.assertEqual(values[0x00A6], 100)
+        self.assertEqual(values[0x00AC], 1)
+        self.assertEqual(values[0x0082], 1)
+        self.assertGreater(values[0x007F], 93)
+
 
 class GridPurchaseSurvivesTests(unittest.TestCase):
     """Zukauf: über dem Fenster schreiben, im Fenster halten, am Sockel mit Linearzukauf voll zukaufen."""

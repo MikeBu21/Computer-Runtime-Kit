@@ -3838,9 +3838,46 @@
       });
     }
 
+    function flowNameFieldActive() {
+      const el = document.activeElement;
+      return !!(el && el.classList && (el.classList.contains("flow-builtin-name") || el.classList.contains("flow-custom-name")));
+    }
+
+    function captureFlowNameInputs() {
+      if (!flowConfigDraft) return;
+      document.querySelectorAll(".flow-custom-name").forEach((input) => {
+        const key = input.dataset.field;
+        if (!key) return;
+        if (!flowConfigDraft.customMeta) flowConfigDraft.customMeta = {};
+        if (!flowConfigDraft.customMeta[key]) flowConfigDraft.customMeta[key] = {};
+        flowConfigDraft.customMeta[key].name = input.value;
+      });
+      document.querySelectorAll(".flow-builtin-name").forEach((input) => {
+        const key = input.dataset.field;
+        if (!key) return;
+        if (!flowConfigDraft.builtinMeta) flowConfigDraft.builtinMeta = {};
+        if (!flowConfigDraft.builtinMeta[key]) flowConfigDraft.builtinMeta[key] = {};
+        flowConfigDraft.builtinMeta[key].name = input.value;
+      });
+    }
+
+    function refreshFlowConfigSensorLists() {
+      const container = document.getElementById("flow_config_sections");
+      if (!container || !flowConfigDraft) return;
+      flowConfigFieldKeys.forEach((fieldKey) => {
+        const section = container.querySelector('.flow-config-section[data-field-key="' + fieldKey + '"]');
+        if (section) renderFlowSensorRows(section, fieldKey);
+      });
+    }
+
     function renderFlowConfigSections() {
       const container = document.getElementById("flow_config_sections");
       if (!container || !flowConfigDraft) return;
+      if (container.children.length && flowNameFieldActive()) {
+        refreshFlowConfigLive();
+        return;
+      }
+      captureFlowNameInputs();
       container.innerHTML = "";
       flowConfigFieldKeys.forEach(fieldKey => {
         const meta = FLOW_FIELD_META[fieldKey] || { label: fieldKey, hint: "", addBtn: "Sensor hinzufügen", unit: "kW" };
@@ -4031,13 +4068,19 @@
             if (loadGen !== flowConfigLoadGen) return;
             flowConfigEntities = d.entities || [];
             refreshFlowConfigLive();
-            if (flowConfigDraft) renderFlowConfigSections();
+            if (flowConfigDraft && !flowNameFieldActive()) refreshFlowConfigSensorLists();
           })
           .catch(() => {});
       }
 
       function renderLoadedConfig() {
         if (loadGen !== flowConfigLoadGen || !mappingReady || !dashReady) return;
+        if (flowConfigDraft && flowNameFieldActive()) {
+          refreshFlowConfigLive();
+          return;
+        }
+        if (flowConfigDraft) captureFlowNameInputs();
+        const previousDraft = flowConfigDraft;
         flowConfigDashCfg = (dashData && dashData.config) || {};
         const cfg = (mappingData && mappingData.config) || {};
         const savedRoles = flowConfigDashCfg.flow_point_roles || {};
@@ -4056,9 +4099,10 @@
               })),
               role: entry.role || "verbraucher",
             };
+            const keptCustom = previousDraft && previousDraft.customMeta && previousDraft.customMeta[key];
             flowConfigDraft.customMeta[key] = {
               id: id,
-              name: entry.name || id,
+              name: (keptCustom && keptCustom.name != null) ? keptCustom.name : (entry.name || id),
               icon: entry.icon || "⚡",
             };
             return;
@@ -4089,9 +4133,10 @@
             const pointDef = FLOW_BUILTIN.find((b) => b.key === pointKey);
             const fallback = (pointDef && pointDef.label) || (FLOW_FIELD_META[key] || {}).label || key;
             const stored = (flowConfigDashCfg.flow_builtin_labels || {})[pointKey];
+            const keptBuiltin = previousDraft && previousDraft.builtinMeta && previousDraft.builtinMeta[key];
             flowConfigDraft.builtinMeta[key] = {
               point: pointKey,
-              name: String(stored || "").trim() || fallback,
+              name: (keptBuiltin && keptBuiltin.name != null) ? keptBuiltin.name : (String(stored || "").trim() || fallback),
             };
           }
         });
@@ -4161,6 +4206,7 @@
     function saveFlowConfig() {
       const statusEl = document.getElementById("flow_config_status");
       if (!flowConfigDraft) return;
+      captureFlowNameInputs();
       const haKeys = flowConfigFieldKeys.filter(k => !k.startsWith("custom:"));
       const customKeys = flowConfigFieldKeys.filter(k => k.startsWith("custom:"));
 
@@ -4252,11 +4298,20 @@
             statusEl.textContent = "Gespeichert — Werte werden aktualisiert.";
             statusEl.className = "flow-config-status ok";
           }
-          loadCustomFlowMeta();
+          if (dashRes && dashRes.config) {
+            window._dashCustomMeta = dashRes.config.custom_flow_fields || [];
+            window._flowHiddenBuiltins = dashRes.config.flow_hidden_builtins || [];
+            window._flowBuiltinSlots = dashRes.config.flow_builtin_slots || {};
+            window._flowBuiltinLabels = dashRes.config.flow_builtin_labels || {};
+            renderFlowGrid(window._lastFlowData);
+          }
           updateFlowValues();
           if (typeof updateEnergyLineChart === "function") updateEnergyLineChart();
           if (typeof updateEnergyStats24h === "function") updateEnergyStats24h();
-          setTimeout(closeFlowConfigModal, 900);
+          setTimeout(() => {
+            closeFlowConfigModal();
+            loadCustomFlowMeta();
+          }, 900);
         })
         .catch(err => {
           if (statusEl) {

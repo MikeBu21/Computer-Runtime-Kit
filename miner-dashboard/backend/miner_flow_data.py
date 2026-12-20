@@ -691,34 +691,37 @@ def direct_role_numbers(sample: Optional[Dict[str, Any]] = None) -> Optional[Dic
     }
 
 
+def role_sum_if_present(flow: Optional[Dict[str, Any]], role: str) -> Optional[float]:
+    """Rollensumme nur, wenn mindestens ein Feld dieser Rolle einen Wert hat."""
+    if not isinstance(flow, dict):
+        return None
+    details = flow.get("role_details") if isinstance(flow.get("role_details"), list) else []
+    seen = False
+    for item in details:
+        if not isinstance(item, dict) or item.get("role") != role or item.get("kw") is None:
+            continue
+        seen = True
+        break
+    if not seen:
+        return None
+    sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else {}
+    try:
+        return round(float(sums.get(role)), 3)
+    except (TypeError, ValueError):
+        return None
+
+
 def apply_direct_role_alignment(
     flow: Dict[str, Any], sample: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
-    """Setzt die vier Rollensummen auf die Kachelwerte der direkten Lesung.
+    """Gleicht die vier Kachelwerte an und summiert danach jede Rolle aus allen Feldern.
 
+    Zusätzliche Stromfluss-Felder derselben Rolle bleiben in der Summe.
     Fehlende Einzelwerte bleiben aus. Sie werden nicht als 0 eingesetzt.
     """
     numbers = direct_role_numbers(sample)
     if not numbers:
         return flow
-    sums = flow.get("role_sums")
-    if not isinstance(sums, dict):
-        from flow_roles import empty_role_sums
-
-        sums = empty_role_sums()
-    else:
-        sums = dict(sums)
-    role_values = (
-        ("erzeugung", numbers.get("generation_kw")),
-        ("netz", numbers.get("grid_kw")),
-        ("verbraucher", numbers.get("house_kw")),
-        ("speicher", numbers.get("battery_kw")),
-    )
-    for role, value in role_values:
-        if value is None:
-            continue
-        sums[role] = round(float(value), 3)
-    flow["role_sums"] = sums
 
     point_values = {
         "pv": numbers.get("pv_kw"),
@@ -756,12 +759,22 @@ def apply_direct_role_alignment(
         updated.append({"point": point, "role": defaults[point], "kw": round(float(value), 3)})
     flow["role_details"] = updated
 
+    from flow_roles import add_to_role_sum, empty_role_sums
+
+    sums = empty_role_sums()
+    for item in updated:
+        if not isinstance(item, dict):
+            continue
+        add_to_role_sum(sums, item.get("role"), item.get("kw"))
+    flow["role_sums"] = sums
+    if any(isinstance(item, dict) and item.get("role") == "verbraucher" for item in updated):
+        flow["verbrauch_gesamt"] = _format_direct_kw(sums.get("verbraucher"))
+    if any(isinstance(item, dict) and item.get("role") == "erzeugung" for item in updated):
+        flow["erzeugung_gesamt"] = _format_direct_kw(sums.get("erzeugung"))
+
     if numbers.get("pv_kw") is not None:
         flow["pv"] = _format_direct_kw(numbers["pv_kw"])
         flow["micro_kw"] = numbers.get("micro_kw")
-        generation = numbers.get("generation_kw")
-        if generation is not None:
-            flow["erzeugung_gesamt"] = _format_direct_kw(generation)
     if numbers.get("grid_kw") is not None:
         flow["grid"] = _format_direct_kw(numbers["grid_kw"])
     if numbers.get("house_kw") is not None:

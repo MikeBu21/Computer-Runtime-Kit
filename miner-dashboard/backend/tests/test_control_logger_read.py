@@ -58,7 +58,7 @@ class ControlLoggerReadTests(unittest.TestCase):
         ), mock.patch.object(bms_seite, "read_solarman_holding") as read, mock.patch(
             "energy_monitor.ha_live_reader.load_snapshot",
             side_effect=AssertionError("kein Home Assistant"),
-        ):
+        ), mock.patch.object(bms_seite, "_configured_flow", return_value=None):
             powers = bms_seite.read_control_logger_powers()
             live = bms_seite._read_live_now()
 
@@ -81,7 +81,9 @@ class ControlLoggerReadTests(unittest.TestCase):
             side_effect=FileNotFoundError("weg"),
         ):
             with mock.patch.object(bms_seite, "read_solarman_holding") as read:
-                with mock.patch.object(bms_seite, "_configured_house_kw", return_value=0.4):
+                with mock.patch.object(bms_seite, "_configured_flow", return_value=None), mock.patch.object(
+                    bms_seite, "_configured_house_kw", return_value=0.4
+                ):
                     with mock.patch("ha_device_control.read_ha_entity_state") as ha:
                         with mock.patch("dashboard_battery.load_battery_data") as battery:
                             with mock.patch("dashboard_control.get_grid_kw_for_control") as grid:
@@ -107,12 +109,21 @@ class ControlLoggerReadTests(unittest.TestCase):
         flow = {
             "verbrauch_gesamt": "2.4",
             "haus": "1.0",
-            "role_sums": {"verbraucher": 2.4},
+            "role_sums": {"verbraucher": 2.4, "erzeugung": 3.1, "netz": 0.4, "speicher": -0.5},
+            "role_details": [
+                {"point": "wohnhaus", "role": "verbraucher", "kw": 1.0},
+                {"point": "custom:ups", "role": "verbraucher", "kw": 1.4},
+                {"point": "pv", "role": "erzeugung", "kw": 1.8},
+                {"point": "custom:wr2", "role": "erzeugung", "kw": 1.3},
+                {"point": "kelag", "role": "netz", "kw": 0.4},
+                {"point": "battery", "role": "speicher", "kw": -0.5},
+            ],
         }
-        with mock.patch("miner_flow_data.build_flow_response", return_value=flow) as build:
-            with mock.patch("bms_handoff.direct_is_fresh", return_value=False):
-                self.assertEqual(bms_seite._configured_house_kw(), 2.4)
-        build.assert_called_once()
+        with mock.patch.object(bms_seite, "_configured_flow", return_value=flow):
+            self.assertEqual(bms_seite._configured_house_kw(), 2.4)
+            self.assertEqual(bms_seite._configured_role_kw("erzeugung"), 3.1)
+            self.assertEqual(bms_seite._configured_role_kw("netz"), 0.4)
+            self.assertEqual(bms_seite._configured_role_kw("speicher"), -0.5)
 
     def test_extra_inverter_flow_does_not_read_modbus(self):
         settings = {

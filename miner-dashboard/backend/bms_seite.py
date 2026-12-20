@@ -2903,12 +2903,21 @@ def _read_live_now() -> Dict[str, Any]:
 
     direct = last_direct()
     fresh = direct_is_fresh(direct)
+    flow = _configured_flow()
+    try:
+        from miner_flow_data import role_sum_if_present
+    except Exception:
+        role_sum_if_present = None
+    role_pv = role_sum_if_present(flow, "erzeugung") if role_sum_if_present else None
+    role_grid = role_sum_if_present(flow, "netz") if role_sum_if_present else None
+    role_battery = role_sum_if_present(flow, "speicher") if role_sum_if_present else None
+    role_load = role_sum_if_present(flow, "verbraucher") if role_sum_if_present else None
     return {
         "soc_percent": direct.get("soc_percent") if fresh else None,
-        "battery_kw": direct.get("battery_kw") if fresh else None,
-        "grid_kw": direct.get("grid_kw") if fresh else None,
-        "pv_kw": direct.get("pv_kw") if fresh else None,
-        "load_kw": _configured_house_kw(),
+        "battery_kw": role_battery if role_battery is not None else (direct.get("battery_kw") if fresh else None),
+        "grid_kw": role_grid if role_grid is not None else (direct.get("grid_kw") if fresh else None),
+        "pv_kw": role_pv if role_pv is not None else (direct.get("pv_kw") if fresh else None),
+        "load_kw": role_load if role_load is not None else _configured_house_kw(),
         "source": "direct",
     }
 
@@ -3681,19 +3690,33 @@ def _choose_import_mode(
     return _hold_mode
 
 
-def _configured_house_kw() -> Optional[float]:
-    """Hauslast: Total Load Power der direkten Lesung, sonst die Verbrauchersumme."""
+def _configured_flow() -> Optional[Dict[str, Any]]:
+    """Stromfluss mit allen Feldern je Rolle, nach der direkten Lesung."""
     try:
-        from bms_handoff import direct_is_fresh, last_direct
-        from miner_flow_data import direct_role_numbers
+        from miner_flow_data import apply_direct_role_alignment, build_flow_response
 
-        sample = last_direct()
-        if direct_is_fresh(sample):
-            numbers = direct_role_numbers(sample)
-            if numbers and numbers.get("house_kw") is not None:
-                return round(float(numbers["house_kw"]), 3)
+        flow = build_flow_response(str(BACKEND_DIR))
+        apply_direct_role_alignment(flow)
+        return flow
     except Exception:
-        pass
+        return None
+
+
+def _configured_role_kw(role: str) -> Optional[float]:
+    """Summe aller Stromfluss-Felder einer Rolle."""
+    try:
+        from miner_flow_data import role_sum_if_present
+
+        return role_sum_if_present(_configured_flow(), role)
+    except Exception:
+        return None
+
+
+def _configured_house_kw() -> Optional[float]:
+    """Hauslast: Summe aller Felder mit Rolle Verbraucher."""
+    summed = _configured_role_kw("verbraucher")
+    if summed is not None:
+        return summed
     try:
         from miner_flow_data import build_flow_response
 
@@ -6037,7 +6060,20 @@ def apply_write(
                 settings=settings,
             )
         writes.extend(rows)
-        if purchase and soc_now is not None:
+        grid_w = _grid_w(live)
+        grid_above_target = grid_w is not None and int(grid_w) > int(target_w)
+        discharge_above_target = (
+            target_w >= 0
+            and grid_above_target
+            and _hold_mode == "discharge"
+        )
+        # Netz-Laden nur, wenn das Netz unter dem Soll liegt: collapsed oder Lade-Modus.
+        # Liegt das Netz über dem Soll und der Modus ist Entladen, bleiben Elektriker-Sock%
+        # und tou_charging 0. Sonst sperrt Bit 0 die Entladung ins Haus.
+        charge_needed = (not discharge_above_target) and (
+            collapsed or _hold_mode == "charge"
+        )
+        if purchase and soc_now is not None and charge_needed:
             # Zeitschaltuhr und Netzladestart über dem Ladestand. Der Sockel bleibt aus.
             tou_soc, tou_charging = 100, 1
             start = item.get("grid_charge_start_register")

@@ -151,6 +151,39 @@ class MinerFlowRoleSumTests(unittest.TestCase):
             self.assertAlmostEqual(flow["role_sums"]["verbraucher"], 1.995, places=3)
             self.assertEqual(flow["verbrauch_gesamt"], "2")  # format_kw rundet 1.995 → 2.0 → "2"
 
+    def test_direct_alignment_keeps_every_field_of_the_same_role(self):
+        flow = {
+            "role_sums": {"erzeugung": 1.0, "netz": 0.2, "speicher": -0.3, "verbraucher": 1.0},
+            "role_details": [
+                {"point": "pv", "role": "erzeugung", "kw": 1.0},
+                {"point": "kelag", "role": "netz", "kw": 0.2},
+                {"point": "battery", "role": "speicher", "kw": -0.3},
+                {"point": "wohnhaus", "role": "verbraucher", "kw": 1.0},
+                {"point": "custom:wr2", "role": "erzeugung", "kw": 1.25},
+                {"point": "custom:ups", "role": "verbraucher", "kw": 0.4},
+                {"point": "custom:netz2", "role": "netz", "kw": 0.1},
+                {"point": "custom:bat2", "role": "speicher", "kw": -0.2},
+            ],
+        }
+        numbers = {
+            "pv_kw": 1.0,
+            "generation_kw": 1.0,
+            "grid_kw": 0.2,
+            "house_kw": 1.0,
+            "battery_kw": -0.3,
+            "soc_percent": 50.0,
+            "micro_kw": None,
+        }
+        with mock.patch.object(miner_flow_data, "direct_role_numbers", return_value=numbers):
+            aligned = miner_flow_data.apply_direct_role_alignment(flow)
+        self.assertAlmostEqual(aligned["role_sums"]["erzeugung"], 2.25, places=3)
+        self.assertAlmostEqual(aligned["role_sums"]["netz"], 0.3, places=3)
+        self.assertAlmostEqual(aligned["role_sums"]["speicher"], -0.5, places=3)
+        self.assertAlmostEqual(aligned["role_sums"]["verbraucher"], 1.4, places=3)
+        self.assertEqual(aligned["verbrauch_gesamt"], "1.4")
+        self.assertEqual(aligned["haus"], "1")
+        self.assertEqual(miner_flow_data.role_sum_if_present(aligned, "verbraucher"), 1.4)
+
 
 if __name__ == "__main__":
     unittest.main()

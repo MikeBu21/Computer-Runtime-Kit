@@ -73,27 +73,48 @@ def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
             direct_numbers = None
 
         if direct_numbers is not None:
+            try:
+                from miner_flow_data import apply_direct_role_alignment, role_sum_if_present
+
+                apply_direct_role_alignment(flow, sample)
+                role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else dict(role_sums)
+            except Exception:
+                role_sum_if_present = None
             soc = direct_numbers.get("soc_percent")
-            pv_kw = direct_numbers.get("pv_kw")
-            grid_kw = direct_numbers.get("grid_kw")
-            battery_power = direct_numbers.get("battery_kw")
-            house_kw = direct_numbers.get("house_kw")
+            pv_kw = (
+                role_sum_if_present(flow, "erzeugung")
+                if role_sum_if_present
+                else direct_numbers.get("pv_kw")
+            )
+            if pv_kw is None:
+                pv_kw = direct_numbers.get("pv_kw")
+            grid_kw = (
+                role_sum_if_present(flow, "netz")
+                if role_sum_if_present
+                else direct_numbers.get("grid_kw")
+            )
+            if grid_kw is None:
+                grid_kw = direct_numbers.get("grid_kw")
+            battery_power = (
+                role_sum_if_present(flow, "speicher")
+                if role_sum_if_present
+                else direct_numbers.get("battery_kw")
+            )
+            if battery_power is None:
+                battery_power = direct_numbers.get("battery_kw")
+            house_kw = (
+                role_sum_if_present(flow, "verbraucher")
+                if role_sum_if_present
+                else direct_numbers.get("house_kw")
+            )
+            if house_kw is None:
+                house_kw = direct_numbers.get("house_kw")
             verbrauch = house_kw
             erzeugung_kw = pv_kw
             hydro_kw = hydro_raw
             measurements_usable = (
                 soc is not None and pv_kw is not None and grid_kw is not None
             )
-            role_sums = dict(role_sums)
-            for role, value in (
-                ("erzeugung", pv_kw),
-                ("netz", grid_kw),
-                ("verbraucher", house_kw),
-                ("speicher", battery_power),
-            ):
-                if value is None:
-                    continue
-                role_sums[role] = round(float(value), 3)
             if house_kw is None:
                 aktuell = None
             else:
