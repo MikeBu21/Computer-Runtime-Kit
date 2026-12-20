@@ -849,6 +849,36 @@ def api_bms_sonderbetrieb_write():
     return jsonify(result), code
 
 
+@app.route('/api/bms-netzbezug/notstrom', methods=['GET', 'POST'])
+def api_bms_notstrom():
+    from notstrom import deactivate, load_view, read_from_inverter, save_values, set_wanted
+
+    if request.method == 'GET':
+        return jsonify(load_view())
+    payload = request.get_json(silent=True) or {}
+    action = str(payload.get("action") or request.form.get("action") or "save")
+    if action == "read":
+        result = read_from_inverter()
+    elif action == "off":
+        result = deactivate()
+    elif action == "want":
+        result = set_wanted(payload.get("wanted"))
+    else:
+        result = save_values(payload.get("values"))
+    code = 200 if result.get("ok") else 400
+    return jsonify(result), code
+
+
+@app.route('/api/bms-netzbezug/notstrom/write', methods=['POST'])
+def api_bms_notstrom_write():
+    from notstrom import write_to_inverter
+
+    payload = request.get_json(silent=True) or {}
+    result = write_to_inverter(payload.get("values"), confirmed=payload.get("confirmed"))
+    code = 200 if result.get("ok") else 409
+    return jsonify(result), code
+
+
 @app.route('/api/bms-netzbezug/mac-scan', methods=['POST'])
 def api_bms_netzbezug_mac_scan():
     from bms_seite import track_logger

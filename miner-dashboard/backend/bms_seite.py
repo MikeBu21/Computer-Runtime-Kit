@@ -524,6 +524,7 @@ def default_settings() -> Dict[str, Any]:
         "surplus_charge_kw": 0.0,
         "electrician_restore_done": False,
         "discharge_throttle_via_tou": True,
+        "notstrom_active": False,
     }
 
 
@@ -2527,6 +2528,7 @@ def _persist_settings(data: Dict[str, Any]) -> None:
         "surplus_charge_hold": bool(data.get("surplus_charge_hold")),
         "surplus_charge_kw": data.get("surplus_charge_kw") or 0.0,
         "electrician_restore_done": bool(data.get("electrician_restore_done")),
+        "notstrom_active": bool(data.get("notstrom_active")),
     }
     _write_settings_file(stored)
 
@@ -2681,6 +2683,7 @@ def load_settings() -> Dict[str, Any]:
     data["surplus_charge_hold"] = bool(data.get("surplus_charge_hold"))
     data["surplus_charge_kw"] = _kw(data.get("surplus_charge_kw"), 0.0)
     data["discharge_throttle_via_tou"] = _flag_on(data.get("discharge_throttle_via_tou"))
+    data["notstrom_active"] = bool(data.get("notstrom_active"))
     for key, highest in (
         ("program_soc", 100),
         ("program_power", 65535),
@@ -2756,6 +2759,8 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
         data["surplus_charge_kw"] = _kw(updates.get("surplus_charge_kw"), data.get("surplus_charge_kw") or 0.0)
     if "electrician_restore_done" in updates:
         data["electrician_restore_done"] = bool(updates.get("electrician_restore_done"))
+    if "notstrom_active" in updates:
+        data["notstrom_active"] = bool(updates.get("notstrom_active"))
     if "install_captured" in updates:
         data["install_captured"] = bool(updates["install_captured"])
     if "install_captured_serial" in updates:
@@ -5063,6 +5068,9 @@ def _release_writes(
 
 def _send_rows(settings: Dict[str, Any], serial: int, writes: List[tuple], raw: Optional[int]) -> Dict[str, Any]:
     done: List[str] = []
+    from notstrom import filter_writes
+
+    writes = filter_writes(writes, settings)
     try:
         for address, name, value in writes:
             _send_holding(
@@ -5162,7 +5170,9 @@ def _prepare_writes(writes: List[tuple], settings: Optional[Dict[str, Any]]) -> 
 
     Unzulässige Modi und SOC-Werte gehen nicht auf die Leitung.
     """
-    capped = _cap_rows(writes, settings)
+    from notstrom import filter_writes
+
+    capped = filter_writes(_cap_rows(writes, settings), settings)
     last: Dict[int, tuple] = {}
     order: List[int] = []
     for address, name, value in capped:

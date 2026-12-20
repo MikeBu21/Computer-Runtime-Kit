@@ -42,6 +42,13 @@
   .sonder-tou td:first-child { font-weight: 600; white-space: nowrap; color: #d7dee8; }
   .sonder-tou .form-control { min-width: 5.5rem; font-variant-numeric: tabular-nums; font-weight: 600; }
   .sonder-empty { color: var(--muted); font-size: 0.82rem; margin: 0.4rem 0; }
+  .notstrom-fixed { display: flex; flex-wrap: wrap; gap: 0.55rem 1.1rem; margin: 0 0 0.9rem; }
+  .notstrom-fixed label { display: inline-flex; align-items: center; gap: 0.4rem; color: #d7dee8; font-size: 0.85rem; }
+  .notstrom-fixed input { width: 1.05rem; height: 1.05rem; }
+  .notstrom-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 1rem 1.1rem; }
+  .notstrom-note { color: var(--muted); font-size: 0.78rem; margin: 0 0 0.85rem; }
+  .notstrom-warn { color: #ffb300; font-size: 0.82rem; margin: 0.4rem 0 0.8rem; }
+  #notstrom_panel input:disabled { color: #d7dee8; background: #151c27; opacity: 1; -webkit-text-fill-color: #d7dee8; }
   @media (max-width: 800px) { .sonder-shell { grid-template-columns: 1fr; } }
 </style>
 {% endblock %}
@@ -306,6 +313,94 @@
       <button type="button" class="btn-primary-custom" id="sonder_write">In den Wechselrichter schreiben</button>
     </div>
     <p id="sonder_hint" style="color: var(--muted); min-height: 1.2rem;"></p>
+  </div>
+
+  <div class="panel" style="max-width: none;" id="notstrom_panel">
+    <h5 class="panel-title">Notstrom</h5>
+    <div class="notstrom-fixed">
+      <label><input type="checkbox" id="notstrom_wanted"> Ich möchte die Notstromfunktion haben</label>
+    </div>
+    <p class="notstrom-note">Notstromsatz für den Generatorbetrieb. Die Häkchen bleiben fest an. Zahlenwerte können Sie an den Wechselrichter anpassen. Vor dem Schreiben muss die Insel vom Wechselrichter-Netz genommen und auf Notstrom geschaltet sein.</p>
+    <p class="notstrom-warn" id="notstrom_warn"></p>
+    <h6 class="sonder-group-title">Batterie Einstellungen, Seite 1</h6>
+    <div class="notstrom-fixed">
+      <label><input type="checkbox" checked disabled> Batterie-Modus BMS</label>
+      <label><input type="checkbox" disabled> aktiv nach Tiefentladung</label>
+      <label><input type="checkbox" checked disabled> Gen Force</label>
+    </div>
+    <div class="notstrom-grid">
+      <div>
+        <label class="form-label" for="notstrom_capacity">Kapazität (Ah)</label>
+        <input class="form-control" id="notstrom_capacity" type="number" value="800" disabled>
+      </div>
+      <div>
+        <label class="form-label" for="notstrom_max_charge_a">max. Ladestrom (A)</label>
+        <input class="form-control" id="notstrom_max_charge_a" type="number" min="0" max="350" step="1" value="300">
+      </div>
+      <div>
+        <label class="form-label" for="notstrom_max_discharge_a">max. Entladestrom (A)</label>
+        <input class="form-control" id="notstrom_max_discharge_a" type="number" min="0" max="350" step="1" value="300">
+      </div>
+    </div>
+    <h6 class="sonder-group-title" style="margin-top: 1.1rem;">Batterie Einstellungen, Seite 2</h6>
+    <div class="notstrom-fixed">
+      <label><input type="checkbox" checked disabled> Laden vom Generator</label>
+      <label><input type="checkbox" disabled> Laden vom Netz</label>
+      <label><input type="checkbox" checked disabled> Generator-Signal</label>
+      <label><input type="checkbox" disabled> Netz-Signal</label>
+    </div>
+    <div class="notstrom-grid">
+      <div>
+        <label class="form-label" for="notstrom_gen_start_pct">Generator-Start (%)</label>
+        <input class="form-control" id="notstrom_gen_start_pct" type="number" min="0" max="100" step="1" value="20">
+      </div>
+      <div>
+        <label class="form-label" for="notstrom_gen_charge_a">Generator-Ladestrom (A)</label>
+        <input class="form-control" id="notstrom_gen_charge_a" type="number" min="0" max="350" step="1" value="300">
+      </div>
+      <div>
+        <label class="form-label" for="notstrom_grid_start_pct">Netz-Start (%)</label>
+        <input class="form-control" id="notstrom_grid_start_pct" type="number" value="30" disabled>
+      </div>
+      <div>
+        <label class="form-label" for="notstrom_grid_charge_a">Netz-Ladestrom (A)</label>
+        <input class="form-control" id="notstrom_grid_charge_a" type="number" value="40" disabled>
+      </div>
+      <div>
+        <label class="form-label" for="notstrom_gen_runtime">Gen. max. Laufzeit (h)</label>
+        <input class="form-control" id="notstrom_gen_runtime" type="number" value="24.0" disabled>
+      </div>
+      <div>
+        <label class="form-label" for="notstrom_gen_downtime">Gen. Ausfallzeit (h)</label>
+        <input class="form-control" id="notstrom_gen_downtime" type="number" value="0.0" disabled>
+      </div>
+    </div>
+    <h6 class="sonder-group-title" style="margin-top: 1.1rem;">Arbeitsmodus, Batterie-Zeitplan</h6>
+    <div class="notstrom-fixed">
+      <label><input type="checkbox" checked disabled> Batterie-Zeitplan</label>
+    </div>
+    <div class="sonder-tou-wrap">
+      <table class="sonder-tou" id="notstrom_tou">
+        <thead>
+          <tr>
+            <th>Zeit</th>
+            <th>Netz</th>
+            <th>Generator</th>
+            <th>Batterieleistung (W)</th>
+            <th>Schwelle (%)</th>
+          </tr>
+        </thead>
+        <tbody id="notstrom_tou_body"></tbody>
+      </table>
+    </div>
+    <div class="action-row">
+      <button type="button" class="btn-primary-custom" id="notstrom_save">Speichern</button>
+      <button type="button" class="btn-primary-custom" id="notstrom_read">Wechselrichter lesen</button>
+      <button type="button" class="btn-primary-custom" id="notstrom_write">Wechselrichter beschreiben</button>
+      <button type="button" class="btn-primary-custom" id="notstrom_activate">Notstrom aktivieren</button>
+      <button type="button" class="btn-primary-custom" id="notstrom_off">Notstrom ausschalten</button>
+    </div>
+    <p id="notstrom_hint" style="color: var(--muted); min-height: 1.2rem;"></p>
   </div>
 {% endblock %}
 
@@ -915,6 +1010,126 @@
     })
     .catch(function () {
       paintHint("Katalog konnte nicht geladen werden.", false);
+    });
+})();
+</script>
+<script>
+(function () {
+  const TIMES = ["01:00–05:00", "05:00–09:00", "09:00–13:00", "13:00–17:00", "17:00–21:00", "21:00–01:00"];
+  const hint = document.getElementById("notstrom_hint");
+  const warn = document.getElementById("notstrom_warn");
+  const body = document.getElementById("notstrom_tou_body");
+  const WARNING = "Die Insel muss vom Wechselrichter-Netz genommen und auf Notstrom geschaltet werden, sonst funktioniert die Notstrom-Funktion nicht.";
+
+  function paint(text, ok) {
+    hint.textContent = text || "";
+    hint.style.color = ok ? "var(--accent, #00e676)" : "#ff8a80";
+  }
+
+  function fillTou(values) {
+    const powers = (values && values.program_power) || [20000, 20000, 20000, 20000, 20000, 20000];
+    const socs = (values && values.program_soc) || [100, 100, 100, 100, 100, 100];
+    body.innerHTML = TIMES.map(function (label, index) {
+      return "<tr>"
+        + "<td>" + label + "</td>"
+        + "<td><input type=\"checkbox\" disabled></td>"
+        + "<td><input type=\"checkbox\" checked disabled></td>"
+        + "<td><input class=\"form-control\" data-power=\"" + index + "\" type=\"number\" min=\"0\" max=\"128000\" step=\"1\" value=\"" + Number(powers[index] || 20000) + "\"></td>"
+        + "<td><input class=\"form-control\" data-soc=\"" + index + "\" type=\"number\" min=\"0\" max=\"100\" step=\"1\" value=\"" + Number(socs[index] || 100) + "\"></td>"
+        + "</tr>";
+    }).join("");
+  }
+
+  function collect() {
+    const powers = [];
+    const socs = [];
+    for (let index = 0; index < 6; index += 1) {
+      const power = body.querySelector("[data-power=\"" + index + "\"]");
+      const soc = body.querySelector("[data-soc=\"" + index + "\"]");
+      powers.push(power ? Number(power.value) : 20000);
+      socs.push(soc ? Number(soc.value) : 100);
+    }
+    return {
+      max_charge_a: Number(document.getElementById("notstrom_max_charge_a").value),
+      max_discharge_a: Number(document.getElementById("notstrom_max_discharge_a").value),
+      gen_start_pct: Number(document.getElementById("notstrom_gen_start_pct").value),
+      gen_charge_a: Number(document.getElementById("notstrom_gen_charge_a").value),
+      program_power: powers,
+      program_soc: socs
+    };
+  }
+
+  function apply(data) {
+    const values = (data && data.values) || {};
+    if (values.max_charge_a != null) document.getElementById("notstrom_max_charge_a").value = values.max_charge_a;
+    if (values.max_discharge_a != null) document.getElementById("notstrom_max_discharge_a").value = values.max_discharge_a;
+    if (values.gen_start_pct != null) document.getElementById("notstrom_gen_start_pct").value = values.gen_start_pct;
+    if (values.gen_charge_a != null) document.getElementById("notstrom_gen_charge_a").value = values.gen_charge_a;
+    fillTou(values);
+    warn.textContent = (data && data.warning) || WARNING;
+    const wantedEl = document.getElementById("notstrom_wanted");
+    if (wantedEl && data && typeof data.wanted === "boolean") wantedEl.checked = data.wanted;
+    if (data && data.active) paint("Notstrom ist aktiv.", true);
+  }
+
+  async function post(url, payload) {
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload || {})
+      });
+      const data = await response.json();
+      apply(data);
+      paint(data.message || "", !!data.ok);
+      return data;
+    } catch (err) {
+      paint((err && err.message) ? String(err.message) : "Anfrage fehlgeschlagen.", false);
+      return null;
+    }
+  }
+
+  function confirmIsland() {
+    return window.confirm(WARNING + "\n\nInsel vom Wechselrichter-Netz nehmen und auf Notstrom schalten. Fortfahren?");
+  }
+
+  fillTou(null);
+  warn.textContent = WARNING;
+
+  document.getElementById("notstrom_wanted").addEventListener("change", function () {
+    post("/api/bms-netzbezug/notstrom", { action: "want", wanted: this.checked });
+  });
+  document.getElementById("notstrom_save").addEventListener("click", function () {
+    post("/api/bms-netzbezug/notstrom", { action: "save", values: collect() });
+  });
+  document.getElementById("notstrom_read").addEventListener("click", function () {
+    paint("Wird gelesen…", true);
+    post("/api/bms-netzbezug/notstrom", { action: "read" });
+  });
+  document.getElementById("notstrom_write").addEventListener("click", function () {
+    if (!confirmIsland()) {
+      paint("Abgebrochen. Es wurde nichts geschrieben.", false);
+      return;
+    }
+    post("/api/bms-netzbezug/notstrom/write", { confirmed: true, values: collect() });
+  });
+  document.getElementById("notstrom_activate").addEventListener("click", function () {
+    if (!confirmIsland()) {
+      paint("Abgebrochen. Es wurde nichts geschrieben.", false);
+      return;
+    }
+    post("/api/bms-netzbezug/notstrom/write", { confirmed: true, values: collect() });
+  });
+  document.getElementById("notstrom_off").addEventListener("click", function () {
+    post("/api/bms-netzbezug/notstrom", { action: "off" });
+  });
+
+  fetch("/api/bms-netzbezug/notstrom", { credentials: "same-origin" })
+    .then(function (response) { return response.json(); })
+    .then(apply)
+    .catch(function () {
+      paint("Notstrom-Werte konnten nicht geladen werden.", false);
     });
 })();
 </script>
