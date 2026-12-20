@@ -14,12 +14,12 @@ BACKEND_DIR = Path(__file__).resolve().parent
 STORE_FILE = BACKEND_DIR / "notstrom.json"
 
 WARNING_MESSAGE = (
-    "Die Insel muss vom Wechselrichter-Netz genommen und auf Notstrom geschaltet werden, "
-    "sonst funktioniert die Notstrom-Funktion nicht."
+    "Die Insel muss vom Wechselrichter-Netz genommen und auf Notstrom-Arregat geschaltet werden, "
+    "sonst funktioniert Notstrom-Arregat nicht."
 )
 CONFIRM_REQUIRED_MESSAGE = WARNING_MESSAGE + " Bitte zuerst bestätigen."
-SUCCESS_MESSAGE = "Notstrom erfolgreich reingeschrieben"
-OFF_MESSAGE = "Notstrom aus. Elektriker-Werte werden wiederhergestellt."
+SUCCESS_MESSAGE = "Notstrom-Arregat erfolgreich reingeschrieben"
+OFF_MESSAGE = "Notstrom-Arregat aus. Elektriker-Werte werden wiederhergestellt."
 
 PROGRAM_SLOTS = 6
 PROGRAM_TIMES = (100, 500, 900, 1300, 1700, 2100)  # 01:00 … 21:00
@@ -159,9 +159,9 @@ def set_wanted(wanted: Any) -> Dict[str, Any]:
     _write_payload(_load_store(), wanted=flag)
     view = load_view()
     view["message"] = (
-        "Notstromfunktion ist an. Der Telegram-Knopf Notstrom ist sichtbar."
+        "Notstrom-Arregat ist aktiv. Der Telegram-Knopf Notstrom-Arregat ist sichtbar."
         if flag
-        else "Notstromfunktion ist aus. Der Telegram-Knopf Notstrom bleibt verborgen."
+        else "Notstrom-Arregat ist aus. Der Telegram-Knopf Notstrom-Arregat bleibt verborgen."
     )
     return view
 

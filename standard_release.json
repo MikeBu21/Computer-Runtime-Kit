@@ -1,6 +1,6 @@
 {
   "channel": "standard",
-  "created": "2026-12-20T11:30:36+0100",
+  "created": "2026-12-20T11:42:20+0100",
   "files": {
     "AGENTS.md": "80cbbeae8bec122292d37f093e879ceae5d45f6625e7582e0b4e93288a4988ce",
     "Desktop/Alles starten.desktop": "85873226fbffe9a8d4f9d3ecee426a588e89740ad2da39dd5a47651e4c7a37ca",
@@ -140,9 +140,9 @@
     "miner-dashboard/backend/manual_switch_notify.py": "20f0f1407525e8c127af03472fd0300a52663fd8a9714b9b2da91c02c4924fdb",
     "miner-dashboard/backend/miner_control.py": "b647db67993d61829e093ef02c39a8dffe797aac9db0c7e5be1e72a3cb50f7de",
     "miner-dashboard/backend/miner_flow_data.py": "33513717e30621835c15b0caddd1145868ac56ab768f8c2c469cb39e2120ca0f",
-    "miner-dashboard/backend/minerbot.py": "779a6304125cba4e16783c1c2fc69cd102cb780e1ae15e8e84353e463d64630e",
+    "miner-dashboard/backend/minerbot.py": "19a042455e325d23ef3b7a709794bf3c755abbbd771dd7139e0778ea36ee674f",
     "miner-dashboard/backend/miners.json": "c3ce89119df57e63d78211ddb0e59cf553c2a1a396e14dd26533d19e097494b3",
-    "miner-dashboard/backend/notstrom.py": "792257149863ebe1904ad5000c5bd260afbf9cc5099a38aa8056519eb75fa30b",
+    "miner-dashboard/backend/notstrom.py": "59547aa4e7c00076d27948c2af9d230be552561e42c095ebfb5735491fe820d4",
     "miner-dashboard/backend/patch_app_battery.py": "52b7f01f0a4e00666f4d0be29a191c20f5c2cdc9017254f91bbf358c121b2e00",
     "miner-dashboard/backend/patch_flow_dashboard.py": "d21d3d499dfc6791007a3a540e24751ca8d174212392c5dd20c469a407d86a37",
     "miner-dashboard/backend/patch_flow_data_enline.py": "65610712f880a7028938109f22407355fc700762315e25167b90a6326d8c4916",
@@ -155,7 +155,7 @@
     "miner-dashboard/backend/scheduler.py": "7a737704daf00107cc467599cd50783975950429fe051bc17d40971fb1d7d2c9",
     "miner-dashboard/backend/service_control.py": "b469650ef33dcac24757cbd685901547d3a5079ad714ee223508ecdd4f124303",
     "miner-dashboard/backend/solarman_sensors.py": "9f1764e383d1fdee726f97ac4ac1ad6b249e14186f9724ad9fd24b26c5345b75",
-    "miner-dashboard/backend/sonderbetrieb.py": "f728d8e3108f439a183499dea102f4caff39232490fe515d23a0da07a582277d",
+    "miner-dashboard/backend/sonderbetrieb.py": "eb687751c5f95c002619e1f9e4b191327747805759445423c9cf8352629a77a5",
     "miner-dashboard/backend/status.py": "3492cbf8571cdbc8e4198fe20492bc44dea17bbe068d137afdab77a561d8a946",
     "miner-dashboard/backend/telegram_chats.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
     "miner-dashboard/backend/telegram_config.json": "d0007581f748b11075a5cfe2dfdd0fbb19c2bc74bbe4c2050b20a4fc987be68b",
@@ -168,7 +168,7 @@
     "miner-dashboard/backend/templates/anlagenstand.html": "e9f547928d020ac4424b38ee278d109c748514439aa340c5ebb0376edc4bb689",
     "miner-dashboard/backend/templates/automatik.html": "3f42b1c6df78f618b86f4627e35a807db40db5f06a2b9ea7867351ef152fe282",
     "miner-dashboard/backend/templates/base.html": "81b317f91a2c9da4f7321f858223adf202a999390c5cb4f2eaaecaf3e4d732ff",
-    "miner-dashboard/backend/templates/bms_netzbezug.html": "e028e2e9c35567f582b9ccd21f32a1e84cf2a1aaf79befe7a34dda8f443183ce",
+    "miner-dashboard/backend/templates/bms_netzbezug.html": "09916ecac37839bb4ec53de6b1dfcb5a196d1da28e02dc7fc5befcc274b44d0c",
     "miner-dashboard/backend/templates/boersenhandel.html": "3235abce7ace131510950c2cb6b3fba577bf358477da855761649f8896636859",
     "miner-dashboard/backend/templates/dashboard.html": "55c148a357cf1fda8a25ae761e1bbf42b63353a6e83ba6321b55d58de7a6dc11",
     "miner-dashboard/backend/templates/datenquelle.html": "2aad68b0672e25e2875e8ec1a7ba776400bdc2f616404c220640427d7bf642f8",
@@ -353,5 +353,5 @@
   },
   "format": 2,
   "notes": "Download nutzt den Soft-Scan: nur Token im Programmcode, und der Scan wird nach jedem Update wiederhergestellt. Der Upload-Scan bleibt streng. Standardwerte ohne persönliche Daten.",
-  "version": 117
+  "version": 118
 }

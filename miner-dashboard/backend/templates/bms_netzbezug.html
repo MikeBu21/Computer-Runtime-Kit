@@ -316,11 +316,11 @@
   </div>
 
   <div class="panel" style="max-width: none;" id="notstrom_panel">
-    <h5 class="panel-title">Notstrom</h5>
+    <h5 class="panel-title">Notstrom-Arregat</h5>
     <div class="notstrom-fixed">
-      <label><input type="checkbox" id="notstrom_wanted"> Ich möchte die Notstromfunktion haben</label>
+      <label><input type="checkbox" id="notstrom_wanted"> Notstrom-Arregat aktivieren</label>
     </div>
-    <p class="notstrom-note">Notstromsatz für den Generatorbetrieb. Die Häkchen bleiben fest an. Zahlenwerte können Sie an den Wechselrichter anpassen. Vor dem Schreiben muss die Insel vom Wechselrichter-Netz genommen und auf Notstrom geschaltet sein.</p>
+    <p class="notstrom-note">Notstrom-Arregat für den Generatorbetrieb. Die Häkchen bleiben fest an. Zahlenwerte können Sie an den Wechselrichter anpassen. Vor dem Schreiben muss die Insel vom Wechselrichter-Netz genommen und auf Notstrom-Arregat geschaltet sein.</p>
     <p class="notstrom-warn" id="notstrom_warn"></p>
     <h6 class="sonder-group-title">Batterie Einstellungen, Seite 1</h6>
     <div class="notstrom-fixed">
@@ -397,8 +397,8 @@
       <button type="button" class="btn-primary-custom" id="notstrom_save">Speichern</button>
       <button type="button" class="btn-primary-custom" id="notstrom_read">Wechselrichter lesen</button>
       <button type="button" class="btn-primary-custom" id="notstrom_write">Wechselrichter beschreiben</button>
-      <button type="button" class="btn-primary-custom" id="notstrom_activate">Notstrom aktivieren</button>
-      <button type="button" class="btn-primary-custom" id="notstrom_off">Notstrom ausschalten</button>
+      <button type="button" class="btn-primary-custom" id="notstrom_activate">Notstrom-Arregat aktivieren</button>
+      <button type="button" class="btn-primary-custom" id="notstrom_off">Notstrom-Arregat ausschalten</button>
     </div>
     <p id="notstrom_hint" style="color: var(--muted); min-height: 1.2rem;"></p>
   </div>
@@ -1019,7 +1019,7 @@
   const hint = document.getElementById("notstrom_hint");
   const warn = document.getElementById("notstrom_warn");
   const body = document.getElementById("notstrom_tou_body");
-  const WARNING = "Die Insel muss vom Wechselrichter-Netz genommen und auf Notstrom geschaltet werden, sonst funktioniert die Notstrom-Funktion nicht.";
+  const WARNING = "Die Insel muss vom Wechselrichter-Netz genommen und auf Notstrom-Arregat geschaltet werden, sonst funktioniert Notstrom-Arregat nicht.";
 
   function paint(text, ok) {
     hint.textContent = text || "";
@@ -1069,7 +1069,7 @@
     warn.textContent = (data && data.warning) || WARNING;
     const wantedEl = document.getElementById("notstrom_wanted");
     if (wantedEl && data && typeof data.wanted === "boolean") wantedEl.checked = data.wanted;
-    if (data && data.active) paint("Notstrom ist aktiv.", true);
+    if (data && data.active) paint("Notstrom-Arregat ist aktiv.", true);
   }
 
   async function post(url, payload) {
@@ -1091,7 +1091,7 @@
   }
 
   function confirmIsland() {
-    return window.confirm(WARNING + "\n\nInsel vom Wechselrichter-Netz nehmen und auf Notstrom schalten. Fortfahren?");
+    return window.confirm(WARNING + "\n\nInsel vom Wechselrichter-Netz nehmen und auf Notstrom-Arregat schalten. Fortfahren?");
   }
 
   fillTou(null);
@@ -1129,7 +1129,7 @@
     .then(function (response) { return response.json(); })
     .then(apply)
     .catch(function () {
-      paint("Notstrom-Werte konnten nicht geladen werden.", false);
+      paint("Notstrom-Arregat-Werte konnten nicht geladen werden.", false);
     });
 })();
 </script>

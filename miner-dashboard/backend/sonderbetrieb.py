@@ -879,7 +879,7 @@ def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None)
             settings["electrician_restore_done"] = False
         return {"ok": True, "wrote": False, "message": ""}
     if settings.get("notstrom_active"):
-        return {"ok": True, "wrote": False, "message": "Notstrom aktiv. Elektrikerwerte bleiben unangetastet."}
+        return {"ok": True, "wrote": False, "message": "Notstrom-Arregat aktiv. Elektrikerwerte bleiben unangetastet."}
     if settings.get("electrician_restore_done"):
         return {"ok": True, "wrote": False, "message": ""}
     if registers is None:

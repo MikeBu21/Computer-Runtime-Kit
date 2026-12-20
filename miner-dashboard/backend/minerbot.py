@@ -651,7 +651,7 @@ def generate_command_list():
     from notstrom import is_wanted
 
     if is_wanted():
-        commands_msg += "/notstrom -> Notstrom am Wechselrichter, erst nach Insel-Bestätigung\n"
+        commands_msg += "/notstrom -> Notstrom-Arregat am Wechselrichter, erst nach Insel-Bestätigung\n"
     commands_msg += "/status -> Bericht Miner, Geräte und Gibbo-Pins"
     return commands_msg
 
@@ -669,7 +669,7 @@ def energy_reply_markup() -> ReplyKeyboardMarkup:
     from notstrom import is_wanted
 
     if is_wanted():
-        rows.append([KeyboardButton("Notstrom")])
+        rows.append([KeyboardButton("Notstrom-Arregat")])
     if _sorted_gpio_pins():
         rows.append(
             [
@@ -884,7 +884,7 @@ async def notstrom_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_chat_id(update.effective_chat.id)
     if not is_wanted():
         await update.message.reply_text(
-            "Die Notstromfunktion ist nicht eingeschaltet.",
+            "Notstrom-Arregat ist nicht aktiviert.",
             reply_markup=energy_reply_markup(),
         )
         return
@@ -897,7 +897,7 @@ async def notstrom_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
     )
     await update.message.reply_text(
-        WARNING_MESSAGE + "\n\nInsel vom Wechselrichter-Netz nehmen und auf Notstrom schalten. Erst danach bestätigen.",
+        WARNING_MESSAGE + "\n\nInsel vom Wechselrichter-Netz nehmen und auf Notstrom-Arregat schalten. Erst danach bestätigen.",
         reply_markup=keyboard,
     )
 
@@ -909,18 +909,18 @@ async def notstrom_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     save_chat_id(query.message.chat_id if query.message else update.effective_chat.id)
     if query.data == "notstrom:no":
-        await query.edit_message_text("Notstrom abgebrochen. Es wurde nichts geschrieben.")
+        await query.edit_message_text("Notstrom-Arregat abgebrochen. Es wurde nichts geschrieben.")
         return
     if query.data != "notstrom:yes":
         return
     from notstrom import is_wanted, write_to_inverter
 
     if not is_wanted():
-        await query.edit_message_text("Die Notstromfunktion ist nicht eingeschaltet.")
+        await query.edit_message_text("Notstrom-Arregat ist nicht aktiviert.")
         return
 
     result = write_to_inverter(confirmed=True)
-    await query.edit_message_text(str(result.get("message") or "Notstrom geschrieben."))
+    await query.edit_message_text(str(result.get("message") or "Notstrom-Arregat geschrieben."))
 
 
 async def energy_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1428,7 +1428,7 @@ def _build_application(token: str) -> Application:
     app.add_handler(CommandHandler(["morgen", "ertrag_morgen", "ertragmorgen"], energy_tomorrow))
     app.add_handler(CommandHandler(["statistik", "energiestatistik"], energy_chart))
     app.add_handler(CommandHandler(["notstrom"], notstrom_prompt))
-    app.add_handler(MessageHandler(filters.Regex(r"(?i)^notstrom$"), notstrom_prompt))
+    app.add_handler(MessageHandler(filters.Regex(r"(?i)^(notstrom|notstrom-arregat)$"), notstrom_prompt))
     app.add_handler(CallbackQueryHandler(notstrom_callback, pattern=r"^notstrom:"))
     mehrbedarf_conv = ConversationHandler(
         entry_points=[
