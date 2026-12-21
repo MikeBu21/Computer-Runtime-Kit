@@ -2,9 +2,12 @@
 """24h-Zeitreihe für Liniendiagramm – 1 Messpunkt pro Minute, Reset täglich."""
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import threading
 import time
+from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,6 +23,8 @@ from energy_stats_24h import (
 )
 
 _lock = threading.Lock()
+_last_good_state: Dict[str, Any] = {}
+MORNING_BACKFILL_END_MINUTE = 635
 SAMPLE_INTERVAL_SEC = 60
 MINUTES_PER_DAY = 24 * 60
 MAX_SAMPLES = MINUTES_PER_DAY + 5
@@ -45,6 +50,25 @@ def _day_archive_path(base_dir: str, day: str) -> Path:
     return _archive_dir(base_dir) / f"{day}.json"
 
 
+class TimeseriesReadError(RuntimeError):
+    """Die Verlaufsdatei ist da, aber unlesbar. Nicht durch eine leere Datei ersetzen."""
+
+
+@contextmanager
+def timeseries_file_lock(base_dir: str):
+    """Prozessübergreifende Sperre für energy_timeseries_24h.json."""
+    path = _path(base_dir)
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
 def load_timeseries_state(base_dir: str) -> Dict[str, Any]:
     """
     Roh-Zustand der 24h-Zeitreihe für Steuerungsalgorithmus / Verbrauchshistorie.
@@ -67,8 +91,8 @@ def load_timeseries_state(base_dir: str) -> Dict[str, Any]:
             "date": str(state.get("date") or ""),
             "samples": samples,
         }
-    except Exception:
-        return {"date": "", "samples": []}
+    except Exception as exc:
+        raise TimeseriesReadError(f"energy_timeseries_24h.json unlesbar: {exc}") from exc
 
 
 def _empty_state(today: str) -> Dict[str, Any]:
@@ -207,10 +231,16 @@ def _load_state(path: Path, base_dir: Optional[str] = None) -> Dict[str, Any]:
         return _empty_state(today)
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return _empty_state(today)
+    except Exception as exc:
+        if _last_good_state.get("date") == today and _last_good_state.get("samples"):
+            return {
+                "date": today,
+                "samples": list(_last_good_state.get("samples") or []),
+                "read_error": str(exc),
+            }
+        raise TimeseriesReadError(f"energy_timeseries_24h.json unlesbar: {exc}") from exc
     if not isinstance(state, dict):
-        return _empty_state(today)
+        raise TimeseriesReadError("energy_timeseries_24h.json ist kein Objekt")
     state.setdefault("samples", [])
     day = str(state.get("date") or "")
     if day and day != today:
@@ -233,7 +263,12 @@ def _load_state(path: Path, base_dir: Optional[str] = None) -> Dict[str, Any]:
 
 def _save_state(path: Path, state: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=0), encoding="utf-8")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(state, indent=0), encoding="utf-8")
+    tmp.replace(path)
+    if state.get("date") and isinstance(state.get("samples"), list):
+        _last_good_state["date"] = state.get("date")
+        _last_good_state["samples"] = list(state.get("samples") or [])
 
 
 def record_sample(base_dir: str, force: bool = False) -> None:
@@ -340,24 +375,31 @@ def record_sample(base_dir: str, force: bool = False) -> None:
         point.setdefault("miner_kw", 0.0)
 
     with _lock:
-        state = _load_state(path, base_dir)
-        if state.get("date") != today:
-            state = _empty_state(today)
-        samples: List[Dict[str, Any]] = state["samples"]
-        replaced = False
-        for i, s in enumerate(samples):
-            if int(float(s.get("m", -1))) == point["m"]:
-                samples[i] = point
-                replaced = True
-                break
-        if not replaced:
-            samples.append(point)
-            samples.sort(key=lambda x: int(float(x.get("m", 0))))
-        if len(samples) > MAX_SAMPLES:
-            samples = samples[-MAX_SAMPLES:]
-        state["samples"] = samples
-        state["date"] = today
-        _save_state(path, state)
+        with timeseries_file_lock(base_dir):
+            try:
+                state = _load_state(path, base_dir)
+            except TimeseriesReadError:
+                return
+            if state.get("read_error"):
+                return
+            if state.get("date") != today:
+                state = _empty_state(today)
+            samples: List[Dict[str, Any]] = state["samples"]
+            replaced = False
+            for i, s in enumerate(samples):
+                if int(float(s.get("m", -1))) == point["m"]:
+                    samples[i] = point
+                    replaced = True
+                    break
+            if not replaced:
+                samples.append(point)
+                samples.sort(key=lambda x: int(float(x.get("m", 0))))
+            if len(samples) > MAX_SAMPLES:
+                samples = samples[-MAX_SAMPLES:]
+            state["samples"] = samples
+            state["date"] = today
+            _save_state(path, state)
+            _append_raw_load_minute(base_dir, int(point["m"]))
 
     try:
         from ram_cache import maybe_flush_timeseries
@@ -370,7 +412,173 @@ def record_sample(base_dir: str, force: bool = False) -> None:
 
 
 def maybe_record_sample(base_dir: str) -> None:
+    try:
+        backfill_missing_morning_minutes(base_dir)
+    except Exception:
+        pass
     record_sample(base_dir, force=False)
+
+
+def _raw_load_path(base_dir: str) -> Path:
+    return _path(base_dir).with_name("load_sensor_raw_24h.json")
+
+
+def _sensor_kw(sample: Dict[str, Any], name: str) -> Optional[float]:
+    for row in sample.get("sensors") or []:
+        if not isinstance(row, dict) or str(row.get("name") or "") != name:
+            continue
+        if row.get("value") in (None, ""):
+            return None
+        try:
+            number = float(row.get("value"))
+        except (TypeError, ValueError):
+            return None
+        unit = str(row.get("unit") or "W").strip().upper()
+        if unit == "W":
+            return number / 1000.0
+        return number
+    return None
+
+
+def _live_load_pair() -> Optional[tuple]:
+    """Load UPS Power und Load Power in kW. Fehlt einer, gibt es keinen Summenwert."""
+    try:
+        from bms_handoff import last_direct
+
+        sample = last_direct()
+    except Exception:
+        return None
+    if not isinstance(sample, dict):
+        return None
+    ups = _sensor_kw(sample, "Load UPS Power")
+    load = _sensor_kw(sample, "Load Power")
+    if ups is None or load is None:
+        return None
+    return ups, load, ups + load
+
+
+def _append_raw_load_minute(base_dir: str, minute: int) -> None:
+    pair = _live_load_pair()
+    if pair is None:
+        return
+    path = _raw_load_path(base_dir)
+    today = date.today().isoformat()
+    data = {"date": today, "minutes": {}}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("date") == today:
+                data = loaded
+                data.setdefault("minutes", {})
+        except Exception:
+            return
+    data["minutes"][str(int(minute))] = {
+        "ups_kw": round(pair[0], 3),
+        "load_kw": round(pair[1], 3),
+        "verbrauch_kw": round(pair[2], 3),
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=0), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _read_json_file(path: Path) -> Optional[Dict[str, Any]]:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _samples_by_minute(state: Optional[Dict[str, Any]], today: str) -> Dict[int, Dict[str, Any]]:
+    out: Dict[int, Dict[str, Any]] = {}
+    if not state or str(state.get("date") or "") != today:
+        return out
+    for sample in state.get("samples") or []:
+        if not isinstance(sample, dict):
+            continue
+        try:
+            minute = int(float(sample.get("m")))
+        except (TypeError, ValueError):
+            continue
+        out[minute] = sample
+    return out
+
+
+def backfill_missing_morning_minutes(base_dir: str) -> Dict[str, Any]:
+    """Füllt nur heute die fehlenden Minuten 0 bis 635 aus Rohdaten der beiden Lastsensoren.
+
+    Vorhandene Minuten bleiben. Ohne beide Sensorwerte wird die Minute nicht erfunden.
+    """
+    today = date.today().isoformat()
+    path = _path(base_dir)
+    filled = 0
+    with _lock:
+        with timeseries_file_lock(base_dir):
+            try:
+                state = _load_state(path, base_dir)
+            except TimeseriesReadError:
+                return {"ok": False, "filled": 0, "error": "Zeitreihe unlesbar"}
+            if str(state.get("date") or "") != today:
+                return {"ok": True, "filled": 0}
+            present = _samples_by_minute(state, today)
+            missing = [
+                minute
+                for minute in range(0, MORNING_BACKFILL_END_MINUTE + 1)
+                if minute not in present
+            ]
+            if not missing:
+                return {"ok": True, "filled": 0}
+            recovered: Dict[int, Dict[str, Any]] = {}
+            sd_path = Path(base_dir) / "energy_monitor" / "energy_timeseries_24h.json"
+            for candidate in (sd_path, path):
+                other = _samples_by_minute(_read_json_file(candidate), today)
+                for minute in missing:
+                    if minute in other and minute not in recovered:
+                        recovered[minute] = dict(other[minute])
+            raw = _read_json_file(_raw_load_path(base_dir))
+            raw_minutes = raw.get("minutes") if isinstance(raw, dict) and raw.get("date") == today else {}
+            if not isinstance(raw_minutes, dict):
+                raw_minutes = {}
+            samples = list(state.get("samples") or [])
+            for minute in missing:
+                if minute in present:
+                    continue
+                point = recovered.get(minute)
+                raw_row = raw_minutes.get(str(minute)) if isinstance(raw_minutes, dict) else None
+                if point is None and isinstance(raw_row, dict):
+                    ups = raw_row.get("ups_kw")
+                    load = raw_row.get("load_kw")
+                    if ups is None or load is None:
+                        continue
+                    total = float(ups) + float(load)
+                    point = {
+                        "m": minute,
+                        "betrieb": round(total, 2),
+                        "line_verbrauch": round(total, 2),
+                        "backfilled": True,
+                    }
+                if point is None:
+                    continue
+                point = dict(point)
+                point["m"] = minute
+                samples.append(point)
+                filled += 1
+            if filled:
+                samples.sort(key=lambda row: int(float(row.get("m", 0))))
+                state["samples"] = samples
+                state["date"] = today
+                _save_state(path, state)
+    if filled:
+        try:
+            from ram_cache import flush_timeseries_to_sd
+
+            flush_timeseries_to_sd(base_dir)
+        except Exception:
+            pass
+    return {"ok": True, "filled": filled}
 
 
 def _bucket_by_minute(samples: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:

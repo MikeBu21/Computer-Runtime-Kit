@@ -105,12 +105,35 @@ def _empty_weekday_profile() -> Dict[str, Any]:
     }
 
 
+def _hour_value(value: Any) -> Optional[float]:
+    """Gemessener Stundenwert. None bleibt eine Lücke, keine gemessene Null."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sum_measured_hours(values: List[Any]) -> float:
+    total = 0.0
+    for value in values or []:
+        number = _hour_value(value)
+        if number is not None:
+            total += number
+    return total
+
+
 def _hourly_fractions(values: List[float]) -> List[float]:
-    """kWh pro Stunde → Anteil am Tageswert (0–1), Summe = 1."""
-    total = sum(float(v) for v in values)
+    """kWh pro Stunde → Anteil am Tageswert (0–1), Summe = 1. Lücken zählen nicht mit."""
+    measured = [_hour_value(v) for v in values]
+    total = sum(v for v in measured if v is not None)
     if total <= 0:
         return [round(1.0 / HOURS_PER_DAY, 6)] * HOURS_PER_DAY
-    return [round(float(v) / total, 6) for v in values]
+    out: List[float] = []
+    for value in measured:
+        out.append(0.0 if value is None else round(value / total, 6))
+    return out
 
 
 def normalize_day_record(record: Dict[str, Any]) -> bool:
@@ -118,7 +141,7 @@ def normalize_day_record(record: Dict[str, Any]) -> bool:
     changed = False
     base = list(record.get("hourly_base_kwh") or [0.0] * HOURS_PER_DAY)
     if "total_base_kwh" not in record:
-        record["total_base_kwh"] = round(sum(float(x) for x in base), 4)
+        record["total_base_kwh"] = round(_sum_measured_hours(base), 4)
         changed = True
     if "hourly_base_pct" not in record:
         record["hourly_base_pct"] = _hourly_fractions(base)
@@ -145,6 +168,30 @@ _history_cache: Dict[str, Any] = {
 }
 
 
+def history_lock_path(base_dir: str) -> Path:
+    return history_path(base_dir).with_name("consumption_history.json.lock")
+
+
+def history_file_lock(base_dir: str):
+    """Prozessübergreifende Sperre für jeden Schreiber von consumption_history.json."""
+    import fcntl
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _locked():
+        path = history_lock_path(base_dir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
+    return _locked()
+
+
 def load_history(base_dir: str) -> Dict[str, Any]:
     """Lädt Verbrauchsarchiv – einmal cachen (pro Tick sonst 10k× JSON-Parse)."""
     path = history_path(base_dir)
@@ -164,8 +211,12 @@ def load_history(base_dir: str) -> Dict[str, Any]:
             # Kopie vermeiden – Aufrufer mutieren selten; save_history invalidiert.
             return _history_cache["data"]
         data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return empty_history()
+    except Exception as exc:
+        # Eine beschädigte Datei nicht durch ein leeres Archiv ersetzen.
+        cached = _history_cache.get("data")
+        if isinstance(cached, dict) and _history_cache.get("path") == str(path.resolve()):
+            return cached
+        raise RuntimeError(f"consumption_history.json unlesbar: {exc}") from exc
     data.setdefault("days", [])
     data.setdefault("weekday_profiles", {})
     for w in range(7):
@@ -190,7 +241,11 @@ def load_history(base_dir: str) -> Dict[str, Any]:
 def save_history(base_dir: str, history: Dict[str, Any]) -> None:
     path = history_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
+    payload = json.dumps(history, indent=2, ensure_ascii=False)
+    with history_file_lock(base_dir):
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(path)
     try:
         st = path.stat()
         _history_cache["path"] = str(path.resolve())
@@ -226,6 +281,26 @@ def integrate_kw_by_hour(samples: List[Dict[str, Any]], key: str, default: float
     return [round(v, 4) for v in result]
 
 
+def _hours_with_samples(samples: List[Dict[str, Any]]) -> set:
+    covered = set()
+    for sample in samples or []:
+        if not isinstance(sample, dict):
+            continue
+        try:
+            minute = int(float(sample.get("m")))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= minute < HOURS_PER_DAY * 60:
+            covered.add(minute // 60)
+    return covered
+
+
+def _last_elapsed_hour(day_str: str) -> int:
+    if day_str != date.today().isoformat():
+        return HOURS_PER_DAY - 1
+    return datetime.now().hour
+
+
 def build_day_record(day_str: str, samples: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Erzeugt Tagesdatensatz aus Minuten-Samples."""
     try:
@@ -235,8 +310,19 @@ def build_day_record(day_str: str, samples: List[Dict[str, Any]]) -> Dict[str, A
     hourly_verbrauch = integrate_role_consumption_by_hour(samples)
     hourly_total, hourly_miner, hourly_base = integrate_base_miner_kwh_by_hour(samples)
     hourly_hydro = integrate_kw_by_hour(samples, "hydro_kw")
-    total = round(sum(hourly_verbrauch), 4)
-    total_base = round(sum(hourly_base), 4)
+    covered = _hours_with_samples(samples)
+    last_hour = _last_elapsed_hour(day_str)
+    missing_hours = []
+    for hour in range(HOURS_PER_DAY):
+        if hour > last_hour:
+            continue
+        if hour not in covered:
+            hourly_verbrauch[hour] = None
+            hourly_base[hour] = None
+            hourly_total[hour] = None
+            missing_hours.append(hour)
+    total = round(_sum_measured_hours(hourly_verbrauch), 4)
+    total_base = round(_sum_measured_hours(hourly_base), 4)
     hourly_pct = _hourly_fractions(hourly_verbrauch)
     hourly_base_pct = _hourly_fractions(hourly_base)
     return {
@@ -247,6 +333,8 @@ def build_day_record(day_str: str, samples: List[Dict[str, Any]]) -> Dict[str, A
         "hourly_verbrauch_kwh": hourly_verbrauch,
         "hourly_verbrauch_pct": hourly_pct,
         "hourly_base_kwh": hourly_base,
+        "missing_hours": missing_hours,
+        "series_incomplete": bool(missing_hours),
         "hourly_base_pct": hourly_base_pct,
         "hourly_hydro_kwh": hourly_hydro,
     }
@@ -279,10 +367,10 @@ def update_weekday_profiles(
         for d in matching:
             normalize_day_record(d)
             for h in range(HOURS_PER_DAY):
-                base_sum[h] += float((d.get("hourly_base_kwh") or [0] * HOURS_PER_DAY)[h])
-                hydro_sum[h] += float((d.get("hourly_hydro_kwh") or [0] * HOURS_PER_DAY)[h])
-                pct_sum[h] += float((d.get("hourly_verbrauch_pct") or [0] * HOURS_PER_DAY)[h])
-                base_pct_sum[h] += float((d.get("hourly_base_pct") or [0] * HOURS_PER_DAY)[h])
+                base_sum[h] += _hour_value((d.get("hourly_base_kwh") or [0] * HOURS_PER_DAY)[h]) or 0.0
+                hydro_sum[h] += _hour_value((d.get("hourly_hydro_kwh") or [0] * HOURS_PER_DAY)[h]) or 0.0
+                pct_sum[h] += _hour_value((d.get("hourly_verbrauch_pct") or [0] * HOURS_PER_DAY)[h]) or 0.0
+                base_pct_sum[h] += _hour_value((d.get("hourly_base_pct") or [0] * HOURS_PER_DAY)[h]) or 0.0
         lookback = resolve_profile_lookback_days(lookback_days)
         profiles[str(w)] = {
             "hourly_base_kwh_avg": [round(v / n, 4) for v in base_sum],
@@ -328,7 +416,7 @@ def trim_fifo(history: Dict[str, Any], max_days: int) -> None:
 def _measured_base_hours(hourly: Any) -> int:
     if not isinstance(hourly, list):
         return 0
-    return sum(1 for value in hourly if float(value or 0) > 0.02)
+    return sum(1 for value in hourly if (_hour_value(value) or 0) > 0.02)
 
 
 def _archive_should_replace(existing: Dict[str, Any], record: Dict[str, Any]) -> bool:
@@ -549,8 +637,18 @@ def seed_today_consumption_history(base_dir: str) -> Dict[str, Any]:
     if day_str != date.today().isoformat() or len(samples) < 2:
         return {"ok": False, "error": "Keine ausreichende Tages-Zeitreihe für heute."}
 
+    try:
+        from energy_timeseries_24h import backfill_missing_morning_minutes
+
+        backfill_missing_morning_minutes(base_dir)
+        from energy_timeseries_24h import load_timeseries_state
+
+        ts = load_timeseries_state(base_dir)
+        samples = list(ts.get("samples") or [])
+    except Exception:
+        pass
     # Nur die bisher gemessene Rollensumme speichern. Fehlende Stunden
-    # bleiben 0 und werden nicht mit einem Tagesmittel aufgefüllt.
+    # bleiben Lücken und werden nicht als 0-kWh-Stunden gezählt.
     record = build_day_record(day_str, samples)
     record["seeded"] = True
     record["seeded_at"] = datetime.now().isoformat(timespec="seconds")
@@ -623,10 +721,10 @@ def get_weekday_profile(
     for d in days:
         normalize_day_record(d)
         for h in range(HOURS_PER_DAY):
-            base_sum[h] += float((d.get("hourly_base_kwh") or [0] * HOURS_PER_DAY)[h])
-            hydro_sum[h] += float((d.get("hourly_hydro_kwh") or [0] * HOURS_PER_DAY)[h])
-            pct_sum[h] += float((d.get("hourly_verbrauch_pct") or [0] * HOURS_PER_DAY)[h])
-            base_pct_sum[h] += float((d.get("hourly_base_pct") or [0] * HOURS_PER_DAY)[h])
+            base_sum[h] += _hour_value((d.get("hourly_base_kwh") or [0] * HOURS_PER_DAY)[h]) or 0.0
+            hydro_sum[h] += _hour_value((d.get("hourly_hydro_kwh") or [0] * HOURS_PER_DAY)[h]) or 0.0
+            pct_sum[h] += _hour_value((d.get("hourly_verbrauch_pct") or [0] * HOURS_PER_DAY)[h]) or 0.0
+            base_pct_sum[h] += _hour_value((d.get("hourly_base_pct") or [0] * HOURS_PER_DAY)[h]) or 0.0
     n = len(days)
     return {
         "hourly_base_kwh_avg": [round(v / n, 4) for v in base_sum],
@@ -957,13 +1055,14 @@ def actual_total_consumption_kwh(
         if ts.get("date") != end.date().isoformat():
             samples = []
     except Exception:
-        samples = []
+        raise
 
     start_m = start.hour * 60 + start.minute + start.second / 60.0
     if start.date() < end.date():
         start_m = 0.0
     end_m = end.hour * 60 + end.minute + end.second / 60.0
-    return round(_integrate_actual_betrieb_kwh(samples, start_m, end_m), 4)
+    measured = round(_integrate_actual_betrieb_kwh(samples, start_m, end_m), 4)
+    return measured
 
 
 def integrate_base_consumption_window(

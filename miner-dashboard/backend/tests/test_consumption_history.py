@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
@@ -55,7 +56,10 @@ class TestConsumptionHistory(unittest.TestCase):
         self.assertLess(record["hourly_base_kwh"][8], record["hourly_verbrauch_kwh"][8])
         self.assertAlmostEqual(sum(record["hourly_base_pct"]), 1.0, places=4)
         self.assertAlmostEqual(sum(record["hourly_verbrauch_pct"]), 1.0, places=4)
-        self.assertEqual(record["total_base_kwh"], sum(record["hourly_base_kwh"]))
+        measured = [value for value in record["hourly_base_kwh"] if value is not None]
+        self.assertEqual(record["total_base_kwh"], round(sum(measured), 4))
+        self.assertIsNone(record["hourly_verbrauch_kwh"][0])
+        self.assertIn(0, record["missing_hours"])
 
     def test_segment_base_plus_miner_equals_total(self):
         samples = [
@@ -212,7 +216,12 @@ class TestConsumptionHistory(unittest.TestCase):
             day = load_history(tmp)["days"][0]
             self.assertTrue(day.get("seeded"))
             self.assertAlmostEqual(day["total_verbrauch_kwh"], 2.0, places=3)
-            self.assertEqual(day["hourly_verbrauch_kwh"][2:], [0.0] * 22)
+            now_hour = datetime.now().hour
+            for hour in range(2, 24):
+                if hour <= now_hour:
+                    self.assertIsNone(day["hourly_verbrauch_kwh"][hour])
+                else:
+                    self.assertEqual(day["hourly_verbrauch_kwh"][hour], 0.0)
 
     def test_seed_does_not_replace_archived_day(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -803,6 +812,69 @@ class TestLoadScheduler(unittest.TestCase):
         ]
         filtered = apply_device_runtime_guards(actions, state, config)
         self.assertEqual(len(filtered), 1)
+
+
+    def test_missing_morning_hours_stay_gaps_not_zero(self):
+        today = date.today().isoformat()
+        samples = [
+            {"m": 636, "betrieb": 3.0, "miner_kw": 0.0},
+            {"m": 637, "betrieb": 3.0, "miner_kw": 0.0},
+        ]
+        record = build_day_record(today, samples)
+        self.assertIsNone(record["hourly_verbrauch_kwh"][0])
+        self.assertIsNone(record["hourly_base_kwh"][9])
+        self.assertIn(0, record["missing_hours"])
+        self.assertTrue(record["series_incomplete"])
+        self.assertNotEqual(record["hourly_verbrauch_kwh"][0], 0)
+
+    def test_measured_zero_hour_stays_zero(self):
+        today = date.today().isoformat()
+        samples = [{"m": minute, "betrieb": 0.0, "miner_kw": 0.0} for minute in range(0, 60)]
+        record = build_day_record(today, samples)
+        self.assertEqual(record["hourly_verbrauch_kwh"][0], 0.0)
+        self.assertNotIn(0, record["missing_hours"])
+
+
+class TestTimeseriesBackfill(unittest.TestCase):
+    def test_backfill_uses_both_load_sensors_and_keeps_later_minutes(self):
+        from energy_timeseries_24h import backfill_missing_morning_minutes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["MINER_RAM_CACHE"] = "0"
+            em = Path(tmp) / "energy_monitor"
+            em.mkdir(parents=True)
+            today = date.today().isoformat()
+            (em / "energy_timeseries_24h.json").write_text(
+                json.dumps(
+                    {
+                        "date": today,
+                        "samples": [
+                            {"m": 636, "betrieb": 2.7},
+                            {"m": 637, "betrieb": 2.8},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (em / "load_sensor_raw_24h.json").write_text(
+                json.dumps(
+                    {
+                        "date": today,
+                        "minutes": {
+                            "0": {"ups_kw": 1.2, "load_kw": 0.8},
+                            "1": {"ups_kw": 1.0, "load_kw": None},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = backfill_missing_morning_minutes(tmp)
+            self.assertEqual(result["filled"], 1)
+            state = json.loads((em / "energy_timeseries_24h.json").read_text(encoding="utf-8"))
+            by_m = {int(row["m"]): row for row in state["samples"]}
+            self.assertAlmostEqual(by_m[0]["betrieb"], 2.0)
+            self.assertNotIn(1, by_m)
+            self.assertEqual(by_m[636]["betrieb"], 2.7)
 
 
 if __name__ == "__main__":
