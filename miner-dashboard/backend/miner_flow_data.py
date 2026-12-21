@@ -282,18 +282,101 @@ def _collect_role_contributions(
     return sums, custom_fields, details
 
 
+def flow_roles_status() -> Dict[str, Any]:
+    """Startprüfung: ohne flow_roles gibt es keine Ersatzwerte."""
+    try:
+        import flow_roles
+
+        roles = tuple(getattr(flow_roles, "FLOW_ROLES", ()) or ())
+        if roles != ("erzeugung", "netz", "speicher", "verbraucher"):
+            return {
+                "ok": False,
+                "library_ok": False,
+                "error": "flow_roles.py liefert nicht die vier Rollen.",
+            }
+        return {"ok": True, "library_ok": True, "roles": list(roles), "error": ""}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "library_ok": False,
+            "error": f"Rollenbibliothek flow_roles fehlt oder ist unlesbar: {exc}",
+        }
+
+
+def load_role_snapshot(
+    base_dir: str,
+    battery_soc_loader: Optional[Callable[[], Optional[str]]] = None,
+    battery_power_kw: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Eine Live-Quelle: nur role_sums plus SOC. Keine Kachel-Fallbacks."""
+    status = flow_roles_status()
+    empty = {
+        "ok": False,
+        "library_ok": bool(status.get("library_ok")),
+        "error": status.get("error") or "Rollenübersicht nicht verfügbar.",
+        "erzeugung_kw": None,
+        "netz_kw": None,
+        "speicher_kw": None,
+        "verbraucher_kw": None,
+        "soc_percent": None,
+        "role_sums": {},
+        "flow": {},
+    }
+    if not status.get("ok"):
+        return empty
+    try:
+        flow = build_flow_response(
+            base_dir,
+            battery_soc_loader=battery_soc_loader,
+            battery_power_kw=battery_power_kw,
+        )
+        apply_direct_role_alignment(flow)
+    except Exception as exc:
+        empty["error"] = f"Rollenübersicht nicht lesbar: {exc}"
+        return empty
+    soc = None
+    raw_soc = flow.get("battery_soc")
+    if raw_soc not in (None, "", "n/a", "NA"):
+        try:
+            soc = float(str(raw_soc).replace("%", "").replace(",", ".").strip())
+        except (TypeError, ValueError):
+            soc = None
+    if soc is None:
+        try:
+            numbers = direct_role_numbers()
+            if numbers and numbers.get("soc_percent") is not None:
+                soc = float(numbers["soc_percent"])
+        except Exception:
+            soc = None
+    sums = {
+        "erzeugung": role_sum_if_present(flow, "erzeugung"),
+        "netz": role_sum_if_present(flow, "netz"),
+        "speicher": role_sum_if_present(flow, "speicher"),
+        "verbraucher": role_sum_if_present(flow, "verbraucher"),
+    }
+    return {
+        "ok": True,
+        "library_ok": True,
+        "error": "",
+        "erzeugung_kw": sums["erzeugung"],
+        "netz_kw": sums["netz"],
+        "speicher_kw": sums["speicher"],
+        "verbraucher_kw": sums["verbraucher"],
+        "soc_percent": soc,
+        "role_sums": sums,
+        "flow": flow,
+    }
+
+
 def compute_aktueller_verbrauch_kw(
     base_dir: str,
     battery_power_kw: Optional[float] = None,
 ) -> Optional[str]:
-    numbers = direct_role_numbers()
-    if numbers and numbers.get("house_kw") is not None:
-        return _format_direct_kw(numbers["house_kw"])
-    flow = build_flow_response(
-        base_dir, battery_soc_loader=None, battery_power_kw=battery_power_kw
-    )
-    v = flow.get("verbrauch_gesamt")
-    return v if v and v != "n/a" else None
+    snap = load_role_snapshot(base_dir, battery_power_kw=battery_power_kw)
+    value = snap.get("verbraucher_kw")
+    if value is None:
+        return None
+    return _format_direct_kw(value)
 
 
 def build_flow_response(
@@ -823,7 +906,14 @@ def apply_direct_role_alignment(
     for point, value in point_values.items():
         if point in seen or value is None or point in hidden:
             continue
-        updated.append({"point": point, "role": defaults[point], "kw": round(float(value), 3)})
+        # Nur sichtbare Punkte, mit der konfigurierten Rolle, nicht mit einem Default.
+        try:
+            from flow_roles import builtin_role
+
+            role = builtin_role(_load_dash_cfg(), point)
+        except Exception:
+            role = defaults[point]
+        updated.append({"point": point, "role": role, "kw": round(float(value), 3)})
     flow["role_details"] = updated
 
     from flow_roles import add_to_role_sum, empty_role_sums

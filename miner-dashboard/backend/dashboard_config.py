@@ -414,8 +414,6 @@ def _consumer_point_kw(flow: Dict[str, Any], point: str) -> Optional[float]:
         custom = flow.get("custom_fields") if isinstance(flow.get("custom_fields"), dict) else {}
         entry = custom.get(fid) if isinstance(custom.get(fid), dict) else {}
         return finite_number(entry.get("value_kw"))
-    if point == "wohnhaus":
-        return finite_number(flow.get("haus"))
     return None
 
 
@@ -751,6 +749,22 @@ def sync_flow_role_pies(cfg: Dict[str, Any]) -> Dict[str, Any]:
         ) and "computed.grid_bezug" not in wanted_gen:
             sl["enabled"] = False
     cfg["pie_generation"] = pie_gen
+    cfg["pie_produktion"] = [
+        dict(sl) for sl in pie_gen if sl.get("enabled") and sl.get("managed") == "producer"
+    ]
+    cfg["pie_netz"] = [
+        dict(sl) for sl in pie_gen if sl.get("enabled") and sl.get("managed") == "grid"
+    ]
+    cfg["pie_batterie"] = [
+        dict(sl) for sl in pie_gen if sl.get("enabled") and sl.get("managed") == "storage"
+    ]
+    cfg["pie_verbraucher"] = [
+        dict(sl)
+        for sl in (cfg.get("pie_consumption") or pie_con)
+        if isinstance(sl, dict)
+        and sl.get("enabled")
+        and sl.get("managed") == "consumer"
+    ]
     return cfg
 
 
@@ -899,7 +913,7 @@ def load_config() -> Dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            return sync_wohnhaus_direct_series(normalize_config(data))
+            return sync_flow_role_pies(sync_wohnhaus_direct_series(normalize_config(data)))
     except Exception:
         pass
     return cfg

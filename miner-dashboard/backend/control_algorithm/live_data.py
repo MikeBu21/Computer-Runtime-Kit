@@ -3,221 +3,63 @@
 from __future__ import annotations
 
 import json
-import os
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from control_algorithm.config import BACKEND_DIR
 
 
-def _parse_float(raw: Any) -> Optional[float]:
-    from solarman_sensors import finite_number
-
-    return finite_number(raw)
-
-
 def load_live_snapshot(base_dir: Optional[str] = None) -> Dict[str, Any]:
     base = base_dir or str(BACKEND_DIR)
     try:
-        from dashboard_battery import load_battery_data, load_battery_soc
-        from miner_flow_data import build_flow_response
+        from miner_flow_data import _format_direct_kw, load_role_snapshot
 
-        bat = load_battery_data()
-        flow = build_flow_response(
-            base,
-            load_battery_soc,
-            bat.get("power_kw"),
-        )
-        flow["battery_soc"] = bat.get("soc") or flow.get("battery_soc")
-        flow["battery_power_kw"] = bat.get("power_kw")
-
-        role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else {}
-        roles = flow.get("flow_point_roles") if isinstance(flow.get("flow_point_roles"), dict) else {}
-
-        pv_raw = _parse_float(flow.get("pv"))
-        hydro_raw = _parse_float(flow.get("hydro") or flow.get("wasserkraft"))
-        grid_raw = _parse_float(flow.get("grid"))
-        battery_power = bat.get("power_kw")
-        soc = _parse_float(flow.get("battery_soc") or bat.get("soc"))
-        pv_known = pv_raw
-        grid_known = _parse_float(role_sums.get("netz"))
-        if grid_known is None:
-            grid_known = grid_raw
-        try:
-            from bms_handoff import snapshot_is_stale
-
-            snap_stale = snapshot_is_stale()
-        except Exception:
-            snap_stale = True
-        ha_usable = (
-            not snap_stale
-            and soc is not None
-            and pv_known is not None
-            and grid_known is not None
-        )
-
-        # Frische Direktlesung gilt auch dann, wenn die HA-Datei gerade
-        # angefasst wurde. Fehlende Werte bleiben None und werden nicht 0.
-        direct_numbers = None
-        try:
-            from bms_handoff import direct_is_fresh, last_direct
-            from miner_flow_data import direct_role_numbers
-
-            sample = last_direct()
-            from solarman_sensors import readings_expired
-
-            if sample and not readings_expired(sample.get("sampled_at")):
-                direct_numbers = direct_role_numbers(sample)
-        except Exception:
-            direct_numbers = None
-
-        if direct_numbers is not None:
-            try:
-                from miner_flow_data import apply_direct_role_alignment, role_sum_if_present
-
-                apply_direct_role_alignment(flow, sample)
-                role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else dict(role_sums)
-            except Exception:
-                role_sum_if_present = None
-            soc = direct_numbers.get("soc_percent")
-            pv_kw = (
-                role_sum_if_present(flow, "erzeugung")
-                if role_sum_if_present
-                else direct_numbers.get("pv_kw")
+        snap = load_role_snapshot(base)
+        if not snap.get("ok"):
+            return _apply_watchdog(
+                {
+                    "error": snap.get("error") or "Rollenbibliothek fehlt.",
+                    "library_ok": False,
+                    "soc_percent": None,
+                    "pv_kw": None,
+                    "grid_kw": None,
+                    "verbrauch_kw": None,
+                    "house_kw": None,
+                    "battery_power_kw": None,
+                    "measurements_usable": False,
+                    "miner_status": _combined_device_status(),
+                    "role_sums": {},
+                },
+                False,
             )
-            if pv_kw is None:
-                pv_kw = direct_numbers.get("pv_kw")
-            grid_kw = (
-                role_sum_if_present(flow, "netz")
-                if role_sum_if_present
-                else direct_numbers.get("grid_kw")
-            )
-            if grid_kw is None:
-                grid_kw = direct_numbers.get("grid_kw")
-            battery_power = (
-                role_sum_if_present(flow, "speicher")
-                if role_sum_if_present
-                else direct_numbers.get("battery_kw")
-            )
-            if battery_power is None:
-                battery_power = direct_numbers.get("battery_kw")
-            # Verbrauch ist nur die Rollenübersicht Verbraucher, mit den
-            # eingestellten Plus-/Minus-Sensoren. Kein einzelner Lastsensor.
-            house_kw = (
-                role_sum_if_present(flow, "verbraucher")
-                if role_sum_if_present
-                else None
-            )
-            verbrauch = house_kw
-            erzeugung_kw = pv_kw
-            hydro_kw = hydro_raw
-            measurements_usable = (
-                soc is not None and pv_kw is not None and grid_kw is not None
-            )
-            if house_kw is None:
-                aktuell = None
-            else:
-                from miner_flow_data import _format_direct_kw
-
-                aktuell = _format_direct_kw(house_kw)
-            snapshot = {
-                "measurements_usable": measurements_usable,
-                "soc_percent": soc,
-                "pv_kw": pv_kw,
-                "grid_kw": grid_kw,
-                "verbrauch_kw": verbrauch,
-                "battery_power_kw": battery_power,
-                "house_kw": house_kw,
-                "wohnhaus_kw": house_kw,
-                "hydro_kw": hydro_kw,
-                "erzeugung_kw": erzeugung_kw,
-                "role_sums": role_sums,
-                "miner_status": _combined_device_status(),
-                "aktueller_verbrauch_kw": aktuell,
-            }
-            return _apply_watchdog(snapshot, ha_usable)
-
-        measurements_usable = ha_usable
-
-        erzeugung_kw = _parse_float(role_sums.get("erzeugung"))
-        if erzeugung_kw is None and pv_raw is not None and hydro_raw is not None:
-            erzeugung_kw = pv_raw + hydro_raw
-
-        # Zusatz-Produzenten (Rolle Erzeugung) in pv_kw falten, damit bestehende
-        # pv_kw-/pv+hydro-Pfade die Rollensumme sehen, ohne Hydro-Forecast zu brechen.
-        hydro_in_erz = hydro_raw if roles.get("wasserkraft", "erzeugung") == "erzeugung" else None
-        pv_in_erz = pv_raw if roles.get("pv", "erzeugung") == "erzeugung" else None
-        if erzeugung_kw is None or pv_in_erz is None:
-            pv_kw = pv_in_erz
-        else:
-            extra_erz = float(erzeugung_kw) - pv_in_erz - (hydro_in_erz or 0.0)
-            pv_kw = pv_in_erz + max(0.0, extra_erz)
-        hydro_kw = hydro_in_erz
-
-        grid_kw = _parse_float(role_sums.get("netz"))
-        if grid_kw is None:
-            grid_kw = grid_raw
-
-        # Hauslast und Tagesverbrauch = Rollenübersicht Verbraucher.
-        house_kw = _parse_float(role_sums.get("verbraucher"))
-        verbrauch = house_kw
-
-        bat_role = _parse_float(role_sums.get("speicher"))
-        if bat_role is not None:
-            battery_power = bat_role
-
-        if not measurements_usable:
-            try:
-                from bms_handoff import direct_is_fresh, last_direct
-
-                direct = last_direct()
-            except Exception:
-                direct = {}
-            try:
-                from solarman_sensors import readings_expired
-
-                held = bool(direct) and not readings_expired(direct.get("sampled_at"))
-            except Exception:
-                held = direct_is_fresh(direct)
-            if held:
-                soc = direct.get("soc_percent")
-                pv_known = direct.get("pv_kw")
-                grid_known = direct.get("grid_kw")
-                if direct.get("battery_kw") is not None:
-                    battery_power = direct.get("battery_kw")
-                pv_kw = pv_known
-                grid_kw = grid_known
-                measurements_usable = (
-                    soc is not None and pv_known is not None and grid_known is not None
-                )
-            else:
-                pv_kw = pv_known
-                grid_kw = grid_known
-                measurements_usable = False
-        if soc is None or pv_kw is None or grid_kw is None:
-            measurements_usable = False
+        pv_kw = snap.get("erzeugung_kw")
+        grid_kw = snap.get("netz_kw")
+        battery_power = snap.get("speicher_kw")
+        house_kw = snap.get("verbraucher_kw")
+        soc = snap.get("soc_percent")
+        measurements_usable = soc is not None and pv_kw is not None and grid_kw is not None
+        aktuell = None if house_kw is None else _format_direct_kw(house_kw)
         snapshot = {
             "measurements_usable": measurements_usable,
+            "library_ok": True,
             "soc_percent": soc,
             "pv_kw": pv_kw,
             "grid_kw": grid_kw,
-            "verbrauch_kw": verbrauch,
+            "verbrauch_kw": house_kw,
             "battery_power_kw": battery_power,
             "house_kw": house_kw,
             "wohnhaus_kw": house_kw,
-            "hydro_kw": hydro_kw,
-            "erzeugung_kw": erzeugung_kw,
-            "role_sums": role_sums,
+            "hydro_kw": None,
+            "erzeugung_kw": pv_kw,
+            "role_sums": snap.get("role_sums") or {},
             "miner_status": _combined_device_status(),
-            "aktueller_verbrauch_kw": flow.get("verbrauch_gesamt")
-            if flow.get("verbrauch_gesamt") not in (None, "", "n/a")
-            else None,
+            "aktueller_verbrauch_kw": aktuell,
         }
-        return _apply_watchdog(snapshot, ha_usable)
+        return _apply_watchdog(snapshot, False)
     except Exception as e:
         return _apply_watchdog(
             {
                 "error": str(e),
+                "library_ok": False,
                 "soc_percent": None,
                 "pv_kw": None,
                 "grid_kw": None,
@@ -264,13 +106,39 @@ def _combined_device_status() -> Dict[str, str]:
 
 
 def get_actual_pv_kwh_today(base_dir: Optional[str] = None) -> float:
+    """Gemessene Tageserzeugung aus der Rolle Erzeugung, nicht aus der PV-Kachel."""
     base = base_dir or str(BACKEND_DIR)
+    try:
+        from energy_timeseries_24h import load_timeseries_state
+
+        ts = load_timeseries_state(base)
+        samples = list(ts.get("samples") or [])
+        total = 0.0
+        used = 0
+        for i in range(1, len(samples)):
+            s0, s1 = samples[i - 1], samples[i]
+            if s0.get("erzeugung") is None or s1.get("erzeugung") is None:
+                continue
+            m0 = float(s0.get("m") or 0)
+            m1 = float(s1.get("m") or 0)
+            if m1 <= m0:
+                continue
+            avg = (float(s0["erzeugung"]) + float(s1["erzeugung"])) / 2.0
+            total += max(0.0, avg) * ((m1 - m0) / 60.0)
+            used += 1
+        if used:
+            return round(total, 4)
+    except Exception:
+        pass
     try:
         from energy_stats_24h import get_stats_24h
 
         stats = get_stats_24h(base)
+        totals = stats.get("totals") or {}
+        if totals.get("erzeugung_gesamt_kwh") is not None:
+            return float(totals.get("erzeugung_gesamt_kwh") or 0)
         gen = stats.get("generation") or stats.get("generation_kwh") or {}
-        return float(gen.get("pv", 0) or 0)
+        return float(gen.get("pv", 0) or 0) + float(gen.get("hydro", 0) or 0)
     except Exception:
         from control_algorithm.paths import energy_file
 
@@ -279,7 +147,7 @@ def get_actual_pv_kwh_today(base_dir: Optional[str] = None) -> float:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 g = data.get("generation_kwh") or {}
-                return float(g.get("pv", 0) or 0)
+                return float(g.get("pv", 0) or 0) + float(g.get("hydro", 0) or 0)
             except Exception:
                 pass
     return 0.0

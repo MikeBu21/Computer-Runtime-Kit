@@ -53,12 +53,22 @@ class ControlLoggerReadTests(unittest.TestCase):
             "pv_kw": 1.225,
             "sampled_at": 10**10,
         }
+        role_snap = {
+            "ok": True,
+            "library_ok": True,
+            "erzeugung_kw": 1.225,
+            "netz_kw": 0.018,
+            "speicher_kw": 0.18,
+            "verbraucher_kw": 1.4,
+            "soc_percent": 41.0,
+            "error": "",
+        }
         with mock.patch("bms_handoff.last_direct", return_value=sample), mock.patch(
             "bms_handoff.direct_is_fresh", return_value=True
         ), mock.patch.object(bms_seite, "read_solarman_holding") as read, mock.patch(
             "energy_monitor.ha_live_reader.load_snapshot",
             side_effect=AssertionError("kein Home Assistant"),
-        ), mock.patch.object(bms_seite, "_configured_flow", return_value=None):
+        ), mock.patch("miner_flow_data.load_role_snapshot", return_value=role_snap):
             powers = bms_seite.read_control_logger_powers()
             live = bms_seite._read_live_now()
 
@@ -67,11 +77,12 @@ class ControlLoggerReadTests(unittest.TestCase):
         self.assertEqual(powers["grid_kw"], 0.018)
         self.assertEqual(powers["soc_percent"], 41.0)
         self.assertEqual(powers["battery_kw"], 0.18)
-        self.assertEqual(live["source"], "direct")
+        self.assertEqual(live["source"], "role_sums")
         self.assertEqual(live["pv_kw"], 1.225)
         self.assertEqual(live["grid_kw"], 0.018)
         self.assertEqual(live["soc_percent"], 41.0)
         self.assertEqual(live["battery_kw"], 0.18)
+        self.assertEqual(live["load_kw"], 1.4)
 
     def test_missing_snapshot_does_not_read_modbus_or_scraper(self):
         with mock.patch("bms_handoff.last_direct", return_value={}), mock.patch(
@@ -81,8 +92,18 @@ class ControlLoggerReadTests(unittest.TestCase):
             side_effect=FileNotFoundError("weg"),
         ):
             with mock.patch.object(bms_seite, "read_solarman_holding") as read:
-                with mock.patch.object(bms_seite, "_configured_flow", return_value=None), mock.patch.object(
-                    bms_seite, "_configured_house_kw", return_value=0.4
+                with mock.patch(
+                    "miner_flow_data.load_role_snapshot",
+                    return_value={
+                        "ok": False,
+                        "library_ok": True,
+                        "soc_percent": None,
+                        "speicher_kw": None,
+                        "netz_kw": None,
+                        "erzeugung_kw": None,
+                        "verbraucher_kw": None,
+                        "error": "Rollenübersicht nicht lesbar",
+                    },
                 ):
                     with mock.patch("ha_device_control.read_ha_entity_state") as ha:
                         with mock.patch("dashboard_battery.load_battery_data") as battery:
@@ -98,8 +119,8 @@ class ControlLoggerReadTests(unittest.TestCase):
         self.assertIsNone(live["battery_kw"])
         self.assertIsNone(live["grid_kw"])
         self.assertIsNone(live["pv_kw"])
-        self.assertEqual(live["load_kw"], 0.4)
-        self.assertEqual(live["source"], "direct")
+        self.assertIsNone(live["load_kw"])
+        self.assertEqual(live["source"], "role_sums")
         read.assert_not_called()
         ha.assert_not_called()
         battery.assert_not_called()

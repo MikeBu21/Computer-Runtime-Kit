@@ -2903,27 +2903,20 @@ _sampler_started = False
 
 
 def _read_live_now() -> Dict[str, Any]:
-    """Ladestand, Batterie, PV und Netz nur aus der direkten Lesung."""
-    from bms_handoff import direct_is_fresh, last_direct
+    """Leistungswerte nur aus der Rollenübersicht. SOC bleibt die Direktlesung."""
+    from miner_flow_data import load_role_snapshot
 
-    direct = last_direct()
-    fresh = direct_is_fresh(direct)
-    flow = _configured_flow()
-    try:
-        from miner_flow_data import role_sum_if_present
-    except Exception:
-        role_sum_if_present = None
-    role_pv = role_sum_if_present(flow, "erzeugung") if role_sum_if_present else None
-    role_grid = role_sum_if_present(flow, "netz") if role_sum_if_present else None
-    role_battery = role_sum_if_present(flow, "speicher") if role_sum_if_present else None
-    role_load = role_sum_if_present(flow, "verbraucher") if role_sum_if_present else None
+    snap = load_role_snapshot(str(BACKEND_DIR))
+    soc = snap.get("soc_percent")
     return {
-        "soc_percent": direct.get("soc_percent") if fresh else None,
-        "battery_kw": role_battery if role_battery is not None else (direct.get("battery_kw") if fresh else None),
-        "grid_kw": role_grid if role_grid is not None else (direct.get("grid_kw") if fresh else None),
-        "pv_kw": role_pv if role_pv is not None else (direct.get("pv_kw") if fresh else None),
-        "load_kw": role_load if role_load is not None else _configured_house_kw(),
-        "source": "direct",
+        "soc_percent": soc,
+        "battery_kw": snap.get("speicher_kw") if snap.get("ok") else None,
+        "grid_kw": snap.get("netz_kw") if snap.get("ok") else None,
+        "pv_kw": snap.get("erzeugung_kw") if snap.get("ok") else None,
+        "load_kw": snap.get("verbraucher_kw") if snap.get("ok") else None,
+        "source": "role_sums",
+        "library_ok": bool(snap.get("library_ok")),
+        "library_error": snap.get("error") or "",
     }
 
 
@@ -3785,20 +3778,8 @@ def _configured_role_kw(role: str) -> Optional[float]:
 
 
 def _configured_house_kw() -> Optional[float]:
-    """Hauslast: Summe aller Felder mit Rolle Verbraucher."""
-    summed = _configured_role_kw("verbraucher")
-    if summed is not None:
-        return summed
-    try:
-        from miner_flow_data import build_flow_response
-
-        flow = build_flow_response(str(BACKEND_DIR))
-        raw = flow.get("verbrauch_gesamt")
-        if raw in (None, "", "n/a"):
-            return None
-        return round(float(str(raw).replace(",", ".").strip()), 3)
-    except Exception:
-        return None
+    """Hauslast: nur die Rollensumme Verbraucher."""
+    return _configured_role_kw("verbraucher")
 
 
 def _house_load_kw(live: Optional[Dict[str, Any]]) -> Optional[float]:

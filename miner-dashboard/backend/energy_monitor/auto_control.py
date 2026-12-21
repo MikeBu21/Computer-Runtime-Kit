@@ -208,14 +208,11 @@ def _read_kelag_from_ha() -> Optional[float]:
         backend = str(_BACKEND_DIR)
         if backend not in sys.path:
             sys.path.insert(0, backend)
-        from bms_handoff import direct_is_fresh, last_direct
-        from miner_flow_data import direct_role_numbers
+        from miner_flow_data import load_role_snapshot
 
-        sample = last_direct()
-        if direct_is_fresh(sample):
-            numbers = direct_role_numbers(sample)
-            if numbers and numbers.get("grid_kw") is not None:
-                return float(numbers["grid_kw"])
+        snap = load_role_snapshot(str(_BACKEND_DIR))
+        if snap.get("ok") and snap.get("netz_kw") is not None:
+            return float(snap["netz_kw"])
     except Exception:
         pass
     try:

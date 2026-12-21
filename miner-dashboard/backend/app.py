@@ -3193,7 +3193,18 @@ def _dashboard_monatsspitze():
 @app.route('/flow_data')
 def flow_data():
     # Kacheln und die vier Rollensummen lesen dieselbe direkte Sensorliste.
+    from miner_flow_data import flow_roles_status
+
+    lib = flow_roles_status()
+    if not lib.get("ok"):
+        return jsonify({
+            "ok": False,
+            "library_ok": False,
+            "error": lib.get("error") or "Rollenbibliothek flow_roles fehlt.",
+            "role_sums": {},
+        }), 503
     flow = build_flow_response(os.path.dirname(__file__), load_battery_soc, None)
+    flow["library_ok"] = True
     try:
         from control_algorithm.config import load_config, load_state
         from control_algorithm.pv_pattern_estimate import role_overview_yields
@@ -3467,6 +3478,14 @@ def open_browser():
 
 if __name__ == "__main__":
     os.environ["MINER_DASHBOARD_APP"] = "1"
+    try:
+        from miner_flow_data import flow_roles_status
+
+        lib = flow_roles_status()
+        if not lib.get("ok"):
+            print(lib.get("error") or "Rollenbibliothek flow_roles fehlt.", flush=True)
+    except Exception as exc:
+        print(f"Rollenbibliothek flow_roles fehlt: {exc}", flush=True)
     start_energy_stats_thread()
     start_ha_dashboard_thread()
     from energiegemeinschaft_mesh import start_mesh

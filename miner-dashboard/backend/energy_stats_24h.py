@@ -6,26 +6,21 @@ import json
 import threading
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from miner_flow_data import build_flow_response
 
 
 def _flow_battery_power_kw() -> Optional[float]:
     try:
-        from miner_flow_data import direct_role_numbers
+        from miner_flow_data import load_role_snapshot
 
-        numbers = direct_role_numbers()
-        if numbers and numbers.get("battery_kw") is not None:
-            return float(numbers["battery_kw"])
+        snap = load_role_snapshot(str(Path(__file__).resolve().parent))
+        if snap.get("ok") and snap.get("speicher_kw") is not None:
+            return float(snap["speicher_kw"])
     except Exception:
         pass
-    try:
-        from dashboard_battery import load_battery_power_kw
-
-        return load_battery_power_kw()
-    except Exception:
-        return None
+    return None
 
 _lock = threading.Lock()
 SAMPLE_SECONDS = 6  # gleich Enline/auto_control-Intervall
@@ -339,18 +334,17 @@ def accumulate_from_flow(base_dir: str) -> Dict[str, Any]:
             _save_state(path, state)
             return state
 
-        battery_kw = _flow_battery_power_kw()
-        flow = build_flow_response(
-            base_dir, battery_soc_loader=None, battery_power_kw=battery_kw
-        )
-        try:
-            from miner_flow_data import apply_direct_role_alignment
+        from miner_flow_data import load_role_snapshot
 
-            apply_direct_role_alignment(flow)
-            if flow.get("battery_power_kw") is not None:
-                battery_kw = float(flow["battery_power_kw"])
-        except Exception:
-            pass
+        snap = load_role_snapshot(base_dir)
+        if not snap.get("ok"):
+            state["last_sample"] = now.isoformat(timespec="seconds")
+            state["library_error"] = snap.get("error") or "Rollenbibliothek fehlt."
+            _save_state(path, state)
+            return state
+        flow = snap.get("flow") or {}
+        battery_kw = snap.get("speicher_kw")
+        flow["battery_power_kw"] = battery_kw
         _maybe_backfill_from_timeseries(state, base_dir, flow)
 
         if hours > 0:
@@ -382,37 +376,18 @@ def accumulate_from_flow(base_dir: str) -> Dict[str, Any]:
                 if legacy:
                     con[legacy] = round(float(con.get(legacy, 0.0)) + kw * hours, 4)
 
-            if not enabled_pie_slices(dash_cfg, "generation"):
-                pv_now = _parse_kw(flow.get("pv"))
-                hydro_now = _parse_kw(flow.get("hydro"))
-                if pv_now is not None:
-                    gen["pv"] = round(gen.get("pv", 0.0) + pv_now * hours, 4)
-                if hydro_now is not None:
-                    gen["hydro"] = round(gen.get("hydro", 0.0) + hydro_now * hours, 4)
-                if battery_kw is not None:
-                    gen["ladung"] = round(
-                        gen.get("ladung", 0.0) + _battery_ladung_kw(battery_kw) * hours, 4
-                    )
-                    gen["entladung"] = round(
-                        gen.get("entladung", 0.0) + _battery_entladung_kw(battery_kw) * hours, 4
-                    )
-
-            if not enabled_pie_slices(dash_cfg, "consumption"):
-                grid_raw = flow.get("grid")
-                betrieb_kw = _parse_kw(flow.get("betrieb_anzeige"))
-                haus_kw = _parse_kw(flow.get("haus"))
-                bezug_kw = _grid_bezug_kw(grid_raw)
-                verkauf_kw = _grid_verkauf_kw(grid_raw)
-                if betrieb_kw is not None:
-                    con["betrieb"] = round(con.get("betrieb", 0.0) + betrieb_kw * hours, 4)
-                if haus_kw is not None:
-                    con["haus"] = round(con.get("haus", 0.0) + haus_kw * hours, 4)
-                if bezug_kw is not None:
-                    con["netz"] = round(con.get("netz", 0.0) + bezug_kw * hours, 4)
-                if verkauf_kw is not None:
-                    con["verkauf"] = round(con.get("verkauf", 0.0) + verkauf_kw * hours, 4)
-
             from miner_flow_data import role_sum_if_present
+
+            erz_kw = role_sum_if_present(flow, "erzeugung")
+            if erz_kw is not None:
+                gen["pv"] = round(float(gen.get("pv", 0.0)) + max(0.0, float(erz_kw)) * hours, 4)
+            if battery_kw is not None:
+                gen["ladung"] = round(
+                    float(gen.get("ladung", 0.0)) + _battery_ladung_kw(battery_kw) * hours, 4
+                )
+                gen["entladung"] = round(
+                    float(gen.get("entladung", 0.0)) + _battery_entladung_kw(battery_kw) * hours, 4
+                )
 
             verbrauch_kw = role_sum_if_present(flow, "verbraucher")
             if verbrauch_kw is not None:
@@ -558,6 +533,141 @@ def _backfill_role_chart_kwh(state: Dict[str, Any], base_dir: str, dash_cfg: Dic
         state["verbrauch_gesamt_kwh"] = role_total
 
 
+def _integrate_role_split(samples: list, key: str) -> Dict[str, float]:
+    """Integriert eine Rollensumme getrennt nach Plus- und Minusbereich."""
+    pos = 0.0
+    neg = 0.0
+    prev = None
+    for sample in samples:
+        if not isinstance(sample, dict) or sample.get(key) is None:
+            prev = None
+            continue
+        try:
+            minute = float(sample.get("m") or 0)
+            raw = float(sample.get(key))
+        except (TypeError, ValueError):
+            prev = None
+            continue
+        if prev is not None and minute > prev[0]:
+            dt_h = (minute - prev[0]) / 60.0
+            avg = (prev[1] + raw) / 2.0
+            if avg >= 0:
+                pos += avg * dt_h
+            else:
+                neg += abs(avg) * dt_h
+        prev = (minute, raw)
+    return {"plus": round(pos, 4), "minus": round(neg, 4)}
+
+
+def _pie_from_items(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    labels = [str(it.get("label") or "") for it in items]
+    values = [round(float(it.get("value") or 0.0), 2) for it in items]
+    colors = [str(it.get("color") or "#888888") for it in items]
+    return {
+        "labels": labels,
+        "values": values,
+        "colors": colors,
+        "items": items,
+        "total": round(sum(values), 2),
+    }
+
+
+def _samples_for_day(base_dir: str, day: Optional[str] = None) -> List[Dict[str, Any]]:
+    from energy_timeseries_24h import _load_archived_day, load_timeseries_state
+
+    today = date.today().isoformat()
+    wanted = str(day or today)
+    if wanted == today:
+        ts = load_timeseries_state(base_dir)
+        if str(ts.get("date") or "") == today:
+            return list(ts.get("samples") or [])
+    archived = _load_archived_day(base_dir, wanted) or {}
+    return list(archived.get("samples") or [])
+
+
+def role_pies_from_timeseries(
+    base_dir: str,
+    dash_cfg: Optional[Dict[str, Any]] = None,
+    day: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Vier Kreisdiagramme nur aus der Rollenzeitreihe."""
+    samples = _samples_for_day(base_dir, day)
+    erz = _integrate_role_split(samples, "erzeugung")
+    netz = _integrate_role_split(samples, "netz")
+    bat = _integrate_role_split(samples, "battery_kw")
+    verb = _integrate_role_split(samples, "betrieb")
+    missing = 0
+    present = set()
+    last_m = 0
+    for sample in samples:
+        if not isinstance(sample, dict) or sample.get("betrieb") is None:
+            continue
+        try:
+            minute = int(float(sample.get("m")))
+        except (TypeError, ValueError):
+            continue
+        present.add(minute)
+        last_m = max(last_m, minute)
+    if present:
+        missing = sum(1 for minute in range(0, last_m + 1) if minute not in present)
+    consumer_items = []
+    try:
+        from dashboard_config import consumer_points
+
+        points = consumer_points(dash_cfg or {})
+    except Exception:
+        points = []
+    if len(points) == 1:
+        consumer_items.append({
+            "id": "role_verbraucher",
+            "label": points[0].get("label") or "Verbraucher",
+            "value": verb["plus"],
+            "color": "#ffea00",
+        })
+    elif points:
+        # Mehrere Verbraucher: die Tagessumme bleibt die Rollensumme betrieb.
+        consumer_items.append({
+            "id": "role_verbraucher",
+            "label": "Verbraucher",
+            "value": verb["plus"],
+            "color": "#ffea00",
+        })
+    else:
+        consumer_items.append({
+            "id": "role_verbraucher",
+            "label": "Verbraucher",
+            "value": verb["plus"],
+            "color": "#ffea00",
+        })
+    return {
+        "pie_produktion": _pie_from_items([{
+            "id": "role_produktion",
+            "label": "Produktion",
+            "value": erz["plus"],
+            "color": "#ffc107",
+        }]),
+        "pie_netz": _pie_from_items([
+            {"id": "role_netz_bezug", "label": "Bezug", "value": netz["plus"], "color": "#8b9cb3"},
+            {"id": "role_netz_einsp", "label": "Einspeisung", "value": netz["minus"], "color": "#26c6da"},
+        ]),
+        "pie_batterie": _pie_from_items([
+            {"id": "role_bat_ladung", "label": "Ladung", "value": bat["plus"], "color": "#66bb6a"},
+            {"id": "role_bat_entladung", "label": "Entladung", "value": bat["minus"], "color": "#ff7043"},
+        ]),
+        "pie_verbraucher": _pie_from_items(consumer_items),
+        "series_incomplete": missing > 2,
+        "missing_minutes": missing,
+        "totals": {
+            "produktion_kwh": erz["plus"],
+            "netz_bezug_kwh": netz["plus"],
+            "netz_einspeisung_kwh": netz["minus"],
+            "batterie_ladung_kwh": bat["plus"],
+            "batterie_entladung_kwh": bat["minus"],
+            "verbraucher_kwh": verb["plus"],
+        },
+    }
+
+
 def get_stats_24h(base_dir: str) -> Dict[str, Any]:
     from dashboard_config import enabled_pie_slices, load_config as load_dash_config
     from dashboard_sources import build_pie_response
@@ -569,18 +679,28 @@ def get_stats_24h(base_dir: str) -> Dict[str, Any]:
     _sync_chart_kwh_from_legacy(state, dash_cfg)
     _backfill_role_chart_kwh(state, base_dir, dash_cfg)
     chart_kwh = dict(state.get("chart_kwh") or {})
-    for key in ("pie_generation", "pie_consumption"):
-        for sl in enabled_pie_slices(dash_cfg, key.replace("pie_", "")):
-            if not sl.get("enabled"):
-                continue
-            sid = sl["id"]
-            stored = float(chart_kwh.get(sid, 0.0))
-            if stored <= 0:
-                est = _live_slice_kwh_estimate(base_dir, sl.get("source", ""))
-                if est > stored:
-                    chart_kwh[sid] = est
+    # Keine Schätzung aus aktuellem kW × Stunden. Fehlende Scheiben bleiben 0.
     pie_gen = build_pie_response(chart_kwh, dash_cfg.get("pie_generation") or [])
     pie_con = build_pie_response(chart_kwh, dash_cfg.get("pie_consumption") or [])
+    role_pies = role_pies_from_timeseries(base_dir, dash_cfg)
+    pie_prod = role_pies["pie_produktion"]
+    pie_netz = role_pies["pie_netz"]
+    pie_bat = role_pies["pie_batterie"]
+    pie_verb = role_pies["pie_verbraucher"]
+    totals = format_totals(gen, float(role_pies["totals"]["verbraucher_kwh"] or 0))
+    totals.update(role_pies["totals"])
+    totals["erzeugung_gesamt_kwh"] = role_pies["totals"]["produktion_kwh"]
+    totals["verbrauch_gesamt_kwh"] = role_pies["totals"]["verbraucher_kwh"]
+    totals["netz_kwh"] = round(
+        float(role_pies["totals"]["netz_bezug_kwh"] or 0)
+        + float(role_pies["totals"]["netz_einspeisung_kwh"] or 0),
+        2,
+    )
+    totals["batterie_kwh"] = round(
+        float(role_pies["totals"]["batterie_ladung_kwh"] or 0)
+        + float(role_pies["totals"]["batterie_entladung_kwh"] or 0),
+        2,
+    )
     return {
         "date": state.get("date"),
         "unit": "kWh",
@@ -588,5 +708,11 @@ def get_stats_24h(base_dir: str) -> Dict[str, Any]:
         "consumption": _format_consumption(state["consumption_kwh"]),
         "pie_generation": pie_gen,
         "pie_consumption": pie_con,
-        "totals": format_totals(gen, float(state.get("verbrauch_gesamt_kwh", 0))),
+        "pie_produktion": pie_prod,
+        "pie_netz": pie_netz,
+        "pie_batterie": pie_bat,
+        "pie_verbraucher": pie_verb,
+        "series_incomplete": role_pies.get("series_incomplete"),
+        "missing_minutes": role_pies.get("missing_minutes"),
+        "totals": totals,
     }

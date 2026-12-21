@@ -101,6 +101,7 @@ def get_stats_year(base_dir: str) -> Dict[str, Any]:
 
     from dashboard_config import load_config as load_dash_config
     from dashboard_sources import build_pie_response
+    from energy_stats_24h import role_pies_from_timeseries
 
     gen_fmt = _format_generation(gen)
     dash_cfg = load_dash_config()
@@ -116,5 +117,9 @@ def get_stats_year(base_dir: str) -> Dict[str, Any]:
         "consumption": _format_consumption(con),
         "pie_generation": build_pie_response(chart_kwh, dash_cfg.get("pie_generation") or []),
         "pie_consumption": build_pie_response(chart_kwh, dash_cfg.get("pie_consumption") or []),
+        "pie_produktion": role_pies_from_timeseries(base_dir, dash_cfg)["pie_produktion"],
+        "pie_netz": role_pies_from_timeseries(base_dir, dash_cfg)["pie_netz"],
+        "pie_batterie": role_pies_from_timeseries(base_dir, dash_cfg)["pie_batterie"],
+        "pie_verbraucher": role_pies_from_timeseries(base_dir, dash_cfg)["pie_verbraucher"],
         "totals": format_totals(gen_fmt, float(merged.get("verbrauch_gesamt_kwh", 0))),
     }

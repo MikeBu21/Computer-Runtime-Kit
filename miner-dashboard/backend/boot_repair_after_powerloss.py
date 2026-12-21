@@ -118,16 +118,11 @@ def repair_timeseries(path: Path, actions: List[str]) -> bool:
             changed = True
             continue
         m = int(_as_float(s.get("m"), 0))
-        betrieb = _as_float(s.get("betrieb"), 0.0)
-        if betrieb <= 0.05:
-            for key in ("line_verbrauch", "line_last", "line_wohnhaus"):
-                alt = _as_float(s.get(key), 0.0)
-                if alt > 0.05:
-                    betrieb = alt
-                    break
+        betrieb_raw = s.get("betrieb")
+        betrieb = None if betrieb_raw in (None, "") else _as_float(betrieb_raw, 0.0)
         item = {
             "m": max(0, min(24 * 60 - 1, m)),
-            "betrieb": round(betrieb, 2),
+            "betrieb": None if betrieb is None else round(betrieb, 2),
             "miner_kw": round(_as_float(s.get("miner_kw"), 0.0), 2),
             "soc": round(_as_float(s.get("soc"), 0.0), 1) if s.get("soc") not in (None, "") else s.get("soc"),
             "erzeugung": round(_as_float(s.get("erzeugung"), 0.0), 2),

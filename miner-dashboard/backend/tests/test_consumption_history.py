@@ -164,8 +164,8 @@ class TestConsumptionHistory(unittest.TestCase):
     def test_archive_skips_duplicate(self):
         with tempfile.TemporaryDirectory() as tmp:
             samples = [
-                {"m": 0, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 2.0},
-                {"m": 60, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 2.0},
+                {"m": minute, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 2.0}
+                for minute in range(0, 1440)
             ]
             d = date.today().isoformat()
             self.assertTrue(archive_day_from_timeseries(tmp, d, samples, max_days=60))
@@ -190,8 +190,8 @@ class TestConsumptionHistory(unittest.TestCase):
             ]
             save_history(tmp, history)
             samples = [
-                {"m": 0, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 0.0},
-                {"m": 60, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 0.0},
+                {"m": minute, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 0.0}
+                for minute in range(0, 1440)
             ]
             self.assertTrue(
                 archive_day_from_timeseries(tmp, "2026-11-21", samples, max_days=60)
@@ -277,8 +277,8 @@ class TestConsumptionHistory(unittest.TestCase):
     def test_maybe_archive_daily_at_schedule(self):
         with tempfile.TemporaryDirectory() as tmp:
             samples = [
-                {"m": 0, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 2.0},
-                {"m": 60, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 2.0},
+                {"m": minute, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 2.0}
+                for minute in range(0, 1440)
             ]
             now = datetime.now().replace(
                 hour=ARCHIVE_SCHEDULE_HOUR,
@@ -297,8 +297,8 @@ class TestConsumptionHistory(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stale = (date.today() - timedelta(days=1)).isoformat()
             samples = [
-                {"m": 0, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 2.0},
-                {"m": 60, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 2.0},
+                {"m": minute, "betrieb": 40.0, "miner_kw": 5.0, "hydro_kw": 2.0}
+                for minute in range(0, 1440)
             ]
             now = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
             self.assertTrue(
@@ -836,7 +836,7 @@ class TestLoadScheduler(unittest.TestCase):
 
 
 class TestTimeseriesBackfill(unittest.TestCase):
-    def test_backfill_uses_both_load_sensors_and_keeps_later_minutes(self):
+    def test_backfill_does_not_invent_minutes_from_load_sensors(self):
         from energy_timeseries_24h import backfill_missing_morning_minutes
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -869,10 +869,10 @@ class TestTimeseriesBackfill(unittest.TestCase):
                 encoding="utf-8",
             )
             result = backfill_missing_morning_minutes(tmp)
-            self.assertEqual(result["filled"], 1)
+            self.assertEqual(result["filled"], 0)
             state = json.loads((em / "energy_timeseries_24h.json").read_text(encoding="utf-8"))
             by_m = {int(row["m"]): row for row in state["samples"]}
-            self.assertAlmostEqual(by_m[0]["betrieb"], 2.0)
+            self.assertNotIn(0, by_m)
             self.assertNotIn(1, by_m)
             self.assertEqual(by_m[636]["betrieb"], 2.7)
 

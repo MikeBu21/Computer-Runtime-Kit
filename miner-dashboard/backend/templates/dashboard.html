@@ -608,19 +608,23 @@
     }
     .energy-charts-grid {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 1.25rem;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.75rem;
       margin-top: 0.5rem;
     }
     .energy-chart-card {
       background: rgba(15, 20, 27, 0.72);
       border: 1px solid var(--border);
       border-radius: 16px;
-      padding: 1.1rem 1.15rem 1rem;
+      padding: 0.7rem 0.7rem 0.65rem;
       display: flex;
       flex-direction: column;
       align-items: center;
-      min-height: 280px;
+      min-height: 210px;
+    }
+    .energy-chart-card .chart-wrap {
+      width: 100%;
+      max-width: 180px;
     }
     .chart-card-head {
       display: flex;
@@ -1486,25 +1490,47 @@
     <div class="energy-charts-grid">
       <div class="energy-chart-card">
         <div class="chart-card-head">
-          <h6>☀️ Erzeugungsmix (kWh)</h6>
-          <p class="chart-total" id="total_erzeugung_24h">Erzeugung 24 Stunden: — kWh</p>
+          <h6>Produktion (kWh)</h6>
+          <p class="chart-total" id="total_produktion_24h">Produktion: — kWh</p>
         </div>
         <div class="chart-wrap">
-          <canvas id="chart_generation"></canvas>
-          <div class="chart-empty" id="chart_generation_empty">Keine Erzeugungsdaten</div>
+          <canvas id="chart_produktion"></canvas>
+          <div class="chart-empty" id="chart_produktion_empty">Keine Produktionsdaten</div>
         </div>
-        <div class="chart-legend" id="legend_generation"></div>
+        <div class="chart-legend" id="legend_produktion"></div>
       </div>
       <div class="energy-chart-card">
         <div class="chart-card-head">
-          <h6>🏠 Verbrauchsverteilung (kWh)</h6>
-          <p class="chart-total consumption-total" id="total_verbrauch_24h">Verbrauch 24 Stunden: — kWh</p>
+          <h6>Netz (kWh)</h6>
+          <p class="chart-total" id="total_netz_24h">Netz: — kWh</p>
         </div>
         <div class="chart-wrap">
-          <canvas id="chart_consumption"></canvas>
-          <div class="chart-empty" id="chart_consumption_empty">Keine Verbrauchsdaten</div>
+          <canvas id="chart_netz"></canvas>
+          <div class="chart-empty" id="chart_netz_empty">Keine Netzdaten</div>
         </div>
-        <div class="chart-legend" id="legend_consumption"></div>
+        <div class="chart-legend" id="legend_netz"></div>
+      </div>
+      <div class="energy-chart-card">
+        <div class="chart-card-head">
+          <h6>Batterie (kWh)</h6>
+          <p class="chart-total" id="total_batterie_24h">Batterie: — kWh</p>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chart_batterie"></canvas>
+          <div class="chart-empty" id="chart_batterie_empty">Keine Batteriedaten</div>
+        </div>
+        <div class="chart-legend" id="legend_batterie"></div>
+      </div>
+      <div class="energy-chart-card">
+        <div class="chart-card-head">
+          <h6>Verbraucher (kWh)</h6>
+          <p class="chart-total consumption-total" id="total_verbrauch_24h">Verbraucher: — kWh</p>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chart_verbraucher"></canvas>
+          <div class="chart-empty" id="chart_verbraucher_empty">Keine Verbrauchsdaten</div>
+        </div>
+        <div class="chart-legend" id="legend_verbraucher"></div>
         <div class="consumer-breakdown" id="consumer_breakdown_24h"></div>
       </div>
     </div>
@@ -1516,25 +1542,47 @@
     <div class="energy-charts-grid">
       <div class="energy-chart-card">
         <div class="chart-card-head">
-          <h6>☀️ Erzeugungsmix (kWh)</h6>
-          <p class="chart-total" id="total_erzeugung_30d">Erzeugung Monat: — kWh</p>
+          <h6>Produktion (kWh)</h6>
+          <p class="chart-total" id="total_produktion_30d">Produktion Monat: — kWh</p>
         </div>
         <div class="chart-wrap">
-          <canvas id="chart_generation_30d"></canvas>
-          <div class="chart-empty" id="chart_generation_30d_empty">Keine Erzeugungsdaten</div>
+          <canvas id="chart_produktion_30d"></canvas>
+          <div class="chart-empty" id="chart_produktion_30d_empty">Keine Produktionsdaten</div>
         </div>
-        <div class="chart-legend" id="legend_generation_30d"></div>
+        <div class="chart-legend" id="legend_produktion_30d"></div>
       </div>
       <div class="energy-chart-card">
         <div class="chart-card-head">
-          <h6>🏠 Verbrauchsverteilung (kWh)</h6>
-          <p class="chart-total consumption-total" id="total_verbrauch_30d">Verbrauch Monat: — kWh</p>
+          <h6>Netz (kWh)</h6>
+          <p class="chart-total" id="total_netz_30d">Netz Monat: — kWh</p>
         </div>
         <div class="chart-wrap">
-          <canvas id="chart_consumption_30d"></canvas>
-          <div class="chart-empty" id="chart_consumption_30d_empty">Keine Verbrauchsdaten</div>
+          <canvas id="chart_netz_30d"></canvas>
+          <div class="chart-empty" id="chart_netz_30d_empty">Keine Netzdaten</div>
         </div>
-        <div class="chart-legend" id="legend_consumption_30d"></div>
+        <div class="chart-legend" id="legend_netz_30d"></div>
+      </div>
+      <div class="energy-chart-card">
+        <div class="chart-card-head">
+          <h6>Batterie (kWh)</h6>
+          <p class="chart-total" id="total_batterie_30d">Batterie Monat: — kWh</p>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chart_batterie_30d"></canvas>
+          <div class="chart-empty" id="chart_batterie_30d_empty">Keine Batteriedaten</div>
+        </div>
+        <div class="chart-legend" id="legend_batterie_30d"></div>
+      </div>
+      <div class="energy-chart-card">
+        <div class="chart-card-head">
+          <h6>Verbraucher (kWh)</h6>
+          <p class="chart-total consumption-total" id="total_verbrauch_30d">Verbraucher Monat: — kWh</p>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chart_verbraucher_30d"></canvas>
+          <div class="chart-empty" id="chart_verbraucher_30d_empty">Keine Verbrauchsdaten</div>
+        </div>
+        <div class="chart-legend" id="legend_verbraucher_30d"></div>
         <div class="consumer-breakdown" id="consumer_breakdown_30d"></div>
       </div>
     </div>
@@ -1546,25 +1594,47 @@
     <div class="energy-charts-grid">
       <div class="energy-chart-card">
         <div class="chart-card-head">
-          <h6>☀️ Erzeugungsmix (kWh)</h6>
-          <p class="chart-total" id="total_erzeugung_year">Erzeugung Jahr: — kWh</p>
+          <h6>Produktion (kWh)</h6>
+          <p class="chart-total" id="total_produktion_year">Produktion Jahr: — kWh</p>
         </div>
         <div class="chart-wrap">
-          <canvas id="chart_generation_year"></canvas>
-          <div class="chart-empty" id="chart_generation_year_empty">Keine Erzeugungsdaten</div>
+          <canvas id="chart_produktion_year"></canvas>
+          <div class="chart-empty" id="chart_produktion_year_empty">Keine Produktionsdaten</div>
         </div>
-        <div class="chart-legend" id="legend_generation_year"></div>
+        <div class="chart-legend" id="legend_produktion_year"></div>
       </div>
       <div class="energy-chart-card">
         <div class="chart-card-head">
-          <h6>🏠 Verbrauchsverteilung (kWh)</h6>
-          <p class="chart-total consumption-total" id="total_verbrauch_year">Verbrauch Jahr: — kWh</p>
+          <h6>Netz (kWh)</h6>
+          <p class="chart-total" id="total_netz_year">Netz Jahr: — kWh</p>
         </div>
         <div class="chart-wrap">
-          <canvas id="chart_consumption_year"></canvas>
-          <div class="chart-empty" id="chart_consumption_year_empty">Keine Verbrauchsdaten</div>
+          <canvas id="chart_netz_year"></canvas>
+          <div class="chart-empty" id="chart_netz_year_empty">Keine Netzdaten</div>
         </div>
-        <div class="chart-legend" id="legend_consumption_year"></div>
+        <div class="chart-legend" id="legend_netz_year"></div>
+      </div>
+      <div class="energy-chart-card">
+        <div class="chart-card-head">
+          <h6>Batterie (kWh)</h6>
+          <p class="chart-total" id="total_batterie_year">Batterie Jahr: — kWh</p>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chart_batterie_year"></canvas>
+          <div class="chart-empty" id="chart_batterie_year_empty">Keine Batteriedaten</div>
+        </div>
+        <div class="chart-legend" id="legend_batterie_year"></div>
+      </div>
+      <div class="energy-chart-card">
+        <div class="chart-card-head">
+          <h6>Verbraucher (kWh)</h6>
+          <p class="chart-total consumption-total" id="total_verbrauch_year">Verbraucher Jahr: — kWh</p>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chart_verbraucher_year"></canvas>
+          <div class="chart-empty" id="chart_verbraucher_year_empty">Keine Verbrauchsdaten</div>
+        </div>
+        <div class="chart-legend" id="legend_verbraucher_year"></div>
         <div class="consumer-breakdown" id="consumer_breakdown_year"></div>
       </div>
     </div>
@@ -2019,50 +2089,29 @@
     }
 
     function updateEnergyChartsFromData(data, ids, dateElId, dateFormatter, totalIds) {
-      const gen = data.generation || {};
-      const con = data.consumption || {};
       const unit = data.unit || "kWh";
+      const totals = data.totals || {};
+      const setTotal = (id, label, value) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = label + ": " + formatKwhTotal(value) + " kWh";
+      };
       if (totalIds) {
-        setChartTotals(
-          data.totals,
-          totalIds.erzeug,
-          totalIds.verbrauch,
-          totalIds.erzeugLabel,
-          totalIds.verbrauchLabel
-        );
+        setTotal(totalIds.produktion, totalIds.produktionLabel, totals.produktion_kwh || totals.erzeugung_gesamt_kwh);
+        setTotal(totalIds.netz, totalIds.netzLabel, totals.netz_kwh);
+        setTotal(totalIds.batterie, totalIds.batterieLabel, totals.batterie_kwh);
+        setTotal(totalIds.verbrauch, totalIds.verbrauchLabel, totals.verbraucher_kwh || totals.verbrauch_gesamt_kwh);
       }
 
-      const genPie = pieFromConfig(
-        data.pie_generation,
-        [gen.pv || 0, gen.hydro || 0, gen.ladung || 0, gen.entladung || 0],
-        ["PV-Platten", "Wasserkraft", "Ladung Batterie", "Entladung"],
-        [CHART_COLORS.pv, CHART_COLORS.hydro, CHART_COLORS.ladung, CHART_COLORS.entladung]
-      );
-      const conPie = pieFromConfig(
-        data.pie_consumption,
-        [con.betrieb || 0, con.haus || 0, con.netz || 0, con.verkauf || 0],
-        ["Betrieb", "Wohnhaus", "Netz", "Verkauf"],
-        [CHART_COLORS.betrieb, CHART_COLORS.haus, CHART_COLORS.netz, CHART_COLORS.verkauf]
-      );
-
-      buildPieChart(
-        ids.generation,
-        ids.generationEmpty,
-        ids.generationLegend,
-        genPie.labels,
-        genPie.values,
-        genPie.colors,
-        unit
-      );
-      buildPieChart(
-        ids.consumption,
-        ids.consumptionEmpty,
-        ids.consumptionLegend,
-        conPie.labels,
-        conPie.values,
-        conPie.colors,
-        unit
-      );
+      const pies = [
+        [ids.produktion, ids.produktionEmpty, ids.produktionLegend, data.pie_produktion],
+        [ids.netz, ids.netzEmpty, ids.netzLegend, data.pie_netz],
+        [ids.batterie, ids.batterieEmpty, ids.batterieLegend, data.pie_batterie],
+        [ids.verbraucher, ids.verbraucherEmpty, ids.verbraucherLegend, data.pie_verbraucher],
+      ];
+      pies.forEach(([canvasId, emptyId, legendId, pieData]) => {
+        const pie = pieFromConfig(pieData, [], [], []);
+        buildPieChart(canvasId, emptyId, legendId, pie.labels, pie.values, pie.colors, unit);
+      });
       renderAllConsumerBreakdowns();
 
       const dateEl = document.getElementById(dateElId);
@@ -2071,56 +2120,61 @@
       }
     }
 
+    function roleChartIds(suffix) {
+      const s = suffix ? "_" + suffix : "";
+      return {
+        produktion: "chart_produktion" + s,
+        produktionEmpty: "chart_produktion" + s + "_empty",
+        produktionLegend: "legend_produktion" + s,
+        netz: "chart_netz" + s,
+        netzEmpty: "chart_netz" + s + "_empty",
+        netzLegend: "legend_netz" + s,
+        batterie: "chart_batterie" + s,
+        batterieEmpty: "chart_batterie" + s + "_empty",
+        batterieLegend: "legend_batterie" + s,
+        verbraucher: "chart_verbraucher" + s,
+        verbraucherEmpty: "chart_verbraucher" + s + "_empty",
+        verbraucherLegend: "legend_verbraucher" + s,
+      };
+    }
+
     function updateEnergyCharts24h(data) {
-      updateEnergyChartsFromData(data, {
-        generation: "chart_generation",
-        generationEmpty: "chart_generation_empty",
-        generationLegend: "legend_generation",
-        consumption: "chart_consumption",
-        consumptionEmpty: "chart_consumption_empty",
-        consumptionLegend: "legend_consumption",
-      }, "energy_stats_date", (d) => {
+      updateEnergyChartsFromData(data, roleChartIds(""), "energy_stats_date", (d) => {
         const label = formatDateDe(d.date);
         return "Tageswerte in kWh · Stand " + label + " · Reset täglich 0:00 Uhr";
       }, {
-        erzeug: "total_erzeugung_24h",
+        produktion: "total_produktion_24h",
+        netz: "total_netz_24h",
+        batterie: "total_batterie_24h",
         verbrauch: "total_verbrauch_24h",
-        erzeugLabel: "Erzeugung 24 Stunden",
-        verbrauchLabel: "Verbrauch gesamt",
+        produktionLabel: "Produktion 24 Stunden",
+        netzLabel: "Netz 24 Stunden",
+        batterieLabel: "Batterie 24 Stunden",
+        verbrauchLabel: "Verbraucher 24 Stunden",
       });
     }
 
     function updateEnergyCharts30d(data) {
-      updateEnergyChartsFromData(data, {
-        generation: "chart_generation_30d",
-        generationEmpty: "chart_generation_30d_empty",
-        generationLegend: "legend_generation_30d",
-        consumption: "chart_consumption_30d",
-        consumptionEmpty: "chart_consumption_30d_empty",
-        consumptionLegend: "legend_consumption_30d",
-      }, "energy_stats_30d_date", (d) => {
+      updateEnergyChartsFromData(data, roleChartIds("30d"), "energy_stats_30d_date", (d) => {
         const start = formatDateDe(d.period_start);
         const end = formatDateDe(d.period_end);
         const day = d.days_elapsed || 1;
         const total = d.period_days || 30;
         return "Zeitraum " + start + " – " + end + " · Tag " + day + " von " + total + " · Reset jeden Monat am 1.";
       }, {
-        erzeug: "total_erzeugung_30d",
+        produktion: "total_produktion_30d",
+        netz: "total_netz_30d",
+        batterie: "total_batterie_30d",
         verbrauch: "total_verbrauch_30d",
-        erzeugLabel: "Erzeugung Monat",
-        verbrauchLabel: "Verbrauch gesamt",
+        produktionLabel: "Produktion Monat",
+        netzLabel: "Netz Monat",
+        batterieLabel: "Batterie Monat",
+        verbrauchLabel: "Verbraucher Monat",
       });
     }
 
     function updateEnergyChartsYear(data) {
-      updateEnergyChartsFromData(data, {
-        generation: "chart_generation_year",
-        generationEmpty: "chart_generation_year_empty",
-        generationLegend: "legend_generation_year",
-        consumption: "chart_consumption_year",
-        consumptionEmpty: "chart_consumption_year_empty",
-        consumptionLegend: "legend_consumption_year",
-      }, "energy_stats_year_date", (d) => {
+      updateEnergyChartsFromData(data, roleChartIds("year"), "energy_stats_year_date", (d) => {
         const start = formatDateDe(d.period_start);
         const end = formatDateDe(d.period_end);
         const day = d.days_elapsed || 1;
@@ -2128,10 +2182,14 @@
         const year = d.period_year || "";
         return "Jahr " + year + " · " + start + " – " + end + " · Tag " + day + " von " + total + " · Reset Neujahr";
       }, {
-        erzeug: "total_erzeugung_year",
+        produktion: "total_produktion_year",
+        netz: "total_netz_year",
+        batterie: "total_batterie_year",
         verbrauch: "total_verbrauch_year",
-        erzeugLabel: "Erzeugung Jahr",
-        verbrauchLabel: "Verbrauch gesamt",
+        produktionLabel: "Produktion Jahr",
+        netzLabel: "Netz Jahr",
+        batterieLabel: "Batterie Jahr",
+        verbrauchLabel: "Verbraucher Jahr",
       });
     }
 

@@ -87,11 +87,26 @@ class LiveDataWatchdogTests(unittest.TestCase):
         )
 
     def _load(self):
-        with mock.patch("dashboard_battery.load_battery_data", return_value={"soc": None, "power_kw": None}), \
-                mock.patch("miner_flow_data.build_flow_response", return_value={"role_sums": {}, "flow_point_roles": {}}), \
-                mock.patch("miner_flow_data.compute_aktueller_verbrauch_kw", return_value=None), \
-                mock.patch("control_algorithm.live_data._combined_device_status", return_value={}), \
-                mock.patch("bms_handoff.snapshot_is_stale", return_value=True):
+        with mock.patch(
+            "miner_flow_data.load_role_snapshot",
+            return_value={
+                "ok": True,
+                "library_ok": True,
+                "erzeugung_kw": 0.2,
+                "netz_kw": 0.1,
+                "speicher_kw": -1.0,
+                "verbraucher_kw": 1.1,
+                "soc_percent": 47,
+                "role_sums": {
+                    "erzeugung": 0.2,
+                    "netz": 0.1,
+                    "speicher": -1.0,
+                    "verbraucher": 1.1,
+                },
+                "flow": {},
+                "error": "",
+            },
+        ), mock.patch("control_algorithm.live_data._combined_device_status", return_value={}):
             return load_live_snapshot()
 
     def test_a_silent_inverter_becomes_a_safe_state(self) -> None:

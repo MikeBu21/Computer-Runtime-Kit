@@ -332,34 +332,29 @@ def record_sample(base_dir: str, force: bool = False) -> None:
         if val is not None:
             point[series["id"]] = round(float(val), 2)
 
-    # Legacy-Felder: Rollensummen inkl. Sensor-Vorzeichen (+/−), Fallback auf alte Keys
-    from miner_flow_data import role_sum_if_present
+    # Nur Rollensummen. Fehlt eine Rolle, bleibt das Feld leer und wird nicht ersetzt.
+    from miner_flow_data import load_role_snapshot
     from solarman_sensors import finite_number
 
-    role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else {}
-    role_details = flow.get("role_details") if isinstance(flow.get("role_details"), list) else []
-    pv = finite_number(flow.get("pv"))
-    hydro = finite_number(flow.get("hydro"))
-    erzeugung = role_sum_if_present(flow, "erzeugung")
-    if erzeugung is None and (pv is not None or hydro is not None):
-        erzeugung = (pv or 0.0) + (hydro or 0.0)
-    if erzeugung is not None:
-        point.setdefault("erzeugung", round(erzeugung, 2))
-    netz = role_sum_if_present(flow, "netz")
-    if netz is None:
-        netz = finite_number(flow.get("grid"))
-    if netz is not None:
-        point.setdefault("netz", round(netz, 2))
-    # Verbrauch = Rollenübersicht Verbraucher, inklusive der eingestellten Vorzeichen.
-    verbrauch = role_sum_if_present(flow, "verbraucher")
-    if verbrauch is not None:
-        point["betrieb"] = round(verbrauch, 2)
+    snap = load_role_snapshot(base_dir)
+    if not snap.get("ok"):
+        point["series_incomplete"] = True
+        point["library_error"] = snap.get("error") or "Rollenbibliothek fehlt."
+    else:
+        if snap.get("erzeugung_kw") is not None:
+            point["erzeugung"] = round(float(snap["erzeugung_kw"]), 2)
+        if snap.get("netz_kw") is not None:
+            point["netz"] = round(float(snap["netz_kw"]), 2)
+        if snap.get("verbraucher_kw") is not None:
+            point["betrieb"] = round(float(snap["verbraucher_kw"]), 2)
+        if snap.get("speicher_kw") is not None:
+            point["battery_kw"] = round(float(snap["speicher_kw"]), 2)
+        if snap.get("soc_percent") is not None:
+            point["soc"] = round(float(snap["soc_percent"]), 1)
+        flow = snap.get("flow") or flow
     soc_held = finite_number(soc_val if soc_val is not None else flow.get("battery_soc"))
     if soc_held is not None:
         point.setdefault("soc", round(soc_held, 1))
-    battery_held = finite_number(battery_kw if battery_kw is not None else flow.get("battery_power_kw"))
-    if battery_held is not None:
-        point["battery_kw"] = round(battery_held, 2)
 
     # Miner-Leistung für Steuerungsalgorithmus (Grundverbrauch = betrieb − miner_kw)
     try:
@@ -508,9 +503,9 @@ def _samples_by_minute(state: Optional[Dict[str, Any]], today: str) -> Dict[int,
 
 
 def backfill_missing_morning_minutes(base_dir: str) -> Dict[str, Any]:
-    """Füllt nur heute die fehlenden Minuten 0 bis 635 aus Rohdaten der beiden Lastsensoren.
+    """Füllt fehlende Minuten nur aus einer schon gespeicherten Rollenzeitreihe.
 
-    Vorhandene Minuten bleiben. Ohne beide Sensorwerte wird die Minute nicht erfunden.
+    Einzelsensoren werden nicht nachgetragen. Ohne gespeicherte Rolle bleibt die Lücke.
     """
     today = date.today().isoformat()
     path = _path(base_dir)
@@ -538,29 +533,12 @@ def backfill_missing_morning_minutes(base_dir: str) -> Dict[str, Any]:
                 for minute in missing:
                     if minute in other and minute not in recovered:
                         recovered[minute] = dict(other[minute])
-            raw = _read_json_file(_raw_load_path(base_dir))
-            raw_minutes = raw.get("minutes") if isinstance(raw, dict) and raw.get("date") == today else {}
-            if not isinstance(raw_minutes, dict):
-                raw_minutes = {}
             samples = list(state.get("samples") or [])
             for minute in missing:
                 if minute in present:
                     continue
                 point = recovered.get(minute)
-                raw_row = raw_minutes.get(str(minute)) if isinstance(raw_minutes, dict) else None
-                if point is None and isinstance(raw_row, dict):
-                    ups = raw_row.get("ups_kw")
-                    load = raw_row.get("load_kw")
-                    if ups is None or load is None:
-                        continue
-                    total = float(ups) + float(load)
-                    point = {
-                        "m": minute,
-                        "betrieb": round(total, 2),
-                        "line_verbrauch": round(total, 2),
-                        "backfilled": True,
-                    }
-                if point is None:
+                if point is None or point.get("betrieb") is None:
                     continue
                 point = dict(point)
                 point["m"] = minute
@@ -634,8 +612,6 @@ def _build_timeseries_payload(
                 ("soc", soc),
             ):
                 v = s.get(key)
-                if v is None or v == "":
-                    v = s.get("line_" + key) if key != "betrieb" else s.get("line_verbrauch")
                 arr.append(float(v) if v is not None and v != "" else None)
         else:
             for ser in series_cfg:
@@ -705,12 +681,12 @@ def _with_live_minute(
     Die Kopie wird nicht zurück in die Tagesdatei geschrieben.
     """
     try:
-        from miner_flow_data import direct_role_numbers
+        from miner_flow_data import load_role_snapshot
 
-        numbers = direct_role_numbers()
+        snap = load_role_snapshot(base_dir)
     except Exception:
-        numbers = None
-    if not numbers:
+        snap = {"ok": False}
+    if not snap.get("ok"):
         return state
     samples = [dict(row) for row in (state.get("samples") or []) if isinstance(row, dict)]
     point: Optional[Dict[str, Any]] = None
@@ -731,48 +707,36 @@ def _with_live_minute(
             return
         point[key] = round(float(value), digits)
 
-    put("erzeugung", numbers.get("pv_kw"), 2)
-    put("netz", numbers.get("grid_kw"), 2)
-    role_verbrauch = None
-    try:
-        from miner_flow_data import apply_direct_role_alignment, build_flow_response, role_sum_if_present
-
-        live_flow = build_flow_response(base_dir, battery_soc_loader=None, battery_power_kw=None)
-        apply_direct_role_alignment(live_flow)
-        role_verbrauch = role_sum_if_present(live_flow, "verbraucher")
-    except Exception:
-        role_verbrauch = None
-    put("betrieb", role_verbrauch, 2)
-    put("soc", numbers.get("soc_percent"), 1)
-    put("battery_kw", numbers.get("battery_kw"), 2)
+    put("erzeugung", snap.get("erzeugung_kw"), 2)
+    put("netz", snap.get("netz_kw"), 2)
+    put("betrieb", snap.get("verbraucher_kw"), 2)
+    put("soc", snap.get("soc_percent"), 1)
+    put("battery_kw", snap.get("speicher_kw"), 2)
+    live_flow = snap.get("flow") or {}
     for series in series_cfg or []:
         source = str(series.get("source") or "")
         series_id = series.get("id")
         if not series_id:
             continue
         if source in ("field.pv", "computed.erzeugung", "flow.pv"):
-            put(str(series_id), numbers.get("pv_kw"), 2)
+            put(str(series_id), snap.get("erzeugung_kw"), 2)
         elif source in ("field.kelag", "flow.grid"):
-            put(str(series_id), numbers.get("grid_kw"), 2)
-        elif source in ("field.wohnhaus", "flow.haus"):
-            put(str(series_id), numbers.get("house_kw"), 2)
-        elif source == "flow.verbrauch_gesamt":
-            from dashboard_sources import resolve_source_value
-
-            put(str(series_id), resolve_source_value(source, flow={}), 2)
+            put(str(series_id), snap.get("netz_kw"), 2)
+        elif source in ("field.wohnhaus", "flow.haus", "flow.verbrauch_gesamt"):
+            put(str(series_id), snap.get("verbraucher_kw"), 2)
         elif source in ("flow.battery_soc", "field.battery_soc"):
-            put(str(series_id), numbers.get("soc_percent"), 1)
+            put(str(series_id), snap.get("soc_percent"), 1)
         elif source in ("flow.battery_power", "field.battery_power"):
-            put(str(series_id), numbers.get("battery_kw"), 2)
-        elif source == "computed.grid_bezug" and numbers.get("grid_kw") is not None:
-            put(str(series_id), max(0.0, float(numbers["grid_kw"])), 2)
-        elif source == "computed.grid_verkauf" and numbers.get("grid_kw") is not None:
-            put(str(series_id), max(0.0, -float(numbers["grid_kw"])), 2)
-        elif source == "computed.battery_ladung" and numbers.get("battery_kw") is not None:
-            power = float(numbers["battery_kw"])
+            put(str(series_id), snap.get("speicher_kw"), 2)
+        elif source == "computed.grid_bezug" and snap.get("netz_kw") is not None:
+            put(str(series_id), max(0.0, float(snap["netz_kw"])), 2)
+        elif source == "computed.grid_verkauf" and snap.get("netz_kw") is not None:
+            put(str(series_id), max(0.0, -float(snap["netz_kw"])), 2)
+        elif source == "computed.battery_ladung" and snap.get("speicher_kw") is not None:
+            power = float(snap["speicher_kw"])
             put(str(series_id), power if power > 0.1 else 0.0, 2)
-        elif source == "computed.battery_entladung" and numbers.get("battery_kw") is not None:
-            power = float(numbers["battery_kw"])
+        elif source == "computed.battery_entladung" and snap.get("speicher_kw") is not None:
+            power = float(snap["speicher_kw"])
             put(str(series_id), abs(power) if power < -0.1 else 0.0, 2)
     copied = dict(state)
     copied["samples"] = samples

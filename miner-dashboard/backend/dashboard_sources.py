@@ -230,61 +230,33 @@ def resolve_source_value(
         aligned = _aligned_flow_point_kw(flow, point_key_for_field(key) or key)
         if aligned is not None and meta.get("value_type") != "percent":
             return aligned
-        if _field_is_direct_names_only(key, ha_cfg):
-            if meta.get("value_type") == "percent":
-                return _field_live_percent(key, ha_cfg, snapshot)
-            return _field_live_kw(key, ha_cfg, snapshot)
-        numbers = _direct_role_numbers()
-        direct_key = {
-            "pv": "pv_kw",
-            "kelag": "grid_kw",
-            "wohnhaus": "house_kw",
-            "battery_soc": "soc_percent",
-            "battery_power": "battery_kw",
-        }.get(key)
-        if numbers and direct_key and numbers.get(direct_key) is not None:
-            return float(numbers[direct_key])
         if meta.get("value_type") == "percent":
+            numbers = _direct_role_numbers()
+            if numbers and numbers.get("soc_percent") is not None:
+                return float(numbers["soc_percent"])
             return _field_live_percent(key, ha_cfg, snapshot)
-        val = _field_live_kw(key, ha_cfg, snapshot)
-        if val is not None:
-            return val
-        flow_key = FIELD_TO_FLOW_KEY.get(key)
-        if flow_key:
-            raw = flow.get(flow_key)
-            if raw is not None and raw != "n/a":
-                if meta.get("value_type") == "power_kw_signed":
-                    return _parse_kw_signed(raw)
-                return _parse_kw(raw)
-        txt_val = _read_field_txt(key)
-        if txt_val is not None:
-            return txt_val
         return None
 
     if src.startswith("custom."):
-        aligned = _aligned_flow_point_kw(flow, "custom:" + src[7:])
-        if aligned is not None:
-            return aligned
-        custom_id = src[7:]
-        for field in dash_cfg.get("custom_flow_fields") or []:
-            if field.get("id") == custom_id and field.get("enabled"):
-                return _custom_field_value(field, snapshot)
-        return None
+        return _aligned_flow_point_kw(flow, "custom:" + src[7:])
 
     if src.startswith("flow."):
         key = src[5:]
         numbers = _direct_role_numbers()
-        if numbers:
-            if key == "battery_soc" and numbers.get("soc_percent") is not None:
+        role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else {}
+        if key == "battery_soc":
+            if numbers and numbers.get("soc_percent") is not None:
                 return float(numbers["soc_percent"])
-            if key == "battery_power" and numbers.get("battery_kw") is not None:
-                return float(numbers["battery_kw"])
-            if key == "pv" and numbers.get("pv_kw") is not None:
-                return float(numbers["pv_kw"])
-            if key in ("grid", "kelag") and numbers.get("grid_kw") is not None:
-                return float(numbers["grid_kw"])
-            if key in ("haus", "wohnhaus") and numbers.get("house_kw") is not None:
-                return float(numbers["house_kw"])
+            return None
+        if key == "battery_power":
+            return _role_sum_kw(flow, "speicher")
+        if key == "pv":
+            return _role_sum_kw(flow, "erzeugung")
+        if key in ("grid", "kelag"):
+            return _role_sum_kw(flow, "netz")
+        if key in ("haus", "wohnhaus", "verbrauch_gesamt"):
+            return _role_sum_kw(flow, "verbraucher")
+        if numbers:
             if key == "verbrauch_gesamt":
                 summed = _consumer_role_kw(
                     flow,
@@ -323,92 +295,32 @@ def resolve_source_value(
             try:
                 return round(float(role_sums["erzeugung"]), 3)
             except (TypeError, ValueError):
-                pass
-        numbers = _direct_role_numbers()
-        if numbers and numbers.get("pv_kw") is not None:
-            return round(float(numbers["pv_kw"]), 3)
-        role_sums = flow.get("role_sums") if isinstance(flow.get("role_sums"), dict) else None
-        if role_sums and role_sums.get("erzeugung") is not None:
-            try:
-                return round(float(role_sums["erzeugung"]), 3)
-            except (TypeError, ValueError):
-                pass
-        raw_gesamt = flow.get("erzeugung_gesamt")
-        if raw_gesamt not in (None, "", "n/a"):
-            try:
-                return round(float(str(raw_gesamt).replace(",", ".")), 3)
-            except (TypeError, ValueError):
-                pass
-        pv = resolve_source_value("field.pv", flow=flow, ha_cfg=ha_cfg, snapshot=snapshot)
-        hydro = resolve_source_value("field.wasserkraft", flow=flow, ha_cfg=ha_cfg, snapshot=snapshot)
-        if pv is None and hydro is None:
-            pv = _parse_kw(flow.get("pv"))
-            hydro = _parse_kw(flow.get("hydro"))
-            if (pv is None or pv <= 0) and (hydro is None or hydro <= 0):
                 return None
-        if pv is None and hydro is None:
-            return None
-        return round((pv or 0.0) + (hydro or 0.0), 3)
+        return None
 
     if src == "computed.grid_bezug":
         role_grid = _role_sum_kw(flow, "netz")
-        if role_grid is not None:
-            return _grid_bezug_kw(role_grid)
-        numbers = _direct_role_numbers()
-        if numbers and numbers.get("grid_kw") is not None:
-            return _grid_bezug_kw(numbers["grid_kw"])
-        # Eigener Bezug-Sensor hat Vorrang vor signed Kelag-Netto
-        bezug = resolve_source_value(
-            "field.bezug", flow=flow, ha_cfg=ha_cfg, snapshot=snapshot
-        )
-        if bezug is not None:
-            return max(0.0, float(bezug))
-        grid = resolve_source_value("field.kelag", flow=flow, ha_cfg=ha_cfg, snapshot=snapshot)
-        if grid is None:
-            grid = _parse_kw_signed(flow.get("grid"))
-        return _grid_bezug_kw(grid)
+        if role_grid is None:
+            return None
+        return _grid_bezug_kw(role_grid)
 
     if src == "computed.grid_verkauf":
         role_grid = _role_sum_kw(flow, "netz")
-        if role_grid is not None:
-            return _grid_verkauf_kw(role_grid)
-        numbers = _direct_role_numbers()
-        if numbers and numbers.get("grid_kw") is not None:
-            return _grid_verkauf_kw(numbers["grid_kw"])
-        # Eigene Einspeisung hat Vorrang vor negativem Kelag-Netto
-        lieferung = resolve_source_value(
-            "field.lieferung", flow=flow, ha_cfg=ha_cfg, snapshot=snapshot
-        )
-        if lieferung is not None:
-            return max(0.0, float(lieferung))
-        grid = resolve_source_value("field.kelag", flow=flow, ha_cfg=ha_cfg, snapshot=snapshot)
-        if grid is None:
-            grid = _parse_kw_signed(flow.get("grid"))
-        return _grid_verkauf_kw(grid)
+        if role_grid is None:
+            return None
+        return _grid_verkauf_kw(role_grid)
 
     if src == "computed.battery_ladung":
         role_battery = _role_sum_kw(flow, "speicher")
-        if role_battery is not None:
-            return _battery_ladung_kw(role_battery)
-        numbers = _direct_role_numbers()
-        if numbers and numbers.get("battery_kw") is not None:
-            return _battery_ladung_kw(numbers["battery_kw"])
-        p = battery_kw
-        if p is None:
-            p = flow.get("battery_power_kw")
-        return _battery_ladung_kw(p)
+        if role_battery is None:
+            return None
+        return _battery_ladung_kw(role_battery)
 
     if src == "computed.battery_entladung":
         role_battery = _role_sum_kw(flow, "speicher")
-        if role_battery is not None:
-            return _battery_entladung_kw(role_battery)
-        numbers = _direct_role_numbers()
-        if numbers and numbers.get("battery_kw") is not None:
-            return _battery_entladung_kw(numbers["battery_kw"])
-        p = battery_kw
-        if p is None:
-            p = flow.get("battery_power_kw")
-        return _battery_entladung_kw(p)
+        if role_battery is None:
+            return None
+        return _battery_entladung_kw(role_battery)
 
     return None
 

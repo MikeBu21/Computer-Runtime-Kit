@@ -271,8 +271,10 @@ def integrate_kw_by_hour(samples: List[Dict[str, Any]], key: str, default: float
         dt_h = (m1 - m0) / 60.0
         if dt_h <= 0:
             continue
-        kw0 = float(s0.get(key, default) or default)
-        kw1 = float(s1.get(key, default) or default)
+        if s0.get(key) is None or s1.get(key) is None:
+            continue
+        kw0 = float(s0.get(key))
+        kw1 = float(s1.get(key))
         avg_kw = (kw0 + kw1) / 2.0
         mid_m = (m0 + m1) / 2.0
         hour = int(mid_m // 60)
@@ -310,6 +312,9 @@ def build_day_record(day_str: str, samples: List[Dict[str, Any]]) -> Dict[str, A
     hourly_verbrauch = integrate_role_consumption_by_hour(samples)
     hourly_total, hourly_miner, hourly_base = integrate_base_miner_kwh_by_hour(samples)
     hourly_hydro = integrate_kw_by_hour(samples, "hydro_kw")
+    hourly_produktion = integrate_kw_by_hour(samples, "erzeugung")
+    hourly_netz = integrate_kw_by_hour(samples, "netz")
+    hourly_batterie = integrate_kw_by_hour(samples, "battery_kw")
     covered = _hours_with_samples(samples)
     last_hour = _last_elapsed_hour(day_str)
     missing_hours = []
@@ -325,16 +330,50 @@ def build_day_record(day_str: str, samples: List[Dict[str, Any]]) -> Dict[str, A
     total_base = round(_sum_measured_hours(hourly_base), 4)
     hourly_pct = _hourly_fractions(hourly_verbrauch)
     hourly_base_pct = _hourly_fractions(hourly_base)
+    gaps = timeseries_gap_report(samples)
+    produktion = round(sum(v for v in hourly_produktion if v is not None), 4)
+    netz_bezug = 0.0
+    netz_einsp = 0.0
+    ladung = 0.0
+    entladung = 0.0
+    for i in range(1, len(samples)):
+        s0, s1 = samples[i - 1], samples[i]
+        m0 = float(s0.get("m") or 0)
+        m1 = float(s1.get("m") or 0)
+        if m1 <= m0:
+            continue
+        dt_h = (m1 - m0) / 60.0
+        if s0.get("netz") is not None and s1.get("netz") is not None:
+            avg_n = (float(s0["netz"]) + float(s1["netz"])) / 2.0
+            if avg_n >= 0:
+                netz_bezug += avg_n * dt_h
+            else:
+                netz_einsp += abs(avg_n) * dt_h
+        if s0.get("battery_kw") is not None and s1.get("battery_kw") is not None:
+            avg_b = (float(s0["battery_kw"]) + float(s1["battery_kw"])) / 2.0
+            if avg_b >= 0:
+                ladung += avg_b * dt_h
+            else:
+                entladung += abs(avg_b) * dt_h
     return {
         "date": day_str,
         "weekday": weekday,
         "total_verbrauch_kwh": total,
         "total_base_kwh": total_base,
+        "produktion_kwh": produktion,
+        "netz_bezug_kwh": round(netz_bezug, 4),
+        "netz_einspeisung_kwh": round(netz_einsp, 4),
+        "batterie_ladung_kwh": round(ladung, 4),
+        "batterie_entladung_kwh": round(entladung, 4),
         "hourly_verbrauch_kwh": hourly_verbrauch,
         "hourly_verbrauch_pct": hourly_pct,
         "hourly_base_kwh": hourly_base,
+        "hourly_produktion_kwh": hourly_produktion,
+        "hourly_netz_kwh": hourly_netz,
+        "hourly_batterie_kwh": hourly_batterie,
         "missing_hours": missing_hours,
-        "series_incomplete": bool(missing_hours),
+        "missing_minutes": gaps.get("missing_minutes"),
+        "series_incomplete": bool(missing_hours) or bool(gaps.get("series_incomplete")),
         "hourly_base_pct": hourly_base_pct,
         "hourly_hydro_kwh": hourly_hydro,
     }
@@ -355,7 +394,11 @@ def update_weekday_profiles(
     )
     profiles: Dict[str, Dict[str, Any]] = {}
     for w in range(7):
-        matching = [d for d in days if int(d.get("weekday", -1)) == w]
+        matching = [
+            d
+            for d in days
+            if int(d.get("weekday", -1)) == w and not d.get("series_incomplete")
+        ]
         if not matching:
             profiles[str(w)] = _empty_weekday_profile()
             continue
@@ -438,6 +481,16 @@ def archive_day_from_timeseries(
     if not day_str or not samples:
         return False
     record = build_day_record(day_str, samples)
+    if record.get("series_incomplete"):
+        record["seeded"] = False
+        history = load_history(base_dir)
+        days = list(history.get("days") or [])
+        days = [day for day in days if str(day.get("date")) != day_str]
+        days.append(record)
+        history["days"] = days
+        history["days"].sort(key=lambda d: str(d.get("date", "")))
+        save_history(base_dir, history)
+        return False
     if record["total_verbrauch_kwh"] <= 0:
         return False
     record["seeded"] = False
@@ -930,6 +983,8 @@ def _integrate_actual_base_kwh(
         dt_h = (clip_m1 - clip_m0) / 60.0
         betrieb0 = _sample_betrieb_kw(s0)
         betrieb1 = _sample_betrieb_kw(s1)
+        if betrieb0 is None or betrieb1 is None:
+            continue
         miner0 = float(s0.get("miner_kw") or 0)
         miner1 = float(s1.get("miner_kw") or 0)
         base0 = max(0.0, betrieb0 - miner0)
@@ -1010,6 +1065,8 @@ def _integrate_actual_betrieb_kwh(
         dt_h = (clip_m1 - clip_m0) / 60.0
         betrieb0 = _sample_betrieb_kw(s0)
         betrieb1 = _sample_betrieb_kw(s1)
+        if betrieb0 is None or betrieb1 is None:
+            continue
         actual += (betrieb0 + betrieb1) / 2.0 * dt_h
     return actual
 
@@ -1376,27 +1433,41 @@ def archived_history_days(base_dir: str) -> int:
 WEEKDAY_NAMES = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag")
 
 
-def _sample_betrieb_kw(sample: Dict[str, Any]) -> float:
-    """Verbrauch aus der gespeicherten Rollenübersicht Verbraucher.
+def _sample_betrieb_kw(sample: Dict[str, Any]) -> Optional[float]:
+    """Verbrauch nur aus der gespeicherten Rollenübersicht Verbraucher.
 
-    Ein einzelner Wohnhaus- oder Lastsensor wird nicht ersatzweise genommen.
-    Fehlt die Rollensumme, gilt nur die Linie Verbrauch gesamt.
+    Fehlt die Rollensumme, bleibt die Minute leer. Kein Wohnhaus, kein Einzelsensor,
+    keine Linie als Ersatz. Eine gemessene 0 bleibt 0.
     """
-    betrieb = None
-    if sample.get("betrieb") is not None:
-        try:
-            betrieb = float(sample.get("betrieb"))
-        except (TypeError, ValueError):
-            betrieb = None
-    if betrieb is not None and abs(betrieb) > 0.05:
-        return betrieb
+    if sample.get("betrieb") is None:
+        return None
     try:
-        line = float(sample.get("line_verbrauch") or 0)
+        return float(sample.get("betrieb"))
     except (TypeError, ValueError):
-        line = 0.0
-    if abs(line) > 0.05:
-        return line
-    return 0.0 if betrieb is None else betrieb
+        return None
+
+
+def timeseries_gap_report(samples: List[Dict[str, Any]], end_m: Optional[float] = None) -> Dict[str, Any]:
+    """Zählt fehlende Minuten im Feld betrieb bis end_m."""
+    present = set()
+    last_m = 0
+    for sample in samples or []:
+        if not isinstance(sample, dict) or sample.get("betrieb") is None:
+            continue
+        try:
+            minute = int(float(sample.get("m")))
+        except (TypeError, ValueError):
+            continue
+        present.add(minute)
+        last_m = max(last_m, minute)
+    limit = int(end_m) if end_m is not None else last_m
+    missing = [minute for minute in range(0, max(0, limit) + 1) if minute not in present]
+    return {
+        "missing_minutes": len(missing),
+        "series_incomplete": len(missing) > 2,
+        "first_missing": missing[0] if missing else None,
+        "last_present": last_m if present else None,
+    }
 
 
 def integrate_role_consumption_by_hour(samples: List[Dict[str, Any]]) -> List[float]:
@@ -1411,7 +1482,11 @@ def integrate_role_consumption_by_hour(samples: List[Dict[str, Any]]) -> List[fl
         if m1 <= m0:
             continue
         dt_h = (m1 - m0) / 60.0
-        avg_kw = (_sample_betrieb_kw(s0) + _sample_betrieb_kw(s1)) / 2.0
+        b0 = _sample_betrieb_kw(s0)
+        b1 = _sample_betrieb_kw(s1)
+        if b0 is None or b1 is None:
+            continue
+        avg_kw = (b0 + b1) / 2.0
         mid_m = (m0 + m1) / 2.0
         hour = int(mid_m // 60)
         if 0 <= hour < HOURS_PER_DAY:
@@ -1458,6 +1533,8 @@ def integrate_base_miner_kwh_by_hour(
             continue
         betrieb0 = _sample_betrieb_kw(s0)
         betrieb1 = _sample_betrieb_kw(s1)
+        if betrieb0 is None or betrieb1 is None:
+            continue
         miner0 = float(s0.get("miner_kw") or 0)
         miner1 = float(s1.get("miner_kw") or 0)
         base0 = max(0.0, betrieb0 - miner0)

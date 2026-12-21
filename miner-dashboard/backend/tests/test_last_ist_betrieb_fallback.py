@@ -13,16 +13,17 @@ def test_total_verbrauch_is_wohnhaus():
     assert _total_verbrauch_kw(None) is None
 
 
-def test_sample_betrieb_falls_back_to_line_verbrauch():
-    assert _sample_betrieb_kw({"betrieb": 0, "line_verbrauch": 6.2}) == 6.2
+def test_sample_betrieb_uses_only_role_sum():
+    assert _sample_betrieb_kw({"betrieb": 0, "line_verbrauch": 6.2}) == 0.0
     assert _sample_betrieb_kw({"betrieb": 4.5, "line_verbrauch": 6.2}) == 4.5
+    assert _sample_betrieb_kw({"line_verbrauch": 6.2}) is None
 
 
-def test_integrate_uses_line_verbrauch_when_betrieb_zero():
+def test_integrate_does_not_replace_zero_betrieb_with_line():
     samples = [
         {"m": 0, "betrieb": 0, "line_verbrauch": 2.0, "miner_kw": 0},
         {"m": 60, "betrieb": 0, "line_verbrauch": 2.0, "miner_kw": 0},
     ]
     total, miner, base = integrate_base_miner_kwh_by_hour(samples)
-    assert total[0] == 2.0
-    assert base[0] == 2.0
+    assert total[0] == 0.0
+    assert base[0] == 0.0

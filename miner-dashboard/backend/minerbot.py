@@ -348,8 +348,6 @@ def _apply_direct_stromfluss(flow: Dict[str, Any]) -> Dict[str, Any]:
     verbrauch = sums.get("verbraucher")
     if verbrauch is not None:
         flow["verbrauch_gesamt"] = _format_kw(float(verbrauch))
-    elif _has_flow_value(flow.get("haus")):
-        flow["verbrauch_gesamt"] = flow.get("haus")
     return flow
 
 
