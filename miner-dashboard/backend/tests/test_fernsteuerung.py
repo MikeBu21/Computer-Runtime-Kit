@@ -183,6 +183,54 @@ class SshHopTests(unittest.TestCase):
         self.assertIn("Passwort", str(caught.exception))
         self.assertTrue(caught.exception.need_password)
 
+    def test_public_key_is_checked_before_it_is_written(self):
+        key = fernsteuerung.normalize_public_key(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAUWzhsRipFatP6e907TgX00Hnj1M+oObzvuxAsTnK6j cm-fleet@piminer-ranch"
+        )
+        self.assertTrue(key.startswith("ssh-ed25519 "))
+        with self.assertRaises(fernsteuerung.FernError):
+            fernsteuerung.normalize_public_key("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----")
+        with self.assertRaises(fernsteuerung.FernError):
+            fernsteuerung.normalize_public_key("ssh-ed25519 AAAA\nssh-ed25519 BBBB")
+
+    def test_entered_key_is_appended_on_the_target(self):
+        lukas = {"id": "lukas", "name": "Lukas Kraut", "ip": "100.1.1.1", "ssh_user": "piminer"}
+        seen = []
+
+        def runner(args, timeout=20):
+            seen.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        written = fernsteuerung.install_authorized_key(
+            lukas,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAUWzhsRipFatP6e907TgX00Hnj1M+oObzvuxAsTnK6j tester",
+            "geheim",
+            "",
+            [lukas],
+            self.work,
+            runner,
+        )
+        remote = seen[-1][-1]
+        self.assertIn("/home/piminer/.ssh/authorized_keys", remote)
+        self.assertIn("tester", remote)
+        self.assertIn(written[0], remote)
+        self.assertTrue(any(item.startswith("ssh-ed25519 ") for item in written))
+        self.assertIn("BatchMode=no", seen[-1])
+
+    def test_key_install_without_login_asks_for_password(self):
+        lukas = {"id": "lukas", "name": "Lukas Kraut", "ip": "100.1.1.1", "ssh_user": "piminer"}
+
+        def runner(args, timeout=20):
+            if "-O" in args and "check" in args:
+                return subprocess.CompletedProcess(args, 1, "", "")
+            return subprocess.CompletedProcess(
+                args, 255, "", "Permission denied (publickey,password).\n"
+            )
+
+        with self.assertRaises(fernsteuerung.FernError) as caught:
+            fernsteuerung.install_authorized_key(lukas, "", "", "", [lukas], self.work, runner)
+        self.assertTrue(caught.exception.need_password)
+
     def test_password_fallback_opens_the_master(self):
         lukas = {
             "id": "lukas",
@@ -300,6 +348,11 @@ class RouteTests(unittest.TestCase):
         self.assertIn("Tailscale", text)
         self.assertIn("Adresse fehlt", text)
         self.assertIn("Verbunden", text)
+        self.assertIn("Öffentlicher SSH-Schlüssel", text)
+        self.assertIn("Schlüssel hinterlegen und verbinden", text)
+        self.assertIn("/api/fehlerberichte/fern/schluessel", text)
+        self.assertEqual(text.count('class="fleet-repair"'), 2)
+        self.assertNotIn('class="fleet-repair" hidden', text)
 
     def test_address_save_and_unknown_controller(self):
         saved = self.client.post(
@@ -313,6 +366,26 @@ class RouteTests(unittest.TestCase):
             "/api/fehlerberichte/fern/adresse",
             json={"id": "fremd", "ip": "100.7.7.7", "ssh_user": "piminer", "vnc_port": 5900},
         )
+        self.assertEqual(missing.status_code, 404)
+
+    def test_key_form_without_login_stays_on_the_card(self):
+        def refuse(*_args, **_kwargs):
+            raise fernsteuerung.FernError("SSH nicht erreichbar.", need_password=True)
+
+        original = fernsteuerung.install_authorized_key
+        fernsteuerung.install_authorized_key = refuse
+        try:
+            res = self.client.post(
+                "/api/fehlerberichte/fern/schluessel",
+                json={"id": "opa", "public_key": "ssh-ed25519 AAAA", "ssh_password": ""},
+            )
+        finally:
+            fernsteuerung.install_authorized_key = original
+        self.assertEqual(res.status_code, 401)
+        body = res.get_json()
+        self.assertTrue(body["need_password"])
+        self.assertTrue(body["repair"])
+        missing = self.client.post("/api/fehlerberichte/fern/schluessel", json={"id": "fremd"})
         self.assertEqual(missing.status_code, 404)
 
     def test_vnc_without_address_is_refused(self):

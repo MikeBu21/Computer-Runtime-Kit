@@ -137,6 +137,20 @@
     .fleet-hop-row { display: flex; gap: 0.4rem; align-items: center; flex: 1 1 12rem; }
     .fleet-hop { flex: 1; }
     .fleet-msg { min-height: 1.1rem; margin: 0.45rem 0 0; font-size: 0.82rem; }
+    .fleet-repair { margin-top: 0.65rem; display: grid; gap: 0.4rem; }
+    .fleet-repair[hidden] { display: none; }
+    .fleet-repair p { margin: 0; color: var(--muted); font-size: 0.78rem; }
+    .fleet-repair label { display: grid; gap: 0.2rem; color: var(--muted); font-size: 0.75rem; }
+    .fleet-repair textarea, .fleet-repair input {
+      width: 100%;
+      background: rgba(0, 0, 0, 0.25);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.35rem 0.5rem;
+      font-family: inherit;
+    }
+    .fleet-repair textarea { resize: vertical; min-height: 4.2rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.72rem; }
     .fleet-term { height: 280px; margin-top: 0.65rem; border-radius: 10px; overflow: hidden; background: #0b0f14; }
     .fleet-chips { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.65rem; }
     .fleet-chip {
@@ -440,6 +454,16 @@
           </div>
         </div>
         <p class="fleet-msg"></p>
+        <div class="fleet-repair">
+          <p>Öffentlichen Schlüssel oder das Passwort dieses Geräts eintragen. Der Schlüssel wird in /home/piminer/.ssh/authorized_keys geschrieben, danach geht die Verbindung über den Flottenschlüssel.</p>
+          <label>Öffentlicher SSH-Schlüssel
+            <textarea class="fleet-repair-key" rows="3" spellcheck="false" autocomplete="off" placeholder="ssh-ed25519 …"></textarea>
+          </label>
+          <label>Passwort des Geräts
+            <input class="fleet-repair-pass" type="password" value="" autocomplete="new-password" spellcheck="false" placeholder="falls der Schlüssel noch nicht passt">
+          </label>
+          <button type="button" class="btn btn-secondary-custom fleet-repair-btn">Schlüssel hinterlegen und verbinden</button>
+        </div>
         <div class="fleet-term" hidden></div>
       </div>
 
@@ -734,13 +758,33 @@
       return openSessions.find((sess) => sess.alias === jumpAlias && sess.kind === 'ssh') || null;
     }
 
-    function askSshPassword(card) {
-      const title = card && card.querySelector('.panel-title');
-      const name = title ? title.textContent.trim() : 'dieser Steuerung';
-      const entered = window.prompt(
-        'SSH-Passwort für ' + name + '. Der Schlüssel wird danach auf dem Gerät hinterlegt, weitere Verbindungen gehen ohne Passwort.'
-      );
-      return entered || '';
+    let fleetPublicKey = '';
+
+    async function fillFleetKey(card) {
+      const field = card && card.querySelector('.fleet-repair-key');
+      if (!field || field.value) return;
+      if (!fleetPublicKey) {
+        try {
+          const res = await fetch('/api/fehlerberichte/fern/pubkey', { headers: { 'X-Requested-With': 'fetch' } });
+          const data = await res.json();
+          fleetPublicKey = data.public_key || '';
+        } catch (err) {
+          fleetPublicKey = '';
+        }
+      }
+      if (!field.value && fleetPublicKey) field.value = fleetPublicKey;
+    }
+
+    function showRepair(card) {
+      const box = card && card.querySelector('.fleet-repair');
+      if (!box) return;
+      box.hidden = false;
+      fillFleetKey(card);
+    }
+
+    function hideRepair(card) {
+      const box = card && card.querySelector('.fleet-repair');
+      if (box) box.hidden = false;
     }
 
     async function connect(id, proto, via, reportCard, password) {
@@ -751,14 +795,10 @@
       const res = await fetch(url, { method: 'POST', headers: headers(), body: JSON.stringify(body) });
       const data = await res.json();
       const target = cardById(id) || reportCard;
-      if (data.need_password) {
-        const entered = askSshPassword(target || reportCard);
-        if (!entered) {
-          setCardMsg(target || reportCard, 'Passwort fehlt. Ohne Schlüssel oder Passwort keine Verbindung.', false);
-          return data;
-        }
-        return connect(id, proto, via, reportCard, entered);
+      if (proto === 'ssh' && !data.ok) {
+        showRepair(target || reportCard);
       }
+      if (data.ok && proto === 'ssh') hideRepair(target || reportCard);
       setCardMsg(target || reportCard, data.message || (data.ok ? 'Verbunden.' : 'Verbindung fehlgeschlagen.'), !!data.ok);
       await refreshSessions();
       if (data.ok && proto === 'ssh' && data.session) {
@@ -840,6 +880,7 @@
 
     document.querySelectorAll('.fleet-card').forEach((card) => {
       const id = card.dataset.id;
+      fillFleetKey(card);
       const msg = card.querySelector('.fleet-save-msg');
       card.querySelectorAll('input[type="radio"]').forEach((radio) => {
         radio.addEventListener('change', () => {
@@ -909,22 +950,45 @@
             body: JSON.stringify(body),
           });
           data = await res.json();
-          if (data.need_password) {
-            const entered = askSshPassword(card);
-            if (!entered) {
-              setCardMsg(card, 'Passwort fehlt. Ohne Schlüssel oder Passwort keine Verbindung.', false);
-              return;
-            }
-            body.ssh_password = entered;
-            const retry = await fetch('/api/fehlerberichte/fern/ssh', {
-              method: 'POST',
-              headers: headers(),
-              body: JSON.stringify(body),
-            });
-            data = await retry.json();
-          }
+          if (!data.ok) showRepair(card);
+          else hideRepair(card);
           setCardMsg(card, data.message || (data.ok ? 'Terminal geöffnet.' : 'Terminal fehlgeschlagen.'), !!data.ok);
           await refreshSessions();
+        } catch (err) {
+          setCardMsg(card, String(err), false);
+        }
+      });
+      card.querySelector('.fleet-repair-btn').addEventListener('click', async () => {
+        const via = jumpSession();
+        const body = {
+          id: id,
+          public_key: card.querySelector('.fleet-repair-key').value,
+          ssh_password: card.querySelector('.fleet-repair-pass').value,
+        };
+        if (via && via.id !== id) body.via_alias = via.alias;
+        try {
+          const res = await fetch('/api/fehlerberichte/fern/schluessel', {
+            method: 'POST',
+            headers: headers(),
+            body: JSON.stringify(body),
+          });
+          const data = await res.json();
+          card.querySelector('.fleet-repair-pass').value = '';
+          if (!data.ok) {
+            showRepair(card);
+            setCardMsg(card, data.message || 'Schlüssel konnte nicht eingetragen werden.', false);
+            return;
+          }
+          hideRepair(card);
+          setCardMsg(card, data.message || 'Schlüssel eingetragen.', true);
+          await refreshSessions();
+          if (data.session) {
+            try {
+              await attachTerminal(card, data.session.alias);
+            } catch (err) {
+              setCardMsg(card, String(err.message || err) + ' Terminal auf diesem Pi bleibt nutzbar.', false);
+            }
+          }
         } catch (err) {
           setCardMsg(card, String(err), false);
         }

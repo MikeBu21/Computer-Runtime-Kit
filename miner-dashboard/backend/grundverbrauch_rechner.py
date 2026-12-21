@@ -12,7 +12,8 @@ Bewusst nicht verwendet, weil es von der Realität abweicht:
 - Monatsmittel-PV als Lückenfüller (energy_stats_30d ist kein Tagesarchiv)
 - lineare Hochrechnung der heutigen PV auf 24 Stunden
 - angebrochene Tage mit zu wenigen Messstunden im Zukauf.
-  Die Jahreskurve zeigt sie mit der gemessenen kWh, damit ein Ausfall kein Loch wird.
+  Die Jahreskurve zeigt sie mit der gemessenen kWh. Fehlt ein ganzer Tag,
+  setzt die Kurve den zuletzt bekannten Grundverbrauch desselben Wochentags.
 """
 from __future__ import annotations
 
@@ -32,6 +33,9 @@ LOOKBACK_RATE = 7
 LOOKBACK_CHART = 30
 BASE_ARCHIVE_DAYS = 366
 YEAR_DAYS = 365
+# Die Lücke 6.11. bis 8.12.2026 bleibt leer. Ab dem Folgetag trägt die Kurve
+# fehlende Tage mit dem letzten bekannten Wert desselben Wochentags nach.
+CURVE_CARRY_FROM = date(2026, 12, 9)
 DAILY_STEP_REL = 0.08
 DAILY_STEP_ABS = 0.15
 # Der Tageswert bleibt stehen und wird höchstens alle 10 Stunden nachgezogen,
@@ -783,7 +787,8 @@ def build_report_from_parts(
         if day.get("seeded") and not complete and not is_today:
             chart_hourly = _without_seed_tail(base_hourly)
             chart_kwh = round(sum(chart_hourly), 4)
-        partial = (not is_today) and (not complete) and chart_kwh > 0
+        # Auch wenige Messstunden bleiben ein Tagespunkt mit dem Teilwert.
+        partial = (not is_today) and (not complete) and (chart_kwh > 0 or measured > 0)
         if partial:
             partial_shown += 1
         elif (not is_today) and base_kwh > 0 and not complete:
@@ -1147,18 +1152,69 @@ def _calendar_slots(
         }
         if src is not None and src.get("partial"):
             slot["partial"] = True
+        if src is not None and src.get("carried"):
+            slot["carried"] = True
         slots.append(slot)
         day += timedelta(days=1)
+    return slots
+
+
+def _measured_base(row: Optional[Dict[str, Any]]) -> Optional[float]:
+    if not row or row.get("carried"):
+        return None
+    value = row.get("base_kwh")
+    if value is None:
+        return None
+    number = _f(value)
+    if number <= 0:
+        return None
+    return round(number, 2)
+
+
+def _last_same_weekday_base(
+    by_date: Dict[str, Dict[str, Any]],
+    day: date,
+) -> Optional[float]:
+    cursor = day - timedelta(days=7)
+    for _ in range(53):
+        found = _measured_base(by_date.get(cursor.isoformat()))
+        if found is not None:
+            return found
+        cursor -= timedelta(days=7)
+    return None
+
+
+def _carry_missing_weekdays(
+    slots: List[Dict[str, Any]],
+    by_date: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Fehlende Tage ab CURVE_CARRY_FROM bekommen den letzten gleichen Wochentag."""
+    for slot in slots:
+        day = date.fromisoformat(slot["date"])
+        if day < CURVE_CARRY_FROM:
+            continue
+        if _measured_base(slot) is not None:
+            continue
+        carried = _last_same_weekday_base(by_date, day)
+        if carried is None:
+            continue
+        slot["base_kwh"] = carried
+        slot["carried"] = True
+        slot.pop("partial", None)
+        by_date[slot["date"]] = slot
     return slots
 
 
 def year_curve_slots(rows: Sequence[Dict[str, Any]], today: date) -> List[Dict[str, Any]]:
     """Fenster der Jahreskurve: erster gemessener Tag bis gestern, höchstens 365 Tage.
 
-    Jeder Kalendertag in diesem Fenster ist ein Punkt, kurze Lücken dazwischen
-    bleiben leer. Tage vor der ersten Messung fehlen, damit die Kurve die
-    Breite füllt und jeden Tag um einen Punkt wächst. Ab 365 Kalender- oder
-    Messtagen bleiben die letzten 365 Tage stehen.
+    Jeder Kalendertag in diesem Fenster ist ein Punkt. Teilweise gemessene
+    Tage behalten ihren Teilwert. Fehlt ein ganzer Tag ab dem 9.12.2026,
+    steht dort der zuletzt bekannte Grundverbrauch desselben Wochentags.
+    Die ältere Lücke vom 6.11. bis 8.12. bleibt leer. Tage vor der ersten
+    Messung fehlen, damit die Kurve die Breite füllt und jeden Tag um einen
+    Punkt wächst. Ab 365 Kalender- oder Messtagen bleiben die letzten 365
+    Tage stehen.
     """
     by_date = {row["date"]: row for row in merge_base_archive([], rows)}
     end = today - timedelta(days=1)
@@ -1177,7 +1233,7 @@ def year_curve_slots(rows: Sequence[Dict[str, Any]], today: date) -> List[Dict[s
             start = first
     else:
         start = first
-    return _calendar_slots(by_date, start, end)
+    return _carry_missing_weekdays(_calendar_slots(by_date, start, end), by_date)
 
 
 def describe_history(rows: Sequence[Dict[str, Any]], today: date) -> Dict[str, Any]:

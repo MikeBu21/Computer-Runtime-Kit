@@ -100,6 +100,9 @@ class ReportTests(unittest.TestCase):
         used = [row for row in report["series"] if row["used"]]
         self.assertEqual(len(used), 1)
         self.assertEqual(used[0]["iso"], "2026-09-20")
+        short = next(row for row in report["base_history"] if row["date"] == "2026-09-22")
+        self.assertTrue(short["partial"])
+        self.assertEqual(short["base_kwh"], 8.0)
 
     def test_continuous_miner_raises_purchase_off_does_not(self):
         days = [_day("2026-09-20", 20.0, 40.0)]
@@ -237,6 +240,60 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(story["year"][1]["partial"])
         self.assertEqual(story["highlights"]["quietest"]["base_kwh"], 10.0)
         self.assertEqual(story["highlights"]["quietest"]["date"], "2026-11-07")
+
+    def test_short_day_keeps_partial_kwh_on_the_curve(self):
+        hourly = [0.4] * 15 + [0.0] * 9
+        report = build_report_from_parts(
+            [
+                {
+                    "date": "2026-12-18",
+                    "base_hourly": hourly,
+                    "hydro_hourly": [0.0] * 24,
+                    "pv_hourly": None,
+                }
+            ],
+            [],
+            {},
+            efficiency=0.95,
+            today=date(2026, 12, 19),
+        )
+        row = report["base_history"][0]
+        self.assertEqual(row["date"], "2026-12-18")
+        self.assertTrue(row["partial"])
+        self.assertEqual(row["base_kwh"], 6.0)
+        self.assertEqual(report["days_used"], 0)
+
+    def test_missing_day_uses_last_same_weekday_not_week_mean(self):
+        rows = [
+            {"date": "2026-12-14", "base_kwh": 10.0},
+            {"date": "2026-12-15", "base_kwh": 40.0},
+            {"date": "2026-12-16", "base_kwh": 10.0},
+            {"date": "2026-12-17", "base_kwh": 11.0},
+            {"date": "2026-12-18", "base_kwh": 12.0},
+            {"date": "2026-12-19", "base_kwh": 13.0},
+            {"date": "2026-12-20", "base_kwh": 14.0},
+            {"date": "2026-12-21", "base_kwh": 15.0},
+        ]
+        story = describe_history(rows, date(2026, 12, 23))
+        by_date = {row["date"]: row for row in story["year"]}
+        self.assertEqual(by_date["2026-12-22"]["base_kwh"], 40.0)
+        self.assertTrue(by_date["2026-12-22"]["carried"])
+        self.assertNotEqual(by_date["2026-12-22"]["base_kwh"], 16.43)
+        self.assertEqual(by_date["2026-12-15"]["base_kwh"], 40.0)
+        self.assertFalse(by_date["2026-12-15"].get("carried"))
+
+    def test_old_gap_stays_empty(self):
+        story = describe_history(
+            [
+                {"date": "2026-11-05", "base_kwh": 18.0},
+                {"date": "2026-12-09", "base_kwh": 19.0},
+            ],
+            date(2026, 12, 10),
+        )
+        by_date = {row["date"]: row for row in story["year"]}
+        self.assertIsNone(by_date["2026-11-06"]["base_kwh"])
+        self.assertIsNone(by_date["2026-12-08"]["base_kwh"])
+        self.assertEqual(by_date["2026-12-09"]["base_kwh"], 19.0)
 
 
 class LockTests(unittest.TestCase):

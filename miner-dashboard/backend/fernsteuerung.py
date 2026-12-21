@@ -30,6 +30,17 @@ STORE_NAME = "fernsteuerung.json"
 FLEET_KEY_NAME = "id_ed25519"
 
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_PUBKEY_TYPES = (
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+)
+_PUBKEY_BLOB_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
+_PUBKEY_COMMENT_RE = re.compile(r"^[A-Za-z0-9@._:+ -]{1,120}$")
 _ALIAS_RE = re.compile(r"^fleet-[0-9a-f]{16}$")
 _VNC_ALIAS_RE = re.compile(r"^vnc-[0-9a-f]{16}$")
 _TERM_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -555,6 +566,143 @@ def push_fleet_pubkey(
             (runner or _run)(args, 20)
     except (OSError, subprocess.TimeoutExpired):
         return
+
+
+def normalize_public_key(raw: str) -> str:
+    """Eine Zeile eines öffentlichen SSH-Schlüssels, ohne Shell-Sonderzeichen."""
+    text = str(raw or "").strip()
+    if not text:
+        raise FernError("Öffentlicher SSH-Schlüssel fehlt.")
+    if "PRIVATE KEY" in text.upper():
+        raise FernError("Das ist ein privater Schlüssel. Bitte den öffentlichen Schlüssel eintragen.")
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if len(lines) != 1:
+        raise FernError("Bitte genau einen öffentlichen SSH-Schlüssel eintragen.")
+    parts = lines[0].split()
+    if len(parts) < 2 or parts[0] not in _PUBKEY_TYPES:
+        raise FernError("Das ist kein öffentlicher SSH-Schlüssel.")
+    blob = parts[1]
+    if not _PUBKEY_BLOB_RE.fullmatch(blob) or not 40 <= len(blob) <= 4000:
+        raise FernError("Das ist kein öffentlicher SSH-Schlüssel.")
+    comment = " ".join(parts[2:])
+    if comment and not _PUBKEY_COMMENT_RE.fullmatch(comment):
+        raise FernError("Der Kommentar im Schlüssel enthält ungültige Zeichen.")
+    return parts[0] + " " + blob + ((" " + comment) if comment else "")
+
+
+def _authorized_keys_path(user: str) -> str:
+    if user == DEFAULT_SSH_USER:
+        return "/home/piminer/.ssh/authorized_keys"
+    return "~/.ssh/authorized_keys"
+
+
+def _authorized_keys_command(key_line: str, user: str) -> str:
+    path = _authorized_keys_path(user)
+    folder = path.rsplit("/", 1)[0]
+    quoted = shlex.quote(key_line)
+    return (
+        f"mkdir -p {folder} && chmod 700 {folder} && "
+        f"touch {path} && chmod 600 {path} && "
+        f"grep -qxF {quoted} {path} || printf '%s\\n' {quoted} >> {path}"
+    )
+
+
+def _prepare_ssh_alias(
+    row: Dict[str, Any],
+    via_alias: str,
+    rows: Optional[List[Dict[str, Any]]],
+    directory: Path,
+    runner: Callable,
+) -> Tuple[str, str]:
+    ident = str(row.get("id") or "")
+    ip = _ipv4(row.get("ip"))
+    if not ident:
+        raise FernError("Unbekannte Steuerung.")
+    if not ip:
+        raise FernError("Adresse fehlt.")
+    user = _user(row.get("ssh_user")) or DEFAULT_SSH_USER
+    via = str(via_alias or "").strip()
+    known = _session_snapshot()
+    if via:
+        if not _ALIAS_RE.fullmatch(via):
+            raise FernError("Sprunghost ist nicht verbunden.")
+        with _LOCK:
+            via_session = dict(_SESSIONS[via]) if via in _SESSIONS else None
+        if not via_session or via_session.get("kind") != "ssh":
+            raise FernError("Sprunghost ist nicht verbunden.")
+        if via_session.get("id") == ident or ident in (via_session.get("path_ids") or []):
+            raise FernError("Diese Steuerung ist schon Teil des Sprungs.")
+        if not master_open(via, directory, runner):
+            raise FernError("Sprunghost ist nicht verbunden.")
+        alias = hop_alias(ident, via)
+        known.append(
+            {
+                "alias": alias,
+                "id": ident,
+                "kind": "ssh",
+                "ip": ip,
+                "user": user,
+                "via_alias": via,
+            }
+        )
+    else:
+        alias = direct_alias(ident)
+    write_ssh_config(rows or [row], known, directory)
+    return alias, user
+
+
+def install_authorized_key(
+    row: Dict[str, Any],
+    public_key: str = "",
+    password: str = "",
+    via_alias: str = "",
+    rows: Optional[List[Dict[str, Any]]] = None,
+    work: Optional[Path] = None,
+    runner: Optional[Callable] = None,
+) -> List[str]:
+    """Eingegebenen Schlüssel und den Flottenschlüssel in authorized_keys der Gegenstelle schreiben."""
+    directory = Path(work or socket_dir())
+    run = runner or _run
+    fleet_key = normalize_public_key(fleet_public_key(directory))
+    entered = str(public_key or "").strip()
+    keys = [fleet_key]
+    if entered:
+        chosen = normalize_public_key(entered)
+        if chosen != fleet_key:
+            keys.insert(0, chosen)
+    secret = str(password or "").strip() or _stored_password(str(row.get("id") or ""))
+    alias, user = _prepare_ssh_alias(row, via_alias, rows, directory, run)
+    remote = " && ".join(_authorized_keys_command(key, user) for key in keys)
+    args = _ssh_base(directory) + [
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "BatchMode=no" if secret else "BatchMode=yes",
+        "-o",
+        "NumberOfPasswordPrompts=1",
+    ]
+    if secret:
+        args.extend(["-o", "PreferredAuthentications=password,publickey"])
+    args.extend([alias, remote])
+    try:
+        if secret and runner is None:
+            proc = _run_ssh_password(args, secret, 25)
+        else:
+            proc = run(args, 25)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise FernError("SSH-Verbindung fehlgeschlagen.") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "Schlüssel konnte nicht eingetragen werden.").strip()
+        if _auth_denied(detail):
+            raise FernError(
+                "SSH nicht erreichbar. Passwort oder einen bereits hinterlegten Schlüssel eingeben, "
+                "damit der öffentliche Schlüssel auf dem Gerät gespeichert werden kann.",
+                need_password=True,
+            )
+        raise FernError(detail[:400] or "Schlüssel konnte nicht eingetragen werden.")
+    return keys
 
 
 def master_open(alias: str, work: Optional[Path] = None, runner: Optional[Callable] = None) -> bool:

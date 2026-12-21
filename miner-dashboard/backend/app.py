@@ -2634,6 +2634,55 @@ def api_fern_ssh():
     return jsonify({"ok": True, "message": message, "session": opened})
 
 
+@app.route('/api/fehlerberichte/fern/schluessel', methods=['POST'])
+def api_fern_schluessel():
+    """Öffentlichen Schlüssel auf der Gegenstelle eintragen, wenn SSH gerade abgelehnt wird."""
+    rows, error = _fern_fleet()
+    if error:
+        return error
+    body = _fern_body()
+    row = _fleet_row(rows, body.get("id"))
+    if row is None:
+        return jsonify({"ok": False, "message": "Unbekannte Steuerung."}), 404
+    from fernsteuerung import FernError, install_authorized_key, open_ssh, save_override
+
+    password = str(body.get("ssh_password") or "")
+    try:
+        written = install_authorized_key(
+            row,
+            str(body.get("public_key") or ""),
+            password,
+            str(body.get("via_alias") or ""),
+            rows,
+        )
+        opened = open_ssh(row, str(body.get("via_alias") or ""), rows)
+    except FernError as exc:
+        payload = {"ok": False, "message": str(exc) or "Schlüssel konnte nicht eingetragen werden."}
+        if getattr(exc, "need_password", False):
+            payload["need_password"] = True
+            payload["repair"] = True
+        else:
+            payload["repair"] = True
+        return jsonify(payload), 401 if getattr(exc, "need_password", False) else 400
+    if password:
+        try:
+            save_override(
+                row["id"],
+                row.get("ip") or "",
+                row.get("ssh_user") or "",
+                row.get("vnc_port") or 5900,
+                ssh_password=password,
+            )
+        except FernError:
+            pass
+    return jsonify({
+        "ok": True,
+        "message": "Schlüssel in authorized_keys eingetragen. SSH verbunden.",
+        "session": opened,
+        "keys": len(written),
+    })
+
+
 @app.route('/api/fehlerberichte/fern/vnc', methods=['POST'])
 def api_fern_vnc():
     rows, error = _fern_fleet()

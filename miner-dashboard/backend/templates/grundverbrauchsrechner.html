@@ -692,7 +692,7 @@
             borderWidth: 2,
             tension: 0.15,
             fill: true,
-            spanGaps: false
+            spanGaps: true
           },
           {
             label: "Mittel der letzten 7 Tage",
@@ -721,7 +721,8 @@
                 if (item.parsed.y == null) return "keine Messung an diesem Tag";
                 const row = rows[item.dataIndex];
                 const partial = row && row.partial ? " (nur gemessene Stunden)" : "";
-                return item.dataset.label + ": " + nf1.format(item.parsed.y) + " kWh" + partial;
+                const carried = row && row.carried ? " (letzter gleicher Wochentag)" : "";
+                return item.dataset.label + ": " + nf1.format(item.parsed.y) + " kWh" + partial + carried;
               }
             }
           }
