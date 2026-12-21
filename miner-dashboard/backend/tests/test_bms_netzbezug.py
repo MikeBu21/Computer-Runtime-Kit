@@ -93,9 +93,14 @@ class ImportHoldTests(unittest.TestCase):
         self.assertEqual((soc, charging), (100, 1))
 
     def test_charge_current_has_headroom_over_the_missing_power(self):
-        # 1,5 kW fehlen, dazu Reserve. Die Kappung im Wechselrichter hält dann genau den Soll.
+        # 1,5 kW fehlen, dazu nur die kleine Reserve. 4000 W würden den Soll sprengen.
         amps = _needed_charge_amps(2000, {"grid_kw": 0.5, "battery_kw": 0.0, "soc_percent": 80.0})
-        self.assertGreaterEqual(amps * bms_seite.PACK_VOLT, 1500 + bms_seite.CHARGE_HEADROOM_W - bms_seite.PACK_VOLT)
+        self.assertGreaterEqual(amps * bms_seite.PACK_VOLT, 1500)
+        self.assertLessEqual(
+            amps * bms_seite.PACK_VOLT,
+            1500 + bms_seite.CHARGE_RESERVE_W + bms_seite.PACK_VOLT,
+        )
+        self.assertLess(amps, 110)
 
     def test_pv_rise_raises_charge_current_instead_of_dropping_it(self):
         target = 1000
@@ -225,7 +230,8 @@ class ImportHoldTests(unittest.TestCase):
         self.assertGreater(values[0x0080], 0)
         need = bms_seite._battery_need_w(1330, live)
         self.assertIsNotNone(need)
-        self.assertLessEqual(values[0x0080], bms_seite._amps_for(need + bms_seite.CHARGE_HEADROOM_W, 240))
+        self.assertLessEqual(values[0x0080], bms_seite._amps_for(need + bms_seite.CHARGE_RESERVE_W, 240))
+        self.assertLess(values[0x0080], 110)
 
     def test_charge_and_peak_stay_under_electrician_caps(self):
         settings = {
@@ -673,6 +679,10 @@ class FeedHoldTests(unittest.TestCase):
         writes = []
         bms_seite._append_purchase_hold(writes, _item(), 330, None, settings, replace=True, min_amps=999)
         self.assertEqual(_by_addr(writes)[0x0080], 240)
+        writes = []
+        bms_seite._append_purchase_hold(writes, _item(), 2700, None, settings, replace=True, min_amps=28)
+        self.assertEqual(_by_addr(writes)[0x0080], 28)
+        self.assertLess(_by_addr(writes)[0x0080], 110)
 
     def test_empty_battery_legacy_switch_writes_zero_amps(self):
         rows, _soc, _charging = _feed_writes(
@@ -3341,11 +3351,9 @@ class CollapsedPurchaseHoldTests(unittest.TestCase):
         """Verfehlter Zukauf: Ladestrom aus dem Bedarf mit Reserve, nie unter dem Soll-Strom."""
         cap = bms_seite._max_charge_a(self._settings())
         need = int(round(live["battery_kw"] * 1000)) + 6400 - int(round(live["grid_kw"] * 1000))
-        wanted = max(
-            bms_seite._grid_charge_amps(6400, cap),
-            bms_seite._amps_for(need + bms_seite.CHARGE_HEADROOM_W, cap),
-        )
+        wanted = bms_seite._amps_for(max(0, need) + bms_seite.CHARGE_RESERVE_W, cap)
         self.assertEqual(values[0x0080], min(cap, wanted))
+        self.assertLessEqual(values[0x0080] * bms_seite.PACK_VOLT, max(0, need) + bms_seite.CHARGE_RESERVE_W + bms_seite.PACK_VOLT)
 
     def _run_write(self, settings, live, peak_flags):
         written = []
@@ -4113,6 +4121,82 @@ class CloudForceChargeTests(unittest.TestCase):
         self.assertEqual(values[0x0082], 0)
         self.assertEqual(values[0x00AC], 0)
         self.assertEqual(values[0x00B1], 0)
+
+
+class MargaretaChargeSpikeTests(unittest.TestCase):
+    """Nachtladen darf den Netz-Soll nicht taktweise um mehrere Kilowatt überschreiten."""
+
+    def setUp(self):
+        _reset_hold(None)
+
+    def test_night_charge_under_target_does_not_write_110a(self):
+        live = {
+            "grid_kw": 2.2,
+            "battery_kw": -0.06,
+            "load_kw": 2.2,
+            "pv_kw": 0.0,
+            "soc_percent": 70.0,
+        }
+        rows, _soc, _charging = _import_writes(_item(), 2700, live, 16)
+        values = _by_addr(rows)
+        self.assertEqual(values[0x00BF], 2700)
+        self.assertNotEqual(values[0x0080], 110)
+        self.assertLess(values[0x0080], 110)
+        need = bms_seite._battery_need_w(2700, live)
+        self.assertIsNotNone(need)
+        self.assertLessEqual(
+            values[0x0080] * bms_seite.PACK_VOLT,
+            max(0, need) + bms_seite.CHARGE_RESERVE_W + bms_seite.PACK_VOLT,
+        )
+        # 2,2 kW Netz plus diese Ladeleistung bleibt nahe am Soll, nicht bei 6,6 kW.
+        self.assertLess(2200 + values[0x0080] * bms_seite.PACK_VOLT, 2700 + 1500)
+
+    def test_grid_far_over_target_drops_charge_current_immediately(self):
+        live = {
+            "grid_kw": 6.6,
+            "battery_kw": 5.4,
+            "load_kw": 1.2,
+            "pv_kw": 0.0,
+            "soc_percent": 70.0,
+        }
+        bms_seite._commanded_amps = 110
+        rows, _soc, _charging = _import_writes(_item(), 2700, live, 16)
+        values = _by_addr(rows)
+        self.assertLess(values[0x0080], 110)
+        self.assertLess(values[0x0080] * bms_seite.PACK_VOLT, 5000)
+        self.assertNotEqual(bms_seite._hold_mode, "halten")
+
+    def test_tick_under_target_after_overshoot_does_not_return_to_110a(self):
+        over = {
+            "grid_kw": 6.6,
+            "battery_kw": 5.4,
+            "load_kw": 1.2,
+            "pv_kw": 0.0,
+            "soc_percent": 70.0,
+        }
+        under = {
+            "grid_kw": 2.2,
+            "battery_kw": -0.06,
+            "load_kw": 2.2,
+            "pv_kw": 0.0,
+            "soc_percent": 70.0,
+        }
+        first, _soc, _charging = _import_writes(_item(), 2700, over, 16)
+        dropped = _by_addr(first)[0x0080]
+        second, _soc, _charging = _import_writes(_item(), 2700, under, 16)
+        raised = _by_addr(second)[0x0080]
+        self.assertLess(dropped, 110)
+        self.assertLess(raised, 110)
+        self.assertLessEqual(raised, dropped + bms_seite.AMP_STEP_UP)
+
+    def test_limited_charge_does_not_need_timeseries_smoothing(self):
+        """Die Zeitreihe bleibt der Messwert. Die Zacke verschwindet nur, wenn der Strom begrenzt ist."""
+        live = {"grid_kw": 2.2, "battery_kw": -0.06, "pv_kw": 0.0, "soc_percent": 70.0}
+        amps = _needed_charge_amps(2700, live)
+        self.assertLess(amps, 110)
+        projected_grid_w = 2200 + max(0, amps * bms_seite.PACK_VOLT - 60)
+        self.assertLess(projected_grid_w, 6600)
+        self.assertLess(abs(projected_grid_w - 2700), 1500)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 {
   "channel": "standard",
-  "created": "2026-12-20T17:48:23+0100",
+  "created": "2026-12-21T05:04:36+0100",
   "files": {
     "AGENTS.md": "80cbbeae8bec122292d37f093e879ceae5d45f6625e7582e0b4e93288a4988ce",
     "Desktop/Alles starten.desktop": "85873226fbffe9a8d4f9d3ecee426a588e89740ad2da39dd5a47651e4c7a37ca",
@@ -23,7 +23,7 @@
     "miner-dashboard/backend/automation_rules.py": "c6959a240882b4d899262b75dc19df50a2c1182d67eb2068840e925a4ebf7f10",
     "miner-dashboard/backend/billing_month_peak.py": "7e0e1c2aad88e68ef4a5770b0604cb596e588ad659b7c6abec9217094d0d4faa",
     "miner-dashboard/backend/bms_handoff.py": "eeb410dd550845997a53051b7a1b8c6f09da1c19159d7ceff98273ac34f14f10",
-    "miner-dashboard/backend/bms_seite.py": "45c4b1a800c2d2dc0f893adf969f89018440881135426c34749dec589e2ca21e",
+    "miner-dashboard/backend/bms_seite.py": "04313a2c4373810fff999c9091cee4e2091181ff92a222d407e37c0be4496cef",
     "miner-dashboard/backend/boersenhandel.py": "eb524fccc0a5bc488b6b7b3e5eb227a8aca6126dd9a8baae5bae9a480773863c",
     "miner-dashboard/backend/boot_repair_after_powerloss.py": "30b5369d1e3da27be6c5e9f561f8767a7febf4a07ad1cf453e846c9eb60ff866",
     "miner-dashboard/backend/config/energy_chat_ids.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
@@ -209,7 +209,7 @@
     "miner-dashboard/backend/tests/test_battery_protection.py": "7f9a1b24e0e13738535f8eff7edc32a49394b42c4fe9fb39ee8d42a0d99581b0",
     "miner-dashboard/backend/tests/test_billing_month_peak.py": "35d490d4becd191920022aa0ca91d50ee06eeaa8ff3566b76d16fbf1c82aa71c",
     "miner-dashboard/backend/tests/test_bms_handoff.py": "43e353c7f725e90be6251e2cdb4588e1c216f06e494c347a53640063ab902871",
-    "miner-dashboard/backend/tests/test_bms_netzbezug.py": "172a37cdd6ee159ba249536da426dbe00d9879e756c2bf47c544ecbd7ce7327a",
+    "miner-dashboard/backend/tests/test_bms_netzbezug.py": "b2e687b9c983246412bc84aec1f5f470e4c9fd186cabc779cd6880b24391e40e",
     "miner-dashboard/backend/tests/test_bms_recovery.py": "28b63745cb54fbd56273650367725e2c6698741f2ae0418e8fb93e4b81ee6772",
     "miner-dashboard/backend/tests/test_boersenhandel_range.py": "d86faac990ac5deea03ce19c8a43096e24ff6e5b7c9fc07c54dbef66ac0c1b87",
     "miner-dashboard/backend/tests/test_consumer_statistics.py": "bf0f57b25052a3890488c8423d55c8486b35857f33bc58023494b16747e3727e",
@@ -358,5 +358,5 @@
   },
   "format": 2,
   "notes": "Download nutzt den Soft-Scan: nur Token im Programmcode, und der Scan wird nach jedem Update wiederhergestellt. Der Upload-Scan bleibt streng. Standardwerte ohne persönliche Daten.",
-  "version": 121
+  "version": 122
 }

@@ -3488,9 +3488,13 @@ CHARGE_CURRENT_CAP = INSTALL_DEFAULTS["install_max_charge_a"]
 # bekommt Reserve über den Bedarf, den Soll hält die Kappung im Wechselrichter selbst.
 # Bei aktiver Netzladung deckelt 0x0080 die ganze Batterieladung, auch PV und Mikrowechselrichter.
 # PV springt zwischen zwei Takten um bis zu 3,2 kW (gemessen 14.12.). 800 W Reserve ließen
-# den Sprung ins Netz laufen.
+# den Sprung ins Netz laufen. Die 4000 W bleiben die Obergrenze dieser Reserve.
+# Nachts ist PV 0: dann darf die Reserve den Netz-Soll nicht um Kilowatt überschreiten.
 CHARGE_HEADROOM_W = 4000
+# Kleine Reserve unter dem Soll. Sie bringt den Zähler an den Soll, ohne mehrere kW darüber.
+CHARGE_RESERVE_W = 250
 AMP_STEP_DOWN = 10
+AMP_STEP_UP = 10
 # Die Kappung landet rund 60 W unter dem Registerwert. Der Rest wird langsam nachgeführt.
 PEAK_TRIM_MIN_W = -300
 PEAK_TRIM_MAX_W = 400
@@ -3512,6 +3516,8 @@ SELL_POWER_MAX_W = TOU_HOLD_POWER_W
 # Ohne Bit 5 entlädt Export First die Batterie nur ins Haus, nie ins Netz.
 TOU_SELL_BIT = 1 << 5
 _commanded_amps = 0
+# Nach einem Netzsprung über den Soll bleibt die Laderampe begrenzt, bis der Zähler wieder am Soll liegt.
+_charge_overshoot_hold = False
 _discharge_amps = 0
 # Entladegrenze der Zeitprogramme 0x009A–0x009F in W für diesen Takt. None: TOU_HOLD_POWER_W.
 # Der Deye wendet sie nur mit Netz an. Ohne Netz gilt allein 0x006D, das darum offen bleibt.
@@ -3545,8 +3551,9 @@ def _tou_throttle_on(settings: Optional[Dict[str, Any]]) -> bool:
 
 def _reset_hold(target_w: Optional[int], settings: Optional[Dict[str, Any]] = None) -> None:
     global _commanded_amps, _discharge_amps, _hold_mode, _hold_target_w, _peak_trim_w, _peak_trim_at, _tou_hold_applied, _tou_soc_applied
-    global _tou_throttle_w
+    global _tou_throttle_w, _charge_overshoot_hold
     _commanded_amps = 0
+    _charge_overshoot_hold = False
     _discharge_amps = 0
     _tou_throttle_w = None
     _hold_mode = None
@@ -3592,15 +3599,26 @@ def _grid_over_target(target_w: int, live: Optional[Dict[str, Any]]) -> bool:
 def _allowed_charge_w(target_w: int, live: Optional[Dict[str, Any]]) -> Optional[int]:
     """Ladeleistung, die den Netz-Soll nicht übersteuert.
 
-    Unter dem Soll bleibt die PV-Reserve. Liegt das Netz schon über dem Soll,
-    gilt nur der Rest bis zum Soll, ohne die 4000-W-Reserve.
+    Unter dem Soll gilt nur der Bedarf bis zum Soll plus CHARGE_RESERVE_W.
+    Die alte 4000-W-Reserve würde den Zähler um mehrere Kilowatt über den Soll heben.
+    Liegt das Netz schon über dem Soll, gilt nur der Rest bis zum Soll.
+    Nach einem Überschwingen bleibt die Reserve aus, bis der Zähler wieder am Soll ist.
     """
+    global _charge_overshoot_hold
     need = _battery_need_w(target_w, live)
     if need is None:
         return None
+    grid = _grid_w(live)
+    deadband = _hold_deadband_w(int(target_w) / 1000.0)
     if _grid_over_target(target_w, live):
+        _charge_overshoot_hold = True
         return max(0, int(need))
-    return int(need) + CHARGE_HEADROOM_W
+    if _charge_overshoot_hold:
+        if grid is not None and abs(int(grid) - int(target_w)) <= deadband:
+            _charge_overshoot_hold = False
+        else:
+            return max(0, int(need))
+    return max(0, int(need)) + CHARGE_RESERVE_W
 
 
 def _needed_charge_amps(
@@ -3608,9 +3626,11 @@ def _needed_charge_amps(
     live: Optional[Dict[str, Any]],
     settings: Optional[Dict[str, Any]] = None,
 ) -> int:
-    """Netzladestrom mit Reserve. Steigt sofort, fällt in kleinen Schritten.
+    """Netzladestrom mit begrenzter Reserve. Steigt langsam, fällt über dem Soll sofort.
 
     Über dem Soll fällt der Strom sofort auf den Rest bis zum Soll.
+    Unter dem Soll hebt die Rampe den Strom nur um AMP_STEP_UP, damit ein
+    Unterschreiten nicht wieder den vollen Ladestrom setzt.
     """
     global _commanded_amps
     charge_cap = _max_charge_a(settings)
@@ -3623,7 +3643,12 @@ def _needed_charge_amps(
         goal = _grid_charge_amps(target_w, charge_cap)
     else:
         goal = _amps_for(allowed, charge_cap)
-    if _grid_over_target(target_w, live) or goal >= _commanded_amps:
+    if _grid_over_target(target_w, live):
+        _commanded_amps = goal
+    elif goal > _commanded_amps and _charge_overshoot_hold:
+        # Nach dem Überschwingen nicht sofort wieder hochziehen.
+        _commanded_amps = min(goal, _commanded_amps + AMP_STEP_UP)
+    elif goal >= _commanded_amps:
         _commanded_amps = goal
     else:
         _commanded_amps = max(goal, _commanded_amps - AMP_STEP_DOWN)
@@ -3978,7 +4003,10 @@ def _append_purchase_hold(
         replace or not (_last_written(writes, int(current)) or 0) > 0
     ):
         cap = _max_charge_a(settings)
-        amps = max(_grid_charge_amps(int(target_w), cap), min(cap, max(0, int(min_amps))))
+        # collapsed darf den begrenzten Ladestrom dieses Takts nicht wieder anheben.
+        # Ein fehlendes 0x00B2 wird nicht mit dem vollen Soll-Strom beantwortet.
+        limited = min(cap, max(0, int(min_amps)))
+        amps = limited if limited > 0 else _grid_charge_amps(int(target_w), cap)
         writes.append((int(current), "Battery Grid Charging Current", max(1, amps)))
     if peak is not None and int(target_w) > 0 and (replace or _last_written(writes, int(peak)) is None):
         import_w = _install_value(settings, "install_max_import_w")
