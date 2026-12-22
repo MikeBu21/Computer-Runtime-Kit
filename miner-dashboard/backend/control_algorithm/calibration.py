@@ -2,7 +2,7 @@
 """Abend-Kalibrierung: OMS-Prognose vs. Ist-PV, Performance-Ratio lernen."""
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from control_algorithm.config import config_fingerprint
@@ -78,7 +78,7 @@ def store_morning_forecast(
     """
     Speichert die aktuelle PV-Referenzprognose (früher: einmaliger Morgenanker).
 
-    Wird bei jedem guten Wetter-Fetch (~alle 2 h) aktualisiert, damit Safety/Planung
+    Wird bei jedem guten Wetter-Fetch (stündlich) aktualisiert, damit Safety/Planung
     der Live-OMS folgen – nicht einem eingefrorenen Mitternachts-Wert.
     """
     d = day or date.today()
@@ -95,6 +95,11 @@ def store_morning_forecast(
 INCONSISTENT_ACTUAL_MAX_REL = 0.15
 # Mindestens so viele Stunden mit Ist, bevor Tages-/Stundensumme verglichen wird.
 INCONSISTENT_MIN_HOUR_BINS = 8
+# Schnee: hohe erwartete Erzeugung, Ist höchstens 10 % davon (Abweichung ≥ 90 %).
+SNOW_MIN_PREDICTED_KWH = 5.0
+SNOW_MAX_ACTUAL_RATIO = 0.10
+SNOW_FLAG_KEYS = ("snow_on_roof", "snow_flag", "snow_detected", "roof_snow")
+LEARNING_INTRO_DAYS = 14
 
 
 def _sum_hour_kwh(hours: Optional[Dict[str, Any]]) -> float:
@@ -143,6 +148,139 @@ def _adjust_hour_slot_factor(current: float, ratio: float, coarse: bool) -> floa
     return round(max(SLOT_FACTOR_MIN, min(SLOT_FACTOR_MAX, new_f)), 4)
 
 
+def _flag_true(raw: Any) -> bool:
+    if raw is True:
+        return True
+    if isinstance(raw, (int, float)) and raw == 1:
+        return True
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "ja", "on")
+
+
+def reset_learning_factors(state: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
+    """Bewusster Neubeginn: Lernfaktoren auf 1,0 und 14 Tage Einführungsphase."""
+    from control_algorithm.config import plant_learning_fingerprint
+    from control_algorithm.slot_profiles import default_hour_slot_factors
+
+    state["performance_ratio"] = 1.0
+    state["yield_factor"] = 1.0
+    state["hour_slot_factors"] = default_hour_slot_factors()
+    state["days_since_reset"] = 0
+    state["learning_reset_at"] = datetime.now().isoformat(timespec="seconds")
+    state["learning_plant_fingerprint"] = plant_learning_fingerprint(config or {})
+    state["performance_ratio_before"] = 1.0
+    state["performance_ratio_updated_at"] = state["learning_reset_at"]
+    state["yield_history"] = []
+    return state
+
+
+def in_learning_intro_phase(state: Dict[str, Any]) -> bool:
+    """Nach bewusstem Reset 14 Tage lang jeden Abend lernen."""
+    if not state.get("learning_reset_at"):
+        return False
+    try:
+        days = int(state.get("days_since_reset") or 0)
+    except (TypeError, ValueError):
+        days = 0
+    return days < LEARNING_INTRO_DAYS
+
+
+def bind_learning_to_plant(state: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
+    """Lernwerte gelten nur für Standort und kWp dieser Anlage."""
+    from control_algorithm.config import plant_learning_fingerprint
+    from control_algorithm.slot_profiles import default_hour_slot_factors
+
+    current = plant_learning_fingerprint(config or {})
+    stored = str(state.get("learning_plant_fingerprint") or "")
+    if not stored:
+        state["learning_plant_fingerprint"] = current
+        return state
+    if stored == current:
+        return state
+    state["performance_ratio"] = 1.0
+    state["yield_factor"] = 1.0
+    state["hour_slot_factors"] = default_hour_slot_factors()
+    state["days_since_reset"] = 0
+    state["learning_reset_at"] = datetime.now().isoformat(timespec="seconds")
+    state["learning_plant_fingerprint"] = current
+    state["yield_history"] = []
+    return state
+
+
+def snow_blocks_learning(
+    state: Dict[str, Any],
+    config: Dict[str, Any],
+    predicted_kwh: float,
+    actual_kwh: float,
+) -> bool:
+    """Schnee auf dem Dach: Flag falls vorhanden, sonst Ist nahe null bei hoher Prognose."""
+    for source in (state, config):
+        for key in SNOW_FLAG_KEYS:
+            if _flag_true((source or {}).get(key)):
+                return True
+    if predicted_kwh < SNOW_MIN_PREDICTED_KWH:
+        return False
+    if predicted_kwh <= 0:
+        return False
+    return (actual_kwh / predicted_kwh) <= SNOW_MAX_ACTUAL_RATIO
+
+
+def plant_off_blocks_learning(state: Dict[str, Any], config: Dict[str, Any]) -> bool:
+    """Steuerung aus oder Wechselrichter/Anlage aus: nicht lernen."""
+    cfg = config or {}
+    st = state or {}
+    if cfg.get("enabled") is False:
+        return True
+    if cfg.get("has_pv") is False:
+        return True
+    if _flag_true(st.get("plant_off")) or _flag_true(cfg.get("plant_off")):
+        return True
+    if _flag_true(st.get("inverter_off")) or _flag_true(cfg.get("inverter_off")):
+        return True
+    if st.get("inverter_online") is False or cfg.get("inverter_online") is False:
+        return True
+    if st.get("measurements_usable") is False:
+        return True
+    return False
+
+
+def _skip_unlearnable_day(
+    state: Dict[str, Any],
+    *,
+    note: str,
+    predicted_total: float,
+    actual_total: float,
+    predicted_slots: Dict[str, float],
+    actual_slots: Dict[str, float],
+    predicted_hours: Dict[str, float],
+    actual_hours: Dict[str, float],
+    today: str,
+) -> Dict[str, Any]:
+    """Kein Lernversuch: alte PR und Stundenfaktoren bleiben exakt erhalten."""
+    history: List[Dict[str, Any]] = list(state.get("yield_history") or [])
+    history.append(
+        {
+            "date": today,
+            "predicted": round(float(predicted_total), 2),
+            "actual": round(float(actual_total), 2),
+            "predicted_slots": predicted_slots,
+            "actual_slots": actual_slots,
+            "predicted_hours": predicted_hours,
+            "actual_hours": actual_hours,
+            "excluded": True,
+            "skipped_unlearnable": True,
+            "performance_ratio": state.get("performance_ratio"),
+            "hour_slot_factors": dict(state.get("hour_slot_factors") or {}),
+        }
+    )
+    state["yield_history"] = history[-14:]
+    state["last_calibration"] = datetime.now().isoformat()
+    state["last_calibration_note"] = note
+    state["last_calibration_adjustments"] = [
+        "Kein Lernen: alter Lernwert bleibt unverändert."
+    ]
+    return state
+
+
 def run_evening_calibration(
     state: Dict[str, Any],
     config: Dict[str, Any],
@@ -168,8 +306,35 @@ def run_evening_calibration(
     actual_total = get_actual_pv_kwh_today(base_dir)
     actual_slots = get_actual_pv_kwh_by_slots_today(base_dir)
     actual_hours = get_actual_pv_kwh_by_hours_today(base_dir)
+    bind_learning_to_plant(state, config)
+    intro = in_learning_intro_phase(state)
 
-    if float(predicted_total) < min_predicted_kwh or actual_total < min_actual_kwh:
+    if not intro and snow_blocks_learning(state, config, float(predicted_total), float(actual_total)):
+        return _skip_unlearnable_day(
+            state,
+            note="skipped_snow",
+            predicted_total=float(predicted_total),
+            actual_total=float(actual_total),
+            predicted_slots=predicted_slots,
+            actual_slots=actual_slots,
+            predicted_hours=predicted_hours,
+            actual_hours=actual_hours,
+            today=today,
+        )
+    if not intro and plant_off_blocks_learning(state, config):
+        return _skip_unlearnable_day(
+            state,
+            note="skipped_plant_off",
+            predicted_total=float(predicted_total),
+            actual_total=float(actual_total),
+            predicted_slots=predicted_slots,
+            actual_slots=actual_slots,
+            predicted_hours=predicted_hours,
+            actual_hours=actual_hours,
+            today=today,
+        )
+
+    if not intro and (float(predicted_total) < min_predicted_kwh or actual_total < min_actual_kwh):
         # Niedriger Ist-Ertrag bleibt Lernabbruch (PR, Pace). Der Tag kommt
         # trotzdem in die Historie, ausgeschlossen, als Vergleich für die Musterschätzung.
         if actual_total < min_actual_kwh:
@@ -185,9 +350,12 @@ def run_evening_calibration(
                     "actual_hours": actual_hours,
                     "excluded": True,
                     "skipped_low_values": True,
+                    "performance_ratio": state.get("performance_ratio"),
+                    "hour_slot_factors": dict(state.get("hour_slot_factors") or {}),
                 }
             )
             state["yield_history"] = history[-14:]
+        # Ausreißer: alte Lernwerte bleiben unverändert, kein Rücksprung auf 1,0.
         state["last_calibration"] = datetime.now().isoformat()
         state["last_calibration_note"] = "skipped_low_values"
         return state
@@ -246,7 +414,7 @@ def run_evening_calibration(
         return state
 
     # Ausreißer (z. B. Schnee, Wechselrichter, hängende Lesung): PR nicht anfassen.
-    skip_pr = (not hit) and days > 0 and total_err >= COARSE_ERROR_THRESHOLD
+    skip_pr = (not intro) and (not hit) and days > 0 and total_err >= COARSE_ERROR_THRESHOLD
 
     if is_reference_anchor_active(state):
         state["last_calibration"] = datetime.now().isoformat()
@@ -271,6 +439,7 @@ def run_evening_calibration(
         return state
 
     if skip_pr:
+        # Ausreißer überspringen: Performance-Ratio und Stundenfaktoren bleiben exakt.
         adjustments.append(
             f"PR unverändert {pr:.3f}: Tagesfehler {total_err:.0%} "
             f"(Ist {actual_total:.0f} / Prognose {float(predicted_total):.0f} kWh) "
@@ -282,6 +451,8 @@ def run_evening_calibration(
         pr = _adjust_performance_ratio(old_pr, ratio, coarse)
         state["performance_ratio"] = pr
         state["yield_factor"] = pr
+        state["performance_ratio_before"] = old_pr
+        state["performance_ratio_updated_at"] = datetime.now().isoformat(timespec="seconds")
         if coarse:
             pv_kwp = float(config.get("pv_kwp") or 0)
             sun_h = normalize_sun_hours(config.get("perfect_weather_sun_hours"))
@@ -355,6 +526,96 @@ def run_evening_calibration(
     )
     state["eta_days_to_90"] = estimate_days_to_90(state)
     return state
+
+
+def _history_learning_steps(history: Any) -> List[Dict[str, Any]]:
+    steps: List[Dict[str, Any]] = []
+    if not isinstance(history, list):
+        return steps
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        if (
+            entry.get("excluded")
+            or entry.get("skipped_low_values")
+            or entry.get("skipped_inconsistent_actual")
+            or entry.get("skipped_unlearnable")
+            or entry.get("calibration_reverted")
+        ):
+            continue
+        if entry.get("performance_ratio") is None:
+            continue
+        steps.append(entry)
+    return steps
+
+
+def learning_factor_display(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Aktueller Lernfaktor plus Änderung vom letzten Lerntag, bevorzugt gestern."""
+    pr = normalize_performance_ratio(state.get("performance_ratio"))
+    today = date.today()
+    yesterday = (today - timedelta(days=1)).isoformat()
+    steps = _history_learning_steps(state.get("yield_history"))
+    chosen = None
+    previous = None
+    for idx, entry in enumerate(steps):
+        if str(entry.get("date") or "") == yesterday:
+            chosen = entry
+            previous = steps[idx - 1] if idx > 0 else None
+            break
+    if chosen is None and steps:
+        chosen = steps[-1]
+        previous = steps[-2] if len(steps) > 1 else None
+    after_f = None
+    before_f = None
+    delta_pct = None
+    direction = "flat"
+    learned_day = None
+    if chosen is not None:
+        learned_day = str(chosen.get("date") or "") or None
+        try:
+            after_f = float(chosen.get("performance_ratio"))
+        except (TypeError, ValueError):
+            after_f = None
+        if previous is not None:
+            try:
+                before_f = float(previous.get("performance_ratio"))
+            except (TypeError, ValueError):
+                before_f = None
+        if before_f and before_f > 0 and after_f is not None:
+            delta_pct = round((after_f - before_f) / before_f * 100.0, 1)
+            direction = "up" if delta_pct > 0 else ("down" if delta_pct < 0 else "flat")
+    intro = in_learning_intro_phase(state)
+    if learned_day == yesterday and delta_pct is not None:
+        status = "gelernt"
+        hint = "gestern nachjustiert"
+    elif learned_day:
+        status = "letzter_lerntag"
+        try:
+            shown = date.fromisoformat(learned_day).strftime("%d.%m.%Y")
+        except ValueError:
+            shown = learned_day
+        hint = "letzter Lernschritt " + shown
+    else:
+        status = "nicht_gelernt"
+        hint = "noch kein Lernschritt"
+    if intro:
+        day = int(state.get("days_since_reset") or 0) + 1
+        hint = f"Einführungsphase, Tag {min(day, LEARNING_INTRO_DAYS)} von {LEARNING_INTRO_DAYS}. " + hint
+    return {
+        "performance_ratio": pr,
+        "before": before_f,
+        "after": after_f,
+        "delta_pct": delta_pct,
+        "direction": direction,
+        "learned_today": False,
+        "learned_step": delta_pct is not None,
+        "learned_day": learned_day,
+        "status": status,
+        "hint": hint,
+        "updated_at": learned_day,
+        "intro_phase": intro,
+        "intro_day": int(state.get("days_since_reset") or 0) if intro else None,
+    }
 
 
 def compute_accuracy_score(history: List[Dict[str, Any]], window: int = 7) -> float:

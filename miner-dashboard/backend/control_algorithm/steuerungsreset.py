@@ -9,8 +9,8 @@ Zwei Modi:
 - archiv: nur das 365-Tage-Verbrauchsarchiv (consumption_history days)
 - sonst_alles: Energiestatistik 24h/30d/Jahr und Grundverbrauchsrechner-Datei
 
-Sicherheitsdaten, Lern-Sidecar, Stundenfaktoren und Lenkungs-Lernen bleiben
-unangetastet.
+Sicherheitsdaten und Lenkungs-Lernen bleiben unangetastet.
+Lernfaktoren setzt nur der bewusste Modus lernen auf 1,0 zurück.
 """
 from __future__ import annotations
 
@@ -25,7 +25,8 @@ RESET_PASSWORD = "7777"
 
 MODE_ARCHIV = "archiv"
 MODE_SONST = "sonst_alles"
-RESET_MODES = (MODE_ARCHIV, MODE_SONST)
+MODE_LERNEN = "lernen"
+RESET_MODES = (MODE_ARCHIV, MODE_SONST, MODE_LERNEN)
 
 
 def password_matches(given: str) -> bool:
@@ -148,6 +149,16 @@ def apply_manual_reset(
         message = (
             "Das 365-Tage-Verbrauchsarchiv ist gelöscht. "
             "Wochentagsprofile, Energiestatistik und Grundverbrauch bleiben."
+        )
+    elif mode == MODE_LERNEN:
+        from control_algorithm.calibration import reset_learning_factors
+        from control_algorithm.config import load_config
+
+        reset_learning_factors(state, load_config())
+        archived_days = None
+        message = (
+            "Lernfaktoren sind auf 1,0 gesetzt. "
+            "Die nächsten 14 Tage lernt die Anlage jeden Abend neu."
         )
     else:
         cleared = _clear_energy_stats(base_dir)

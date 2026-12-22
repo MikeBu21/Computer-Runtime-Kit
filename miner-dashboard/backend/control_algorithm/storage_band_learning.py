@@ -65,7 +65,7 @@ def _morning_floor_pct(config: Dict[str, Any]) -> float:
 
 def _horizon_pv_cons(config: Dict[str, Any], state: Dict[str, Any]) -> Tuple[List[float], List[float]]:
     pv = [
-        float(state.get("pv_yield_today_kwh") or 0),
+        float(__import__("yield_estimates").weather_today_kwh_or_zero(state)),
         float(state.get("pv_yield_tomorrow_kwh") or 0),
         float(state.get("pv_yield_day_after_kwh") or 0),
     ]

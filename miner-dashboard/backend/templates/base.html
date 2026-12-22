@@ -691,7 +691,7 @@
     <div class="sr-dialog" role="dialog" aria-modal="true" aria-labelledby="steuerungsreset_title">
       <h2 id="steuerungsreset_title">Steuerungsreset</h2>
       <p>Einmal öffnen, Passwort selbst eintippen, Punkt wählen und bestätigen. Danach schließt sich das Fenster. Es gibt keinen automatischen Reset.</p>
-      <p>Config, 50-Prozent-Schwelle, PV-Ratio-Grenzen, Lern-Sidecar, Stundenfaktoren und Lenkungs-Lernen bleiben unangetastet.</p>
+      <p>Config, 50-Prozent-Schwelle und PV-Ratio-Grenzen bleiben unangetastet. Lernfaktoren werden nur beim bewussten Lern-Reset auf 1,0 gesetzt.</p>
       <form id="steuerungsreset_form" method="post" action="/steuerungsreset" autocomplete="off">
         <label for="steuerungsreset_password">Passwort</label>
         <input class="form-control" id="steuerungsreset_password" name="password" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" value="">
@@ -703,6 +703,10 @@
         <label class="sr-choice">
           <input type="radio" name="mode" value="sonst_alles" id="steuerungsreset_mode_sonst">
           <span>Sonst alles — Energiestatistik (24h, 30 Tage, Jahr) und Grundverbrauchsrechner.</span>
+        </label>
+        <label class="sr-choice">
+          <input type="radio" name="mode" value="lernen">
+          <span>Lernfaktoren neu beginnen — Performance-Ratio und Stundenfaktoren auf 1,0, danach 14 Tage Einführung.</span>
         </label>
         <p class="sr-warn" id="steuerungsreset_gvr_warn" role="status">
           Warnung: Der Grundverbrauchsrechner wird geleert. Zukauf-Soll, Halte-Sperren und Nutzerannahmen gehen verloren. Miner-Annahmen werden auf Standard zurückgesetzt.

@@ -3161,40 +3161,16 @@ def _forward_for_report(
                 house_kwh = 0.0
     except Exception:
         return {"kw": None, "short": False, "parts": {}, "lock": {}, "days_used": 0}
-    # Ertrag heute geschätzt = Rollenübersicht (assumed_today_kwh), sonst Steuerungs-PV.
+    # Ertrag heute geschätzt = reine Wetterprognose aus yield_estimates.
     algo_today = None
     try:
-        overlay = dashboard_yield_anomaly(algo, cfg, anomaly_latch)
-        if overlay.get("anomaly_zero"):
-            algo_today = 0.0
-    except Exception:
-        pass
-    if algo_today is None:
-        try:
-            from control_algorithm.pv_pattern_estimate import role_overview_yields
+        from yield_estimates import load_yield_estimates
 
-            role_pv = role_overview_yields(algo, cfg)
-            raw_assumed = role_pv.get("assumed_today_kwh")
-            if raw_assumed is not None and raw_assumed != "":
-                algo_today = round(max(0.0, float(raw_assumed)), 2)
-        except Exception:
-            algo_today = None
-    if algo_today is None:
-        for raw in (
-            algo.get("pv_yield_today_kwh"),
-            algo.get("pv_effective_today_kwh"),
-            algo.get("morning_pv_forecast_kwh"),
-            (pv_in or {}).get("oms_today_kwh") if isinstance(pv_in, dict) else None,
-            (pv_in or {}).get("today_kwh") if isinstance(pv_in, dict) else None,
-        ):
-            if raw is None or raw == "":
-                continue
-            try:
-                algo_today = round(max(0.0, float(raw)), 2)
-            except (TypeError, ValueError):
-                algo_today = None
-            if algo_today is not None:
-                break
+        raw_weather = load_yield_estimates(algo).get("weather_today_kwh")
+        if raw_weather is not None and raw_weather != "":
+            algo_today = round(max(0.0, float(raw_weather)), 2)
+    except Exception:
+        algo_today = None
     parts = forward_purchase_kw(
         soc_percent=current_soc,
         storage_kwh=storage_kwh,
@@ -3837,7 +3813,7 @@ def get_report(base_dir: str) -> Dict[str, Any]:
                 algo_txt = forward["parts"].get("algo_today_kwh")
             algo_note = (
                 f"PV-Gutschrift am Tag = Ertrag heute geschätzt {algo_txt} kWh "
-                "(Rollenübersicht assumed_today_kwh). "
+                "(reine Wetterprognose). "
                 if algo_txt is not None
                 else "PV-Gutschrift am Tag = Ertrag heute geschätzt aus der Rollenübersicht. "
             )

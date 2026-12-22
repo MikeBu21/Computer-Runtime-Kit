@@ -221,6 +221,17 @@ def invalidate_decision_board_cache(state: Dict[str, Any]) -> None:
     state.pop("device_schedule_snapshot", None)
 
 
+def plant_learning_fingerprint(config: Dict[str, Any]) -> str:
+    """Bindet Lernwerte an Standort und Anlagengröße dieser Installation."""
+    parts = [
+        str(config.get("city", "")).strip(),
+        str(config.get("lat")),
+        str(config.get("lon")),
+        str(config.get("pv_kwp")),
+    ]
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
 def config_fingerprint(config: Dict[str, Any]) -> str:
     """Hash für Config-Änderungserkennung (Lerndaten werden dabei nicht gelöscht)."""
     parts = [
@@ -271,6 +282,7 @@ def load_state() -> Dict[str, Any]:
         "days_since_reset": 0,
         "last_calibration": None,
         "pv_yield_today_kwh": None,
+        "weather_forecast_today_kwh": None,
         "pv_yield_tomorrow_kwh": None,
         "pv_yield_day_after_kwh": None,
         "eta_days_to_90": 14,
@@ -312,8 +324,10 @@ def load_state() -> Dict[str, Any]:
         "projected_soc_at_target": None,
         "budget_shed_log": [],
     }
-    if not STATE_PATH.is_file():
+    state_unreadable = False
+    if not STATE_PATH.is_file() or STATE_PATH.stat().st_size <= 0:
         state = default
+        state_unreadable = True
     else:
         try:
             from control_algorithm.slot_profiles import (
@@ -323,6 +337,8 @@ def load_state() -> Dict[str, Any]:
 
             with open(STATE_PATH, encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict) or not data:
+                raise ValueError("Zustandsdatei leer")
             default.update(data)
             if not default.get("hour_slot_factors"):
                 default["hour_slot_factors"] = default_hour_slot_factors()
@@ -333,10 +349,24 @@ def load_state() -> Dict[str, Any]:
             state = default
         except Exception:
             state = default
+            state_unreadable = True
     try:
-        from control_algorithm.learning_persistence import merge_learning_into_state
+        from control_algorithm.learning_persistence import (
+            load_learning_store,
+            merge_learning_into_state,
+        )
 
         state = merge_learning_into_state(state)
+        if state_unreadable:
+            from control_algorithm.learning_persistence import restore_persisted_learning
+
+            state = restore_persisted_learning(state, load_learning_store())
+        try:
+            from control_algorithm.calibration import bind_learning_to_plant
+
+            state = bind_learning_to_plant(state, load_config())
+        except Exception:
+            pass
     except Exception:
         pass
     return state

@@ -1169,7 +1169,8 @@ def build_logic_gate(
             muster_w_route = "on"
     else:
         has_oms = (
-            state.get("pv_yield_today_kwh") is not None
+            __import__("yield_estimates").load_yield_estimates(state).get("weather_today_kwh")
+            is not None
             or state.get("last_weather_fetch")
             or state.get("morning_pv_forecast_kwh") is not None
         )
@@ -1246,7 +1247,12 @@ def build_logic_gate(
                 )
             ),
             live={
-                "pv_today_kwh": _f(state.get("pv_yield_today_kwh"), 1),
+                "pv_today_kwh": _f(
+                    __import__("yield_estimates").load_yield_estimates(state).get(
+                        "weather_today_kwh"
+                    ),
+                    1,
+                ),
                 "pv_tomorrow_kwh": _f(state.get("pv_yield_tomorrow_kwh"), 1),
                 "last_fetch": state.get("last_weather_fetch"),
                 "source_active": oms_route != "idle",

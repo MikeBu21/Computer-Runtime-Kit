@@ -415,18 +415,21 @@ def load_energy_snapshot(base_dir: str) -> Dict[str, Optional[float]]:
         print(f"Ertragsprognose nicht lesbar: {exc}")
         state = {}
 
-    weather = _as_float(state.get("pv_yield_today_kwh"))
+    try:
+        from yield_estimates import load_yield_estimates
+
+        estimates = load_yield_estimates(state)
+    except Exception as exc:
+        print(f"Schätzbibliothek yield_estimates nicht lesbar: {exc}")
+        estimates = {}
+    weather = _as_float(estimates.get("weather_today_kwh"))
     result["weather_today_kwh"] = weather
-    override = state.get("pv_forecast_override") or {}
-    if override.get("active") and override.get("effective_kwh") is not None:
-        result["expected_today_kwh"] = _as_float(override.get("effective_kwh"))
-    else:
-        result["expected_today_kwh"] = weather
+    # Ertrag heute geschätzt ist immer die reine Wetterprognose, nie das Muster.
+    result["expected_today_kwh"] = weather
+    result["pattern_today_kwh"] = _as_float(estimates.get("pattern_kwh"))
     result["expected_tomorrow_kwh"] = _as_float(state.get("pv_yield_tomorrow_kwh"))
 
     result["produced_today_kwh"] = _produced_today_kwh(base_dir)
-    if result["produced_today_kwh"] is None:
-        result["produced_today_kwh"] = _as_float(state.get("live_pv_kwh_actual"))
     return result
 
 
@@ -444,21 +447,25 @@ def _stats_candidates(base_dir: str) -> List[Path]:
 
 
 def _produced_today_kwh(base_dir: str) -> Optional[float]:
-    today = date.today().isoformat()
-    for path in _stats_candidates(base_dir):
-        if not path.is_file():
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if str(data.get("date") or "") != today:
-            continue
-        generation = data.get("generation_kwh") or data.get("generation") or {}
-        produced = _as_float(generation.get("pv"))
-        if produced is not None:
-            return produced
-    return None
+    """Tagesproduktion wie das Kreisdiagramm: Rolle Erzeugung aus dem Stromfluss."""
+    try:
+        from energy_stats_24h import get_stats_24h
+
+        stats = get_stats_24h(base_dir)
+        pie = stats.get("pie_produktion") if isinstance(stats, dict) else None
+        if isinstance(pie, dict) and pie.get("total") is not None:
+            produced = _as_float(pie.get("total"))
+            if produced is not None:
+                return produced
+    except Exception as exc:
+        print(f"Kreisdiagramm-Produktion nicht lesbar: {exc}")
+    try:
+        from control_algorithm.live_data import get_actual_pv_kwh_today
+
+        return _as_float(get_actual_pv_kwh_today(base_dir))
+    except Exception as exc:
+        print(f"Rollenproduktion nicht lesbar: {exc}")
+        return None
 
 
 def _load_curve(base_dir: str) -> Tuple[List[Dict[str, Any]], str]:

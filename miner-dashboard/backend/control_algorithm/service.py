@@ -14,6 +14,7 @@ from control_algorithm.calibration import (
     eta_message,
     maybe_reset_on_config_change,
     maybe_revert_inconsistent_last_calibration,
+    learning_factor_display,
     run_evening_calibration,
     store_morning_forecast,
 )
@@ -115,7 +116,7 @@ def _miner_command_ok(result: Any) -> bool:
     return result is True
 
 
-WEATHER_INTERVAL_SECONDS = 2 * 3600  # alle 2 Stunden frische PV-Prognose
+WEATHER_INTERVAL_SECONDS = 1 * 3600  # stündlich frische PV-Prognose
 # Keine Wetter-/Anker-Schreibung um Mitternacht (Tagessprung / Cache-Label-Fehler)
 WEATHER_MIDNIGHT_QUIET_START_MIN = 23 * 60 + 45  # 23:45
 WEATHER_MIDNIGHT_QUIET_END_MIN = 1 * 60 + 15  # 01:15
@@ -177,6 +178,8 @@ def refresh_weather(config: Dict[str, Any], state: Dict[str, Any], force: bool =
 
         if config.get("has_pv") and float(config.get("pv_kwp") or 0) > 0:
             state["pv_yield_today_kwh"] = result.today_kwh
+            # Fertiger Wetterpunkt. Muster, Override und Sicherheit schreiben ihn nicht um.
+            state["weather_forecast_today_kwh"] = result.today_kwh
             state["pv_yield_tomorrow_kwh"] = result.tomorrow_kwh
             state["pv_yield_day_after_kwh"] = result.day_after_kwh
             state["pv_forecast_today_slots"] = result.today_slots
@@ -189,7 +192,7 @@ def refresh_weather(config: Dict[str, Any], state: Dict[str, Any], force: bool =
             state["pv_forecast_detail"] = result.detail
             if result.cache:
                 state["pv_forecast_cache"] = result.cache
-            # Referenzprognose bei jedem guten Live-Fetch aktualisieren (alle ~2 h),
+            # Referenzprognose bei jedem guten Live-Fetch aktualisieren (stündlich),
             # nie aus Cache-Fallback und nie in der Mitternachts-Ruhezone.
             if (
                 not result.fallback_active
@@ -1866,6 +1869,17 @@ def build_status_payload(
     except Exception:
         effective_today = state.get("pv_yield_today_kwh")
         pace_params = None
+    weather_today = None
+    pattern_today = None
+    try:
+        from yield_estimates import load_yield_estimates
+
+        estimates = load_yield_estimates(state)
+        weather_today = estimates.get("weather_today_kwh")
+        pattern_today = estimates.get("pattern_kwh")
+    except Exception:
+        weather_today = None
+        pattern_today = None
     return {
         "enabled": config.get("enabled"),
         "dry_run": config.get("dry_run", True),
@@ -1877,6 +1891,8 @@ def build_status_payload(
         "pv_kw": live.get("pv_kw"),
         "live_pv_kwh_actual": state.get("live_pv_kwh_actual"),
         "pv_yield_today_kwh": state.get("pv_yield_today_kwh"),
+        "weather_forecast_today_kwh": weather_today,
+        "pattern_kwh": pattern_today,
         "pv_effective_today_kwh": effective_today,
         "pv_yield_tomorrow_kwh": state.get("pv_yield_tomorrow_kwh"),
         "pv_yield_day_after_kwh": state.get("pv_yield_day_after_kwh"),
@@ -1905,6 +1921,7 @@ def build_status_payload(
         "hour_slot_factors": state.get("hour_slot_factors"),
         "pv_forecast_detail": detail,
         "performance_ratio": pr,
+        "learning_factor": learning_factor_display(state),
         "pv_layout": config.get("pv_layout"),
         "pv_kwp_east": config.get("pv_kwp_east"),
         "pv_kwp_west": config.get("pv_kwp_west"),

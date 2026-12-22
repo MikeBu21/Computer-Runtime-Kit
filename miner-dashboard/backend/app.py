@@ -3262,6 +3262,21 @@ def flow_data():
         algo_cfg = load_config()
         flow["role_pv"] = role_overview_yields(algo_state, algo_cfg)
         try:
+            from yield_estimates import load_yield_estimates
+
+            estimates = load_yield_estimates(algo_state)
+            flow["role_pv"]["weather_today_kwh"] = estimates.get("weather_today_kwh")
+            flow["role_pv"]["pattern_kwh"] = estimates.get("pattern_kwh")
+            flow["role_pv"]["assumed_today_kwh"] = estimates.get("weather_today_kwh")
+        except Exception:
+            flow["role_pv"]["weather_today_kwh"] = None
+        try:
+            from control_algorithm.calibration import learning_factor_display
+
+            flow["role_pv"]["learning_factor"] = learning_factor_display(algo_state)
+        except Exception:
+            flow["role_pv"]["learning_factor"] = None
+        try:
             from grundverbrauch_rechner import (
                 _load_state,
                 _state_path,
@@ -3277,7 +3292,6 @@ def flow_data():
                 else None,
             )
             if overlay.get("anomaly_zero"):
-                flow["role_pv"]["assumed_today_kwh"] = 0
                 flow["role_pv"]["anomaly_zero"] = True
                 flow["role_pv"]["anomaly_lines"] = overlay.get("anomaly_lines") or []
         except Exception:
@@ -3285,6 +3299,7 @@ def flow_data():
     except Exception:
         flow["role_pv"] = {
             "assumed_today_kwh": None,
+            "weather_today_kwh": None,
             "pattern_kwh": None,
             "override_active": False,
         }
@@ -3535,6 +3550,14 @@ if __name__ == "__main__":
             print(lib.get("error") or "Rollenbibliothek flow_roles fehlt.", flush=True)
     except Exception as exc:
         print(f"Rollenbibliothek flow_roles fehlt: {exc}", flush=True)
+    try:
+        from yield_estimates import yield_estimates_status
+
+        est = yield_estimates_status()
+        if not est.get("ok"):
+            print(est.get("error") or "Schätzbibliothek yield_estimates fehlt.", flush=True)
+    except Exception as exc:
+        print(f"Schätzbibliothek yield_estimates fehlt: {exc}", flush=True)
     start_energy_stats_thread()
     start_ha_dashboard_thread()
     from energiegemeinschaft_mesh import start_mesh

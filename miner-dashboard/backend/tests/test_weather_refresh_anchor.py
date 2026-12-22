@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Wetter-Fetch 2h + Mitternachtssperre + laufende PV-Referenzprognose."""
+"""Wetter-Fetch 1h + Mitternachtssperre + laufende PV-Referenzprognose."""
 from __future__ import annotations
 
 import unittest
@@ -15,8 +15,8 @@ from control_algorithm.service import (
 
 
 class TestWeatherRefreshAnchor(unittest.TestCase):
-    def test_weather_interval_is_two_hours(self):
-        self.assertEqual(WEATHER_INTERVAL_SECONDS, 2 * 3600)
+    def test_weather_interval_is_one_hour(self):
+        self.assertEqual(WEATHER_INTERVAL_SECONDS, 1 * 3600)
 
     def test_midnight_quiet_window(self):
         self.assertTrue(in_weather_midnight_quiet(datetime(2026, 9, 24, 23, 50)))

@@ -28,11 +28,82 @@ LEARNING_STATE_KEYS = (
     "hour_slot_factors",
     "accuracy_score",
     "days_since_reset",
+    "learning_reset_at",
+    "learning_plant_fingerprint",
     "base_load_scale",
     "battery_efficiency",
     "soc_accuracy_score",
     "soc_days_since_reset",
 )
+
+
+def _as_float(raw: Any, default: float = 1.0) -> float:
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def is_default_performance_ratio(raw: Any) -> bool:
+    return abs(_as_float(raw, 1.0) - 1.0) < 0.0005
+
+
+def is_default_hour_factors(raw: Any) -> bool:
+    if not isinstance(raw, dict) or not raw:
+        return True
+    for value in raw.values():
+        if abs(_as_float(value, 1.0) - 1.0) >= 0.0005:
+            return False
+    return True
+
+
+def last_learned_from_history(history: Any) -> Dict[str, Any]:
+    """Letzter brauchbarer Abend mit gelernten Werten, nicht Ausreißer."""
+    if not isinstance(history, list):
+        return {}
+    for entry in reversed(history):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("excluded") or entry.get("skipped_low_values"):
+            continue
+        if entry.get("skipped_inconsistent_actual") or entry.get("calibration_reverted"):
+            continue
+        pr = entry.get("performance_ratio")
+        hours = entry.get("hour_slot_factors")
+        if pr is None and not hours:
+            continue
+        out: Dict[str, Any] = {}
+        if pr is not None and not is_default_performance_ratio(pr):
+            out["performance_ratio"] = _as_float(pr)
+            out["yield_factor"] = _as_float(pr)
+        if isinstance(hours, dict) and not is_default_hour_factors(hours):
+            out["hour_slot_factors"] = deepcopy(hours)
+        if out:
+            return out
+    return {}
+
+
+def restore_persisted_learning(state: Dict[str, Any], store: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Holt gelernte PR/Stundenfaktoren zurück, wenn der State auf 1,0 gefallen ist."""
+    data = store if isinstance(store, dict) else {}
+    history = state.get("yield_history") or data.get("yield_history") or []
+    learned = last_learned_from_history(history)
+    stored_pr = data.get("performance_ratio")
+    stored_hours = data.get("hour_slot_factors")
+    if stored_pr is not None and not is_default_performance_ratio(stored_pr):
+        learned["performance_ratio"] = _as_float(stored_pr)
+        learned["yield_factor"] = _as_float(data.get("yield_factor", stored_pr))
+    if isinstance(stored_hours, dict) and not is_default_hour_factors(stored_hours):
+        learned["hour_slot_factors"] = deepcopy(stored_hours)
+    # Bewusster Reset: 1,0 bleibt stehen, alte Historie darf das nicht rückgängig machen.
+    if state.get("learning_reset_at") and int(state.get("days_since_reset") or 0) < 14:
+        return state
+    if is_default_performance_ratio(state.get("performance_ratio")) and "performance_ratio" in learned:
+        state["performance_ratio"] = learned["performance_ratio"]
+        state["yield_factor"] = learned.get("yield_factor", learned["performance_ratio"])
+    if is_default_hour_factors(state.get("hour_slot_factors")) and "hour_slot_factors" in learned:
+        state["hour_slot_factors"] = deepcopy(learned["hour_slot_factors"])
+    return state
 
 
 def extract_learning_payload(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -92,6 +163,21 @@ def save_learning_store(state: Dict[str, Any], path: Optional[Path] = None) -> N
                 combined["params"] = params
             merged[key] = combined
             continue
+        # Gelernte PR/Stundenfaktoren nie durch Standard 1,0 überschreiben,
+        # außer nach bewusstem Reset.
+        conscious_reset = bool(state.get("learning_reset_at"))
+        if (
+            not conscious_reset
+            and key in ("performance_ratio", "yield_factor")
+            and is_default_performance_ratio(val)
+        ):
+            if old is not None and not is_default_performance_ratio(old):
+                merged[key] = deepcopy(old)
+                continue
+        if not conscious_reset and key == "hour_slot_factors" and is_default_hour_factors(val):
+            if isinstance(old, dict) and not is_default_hour_factors(old):
+                merged[key] = deepcopy(old)
+                continue
         merged[key] = deepcopy(val)
     tmp = p.with_suffix(p.suffix + ".tmp")
     try:
@@ -162,4 +248,12 @@ def merge_learning_into_state(state: Dict[str, Any], path: Optional[Path] = None
                     state[key] = deepcopy(stored)
             except (TypeError, ValueError):
                 pass
-    return state
+            continue
+        if key in ("performance_ratio", "yield_factor"):
+            if is_default_performance_ratio(current) and not is_default_performance_ratio(stored):
+                state[key] = deepcopy(stored)
+            continue
+        if key in ("hour_slot_factors", "slot_factors"):
+            if is_default_hour_factors(current) and isinstance(stored, dict) and not is_default_hour_factors(stored):
+                state[key] = deepcopy(stored)
+    return restore_persisted_learning(state, store)

@@ -286,9 +286,12 @@ def build_steering_soc_goal_24h(
     except Exception:
         perfect = 0.0
     tomorrow_pv = _f(state.get("pv_yield_tomorrow_kwh"))
-    today_pv = _f(
-        state.get("pv_yield_today_kwh") or state.get("morning_pv_forecast_kwh")
-    )
+    try:
+        from yield_estimates import load_yield_estimates
+
+        today_pv = _f(load_yield_estimates(state).get("weather_today_kwh"))
+    except Exception:
+        today_pv = 0.0
     if perfect > 10 and tomorrow_pv < perfect * 0.55:
         floor_eve = max(floor_eve, min(plan_max, plan_max - 5.0))
     elif perfect > 10 and tomorrow_pv < perfect * 0.75:

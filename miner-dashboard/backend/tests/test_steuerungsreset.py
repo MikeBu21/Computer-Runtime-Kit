@@ -96,6 +96,7 @@ class TestSteuerungsreset(unittest.TestCase):
         self.assertIn('id="steuerungsreset_open"', html)
         self.assertIn('value="archiv"', html)
         self.assertIn('value="sonst_alles"', html)
+        self.assertIn('value="lernen"', html)
         self.assertIn("steuerungsreset_gvr_warn", html)
         self.assertNotIn('value="last"', html)
         self.assertIn('value=""', html)

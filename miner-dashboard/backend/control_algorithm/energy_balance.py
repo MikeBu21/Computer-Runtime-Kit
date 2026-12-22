@@ -2481,7 +2481,7 @@ def _build_miner_budget_breakdown(
             "source_short": f"Wetter · Open-Meteo{risk_note}",
             "help": (
                 f"Erwartete Solar-Erzeugung über den rollierenden 7-Tage-Horizont{risk_note}. "
-                "Quelle: Open-Meteo-Wetterprognose (stündliche kWh, alle ~3 h aktualisiert)."
+                "Quelle: Open-Meteo-Wetterprognose (stündliche kWh, stündlich aktualisiert)."
             ),
         },
         {
@@ -3198,7 +3198,7 @@ def _build_energy_budget_snapshot_for_day(
             "pv_kwh": pv_daily,
             "hydro_kwh": hydro_daily,
             "total_kwh": production_daily_total,
-            "source_note": "Wetter PV (~3 h) + Hydro Wochentagsprofil",
+            "source_note": "Wetter PV (stündlich) + Hydro Wochentagsprofil",
         },
         "production_until_target": {
             "pv_kwh": pv_until,

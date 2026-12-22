@@ -226,11 +226,11 @@ def daily_pv_kwh_for_date(state: Dict[str, Any], d: date, today: Optional[date] 
     offset = (d - today).days
     if offset == 0:
         try:
-            from control_algorithm.pv_pattern_estimate import effective_today_pv_kwh
+            from yield_estimates import weather_today_kwh_or_zero
 
-            return float(effective_today_pv_kwh(state))
+            return float(weather_today_kwh_or_zero(state))
         except Exception:
-            return float(state.get("pv_yield_today_kwh") or 0)
+            return 0.0
     by_date = state.get("pv_forecast_by_date") or {}
     entry = by_date.get(d.isoformat())
     if entry:
@@ -438,7 +438,12 @@ def autonomous_min_soc_targets_for_horizon(
         ref = float(config.get("pv_kwp") or 0) * float(
             config.get("perfect_weather_sun_hours") or 6.0
         )
-    today_pv = float(state.get("pv_yield_today_kwh") or state.get("morning_pv_forecast_kwh") or 0)
+    try:
+        from yield_estimates import weather_today_kwh_or_zero
+
+        today_pv = float(weather_today_kwh_or_zero(state))
+    except Exception:
+        today_pv = 0.0
     tomorrow_pv = float(state.get("pv_yield_tomorrow_kwh") or 0)
 
     day = now.date()

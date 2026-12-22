@@ -2,7 +2,6 @@
 """Live-Daten aus bestehendem Dashboard."""
 from __future__ import annotations
 
-import json
 from typing import Any, Dict, List, Optional
 
 from control_algorithm.config import BACKEND_DIR
@@ -134,22 +133,16 @@ def get_actual_pv_kwh_today(base_dir: Optional[str] = None) -> float:
         from energy_stats_24h import get_stats_24h
 
         stats = get_stats_24h(base)
+        pie = stats.get("pie_produktion") if isinstance(stats, dict) else None
+        if isinstance(pie, dict) and pie.get("total") is not None:
+            return float(pie.get("total") or 0)
         totals = stats.get("totals") or {}
+        if totals.get("produktion_kwh") is not None:
+            return float(totals.get("produktion_kwh") or 0)
         if totals.get("erzeugung_gesamt_kwh") is not None:
             return float(totals.get("erzeugung_gesamt_kwh") or 0)
-        gen = stats.get("generation") or stats.get("generation_kwh") or {}
-        return float(gen.get("pv", 0) or 0) + float(gen.get("hydro", 0) or 0)
     except Exception:
-        from control_algorithm.paths import energy_file
-
-        path = energy_file(base, "energy_stats_24h.json")
-        if path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                g = data.get("generation_kwh") or {}
-                return float(g.get("pv", 0) or 0) + float(g.get("hydro", 0) or 0)
-            except Exception:
-                pass
+        pass
     return 0.0
 
 

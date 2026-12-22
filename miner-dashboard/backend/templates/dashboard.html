@@ -1191,6 +1191,14 @@
       font-size: 0.78rem;
       margin-top: 0.4rem;
     }
+    .role-yield-factor {
+      margin-top: 0.45rem;
+      color: #f4f7fb;
+      font-size: 0.92rem;
+      font-weight: 700;
+    }
+    .role-yield-factor .up { color: #7ddea0; }
+    .role-yield-factor .down { color: #ff8a80; }
     @media (max-width: 700px) {
       .role-yield-grid, .role-peak-row { grid-template-columns: 1fr; }
       .role-yield-value { font-size: 2rem; }
@@ -1348,7 +1356,8 @@
       <div class="role-yield-card">
         <div class="role-sum-label">Ertrag heute (geschätzt)</div>
         <div class="role-yield-value" id="role_yield_assumed">—</div>
-        <div class="role-yield-note" id="role_yield_assumed_note">Was die Steuerung für heute ansetzt, nach Risiko, Dämpfung und Lernfaktoren</div>
+        <div class="role-yield-factor" id="role_yield_factor">Lernfaktor —</div>
+        <div class="role-yield-note" id="role_yield_assumed_note">Reine Wetterprognose für heute, ohne Musterschätzung</div>
       </div>
       <div class="role-yield-card role-yield-pattern">
         <div class="role-sum-label">Musterschätzung</div>
@@ -3098,6 +3107,26 @@
       return (n > 0 ? "+" : "") + body + " kW";
     }
 
+    function formatLearningFactor(raw) {
+      const lf = raw || {};
+      const pr = Number(lf.performance_ratio);
+      const factor = Number.isFinite(pr)
+        ? pr.toLocaleString("de-DE", { minimumFractionDigits: 3, maximumFractionDigits: 3 })
+        : "—";
+      let change = "";
+      if (lf.learned_step && lf.delta_pct != null) {
+        const pct = Math.abs(Number(lf.delta_pct)).toLocaleString("de-DE", {
+          minimumFractionDigits: 0,
+          maximumFractionDigits: 1,
+        });
+        if (lf.direction === "up") change = ' <span class="up">▲ +' + pct + " %</span>";
+        else if (lf.direction === "down") change = ' <span class="down">▼ −' + pct + " %</span>";
+      }
+      const hint = lf.hint || "noch kein Lernschritt";
+      const when = "";
+      return "Lernfaktor " + factor + change + "<div class=\"role-yield-note\">" + hint + when + "</div>";
+    }
+
     function fmtYieldKwh(raw) {
       if (raw === null || raw === undefined || raw === "" || Number.isNaN(Number(raw))) return "—";
       const text = Number(raw).toLocaleString("de-DE", {
@@ -3193,22 +3222,15 @@
       const pattern = document.getElementById("role_yield_pattern");
       const assumedNote = document.getElementById("role_yield_assumed_note");
       if (assumed) {
-        assumed.textContent = yields.anomaly_zero
-          ? fmtYieldKwh(0)
-          : fmtYieldKwh(yields.assumed_today_kwh);
+        assumed.textContent = fmtYieldKwh(yields.weather_today_kwh);
       }
       if (pattern) pattern.textContent = fmtYieldKwh(yields.pattern_kwh);
       if (assumedNote) {
-        if (yields.anomaly_zero) {
-          const lines = yields.anomaly_lines || [];
-          assumedNote.textContent = lines.length
-            ? lines.join(" ")
-            : "Eine Anomalie hat gegriffen. Es wird heute erwartet, dass nichts produziert wird.";
-        } else {
-          assumedNote.textContent = yields.override_active
-            ? "Muster-Override aktiv, danach Risiko und Band-Dämpfung"
-            : "Was die Steuerung für heute ansetzt, nach Risiko, Dämpfung und Lernfaktoren";
-        }
+        assumedNote.textContent = "Reine Wetterprognose für heute, ohne Musterschätzung";
+      }
+      const factorEl = document.getElementById("role_yield_factor");
+      if (factorEl) {
+        factorEl.innerHTML = formatLearningFactor(yields.learning_factor);
       }
       const setKw = (id, key) => {
         const el = document.getElementById(id);

@@ -137,7 +137,7 @@ def collect_subsystem_status(
         "daemon_status": state.get("daemon_status") or "?",
         "last_tick": state.get("last_tick"),
         "last_weather_fetch": state.get("last_weather_fetch"),
-        "pv_today": state.get("pv_yield_today_kwh"),
+        "pv_today": __import__("yield_estimates").load_yield_estimates(state).get("weather_today_kwh"),
         "pv_tomorrow": state.get("pv_yield_tomorrow_kwh"),
         "soc": (live or {}).get("soc_percent") if live else state.get("live_soc"),
         "pv_kw": (live or {}).get("pv_kw") if live else state.get("live_pv_kw"),

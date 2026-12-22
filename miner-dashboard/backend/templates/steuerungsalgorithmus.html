@@ -3620,6 +3620,7 @@
       <div class="yield-card">
         <div style="color: var(--muted); font-size: 0.75rem;">Ertrag heute (geschätzt)</div>
         <strong id="yield_today">—</strong> kWh
+        <div id="yield_learning_factor" style="margin-top:0.35rem;font-size:0.82rem;font-weight:700;">Lernfaktor —</div>
         <div class="yield-pattern-line" id="yield_pattern_line" style="display:none;"></div>
       </div>
       <div class="yield-card">
@@ -4588,6 +4589,26 @@ Früher Alarm möglich · <strong>größer</strong> robuster bei kleinen Anlagen
       const p = iso.split('-');
       if (p.length !== 3) return iso;
       return p[2] + '.' + p[1] + '.';
+    }
+
+    function formatLearningFactor(raw) {
+      const lf = raw || {};
+      const pr = Number(lf.performance_ratio);
+      const factor = Number.isFinite(pr)
+        ? pr.toLocaleString("de-DE", { minimumFractionDigits: 3, maximumFractionDigits: 3 })
+        : "—";
+      let change = "";
+      if (lf.learned_step && lf.delta_pct != null) {
+        const pct = Math.abs(Number(lf.delta_pct)).toLocaleString("de-DE", {
+          minimumFractionDigits: 0,
+          maximumFractionDigits: 1,
+        });
+        if (lf.direction === "up") change = ' <span style="color:#7ddea0">▲ +' + pct + " %</span>";
+        else if (lf.direction === "down") change = ' <span style="color:#ff8a80">▼ −' + pct + " %</span>";
+      }
+      const hint = lf.hint || "noch kein Lernschritt";
+      const when = "";
+      return "Lernfaktor " + factor + change + '<div style="color:var(--muted);font-weight:500;margin-top:0.2rem;">' + hint + when + "</div>";
     }
 
     function escapeHtml(text) {
@@ -7876,10 +7897,12 @@ Früher Alarm möglich · <strong>größer</strong> robuster bei kleinen Anlagen
       fetch('/api/control_algorithm/status').then(function (r) { return r.json(); }).then(function (data) {
         if (!data) return;
           if (window.renderPlantSuggestions) window.renderPlantSuggestions(data.plant_identity);
-          const yt = data.pv_yield_today_kwh;
+          const yt = data.weather_forecast_today_kwh;
           const ym = data.pv_yield_tomorrow_kwh;
           const yda = data.pv_yield_day_after_kwh;
           document.getElementById('yield_today').textContent = yt != null ? yt.toFixed(1) : '—';
+          const lfEl = document.getElementById('yield_learning_factor');
+          if (lfEl) lfEl.innerHTML = formatLearningFactor(data.learning_factor);
           document.getElementById('yield_tomorrow').textContent = ym != null ? ym.toFixed(1) : '—';
           const ydaEl = document.getElementById('yield_day_after');
           if (ydaEl) ydaEl.textContent = yda != null ? yda.toFixed(1) : '—';
