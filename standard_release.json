@@ -1,7 +1,11 @@
 {
   "channel": "standard",
-  "created": "2026-12-27T11:54:02+0100",
+  "created": "2026-12-30T05:09:07+0100",
   "files": {
+    ".rr4-sicherung-20261229-105954/bms_seite.py": "0289ec202a47f9cd513f77ab94562919092bde6b331b63041c19bb3a06be9cc0",
+    ".rr4-sicherung-20261229-105954/sonderbetrieb.py": "eb687751c5f95c002619e1f9e4b191327747805759445423c9cf8352629a77a5",
+    ".rr4-sicherung-20261229-105954/test_bms_netzbezug.py": "b2e687b9c983246412bc84aec1f5f470e4c9fd186cabc779cd6880b24391e40e",
+    ".rr4-sicherung-20261229-105954/test_sonderbetrieb.py": "f23fc02a15efc2e854144f984659b263d3214d25ffa70e067b6a170fbda079be",
     "AGENTS.md": "80cbbeae8bec122292d37f093e879ceae5d45f6625e7582e0b4e93288a4988ce",
     "Desktop/Alles starten.desktop": "85873226fbffe9a8d4f9d3ecee426a588e89740ad2da39dd5a47651e4c7a37ca",
     "Desktop/Alt/marker.desktop": "f8ace2f694c575e9c3b7790aee98e912dc45d7ff9ee587ec90892e8fe32cb619",
@@ -23,7 +27,7 @@
     "miner-dashboard/backend/automation_rules.py": "c6959a240882b4d899262b75dc19df50a2c1182d67eb2068840e925a4ebf7f10",
     "miner-dashboard/backend/billing_month_peak.py": "7e0e1c2aad88e68ef4a5770b0604cb596e588ad659b7c6abec9217094d0d4faa",
     "miner-dashboard/backend/bms_handoff.py": "eeb410dd550845997a53051b7a1b8c6f09da1c19159d7ceff98273ac34f14f10",
-    "miner-dashboard/backend/bms_seite.py": "0289ec202a47f9cd513f77ab94562919092bde6b331b63041c19bb3a06be9cc0",
+    "miner-dashboard/backend/bms_seite.py": "0137fc702664d1501d3d3273b4d00c3fe3d0af4b3bd53703c9c6b1caa58cbe04",
     "miner-dashboard/backend/boersenhandel.py": "eb524fccc0a5bc488b6b7b3e5eb227a8aca6126dd9a8baae5bae9a480773863c",
     "miner-dashboard/backend/boot_repair_after_powerloss.py": "63d1342d95aec431bbc9712931e209867e568714b0c19004e7c6c509d601ab43",
     "miner-dashboard/backend/config/energy_chat_ids.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
@@ -156,7 +160,7 @@
     "miner-dashboard/backend/scheduler.py": "7a737704daf00107cc467599cd50783975950429fe051bc17d40971fb1d7d2c9",
     "miner-dashboard/backend/service_control.py": "b469650ef33dcac24757cbd685901547d3a5079ad714ee223508ecdd4f124303",
     "miner-dashboard/backend/solarman_sensors.py": "9f1764e383d1fdee726f97ac4ac1ad6b249e14186f9724ad9fd24b26c5345b75",
-    "miner-dashboard/backend/sonderbetrieb.py": "eb687751c5f95c002619e1f9e4b191327747805759445423c9cf8352629a77a5",
+    "miner-dashboard/backend/sonderbetrieb.py": "3cc41accbe2194ab6ad570ec0a64bba6fc80352e077bd04c479b4996604f3bdc",
     "miner-dashboard/backend/status.py": "3492cbf8571cdbc8e4198fe20492bc44dea17bbe068d137afdab77a561d8a946",
     "miner-dashboard/backend/telegram_chats.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
     "miner-dashboard/backend/telegram_config.json": "d0007581f748b11075a5cfe2dfdd0fbb19c2bc74bbe4c2050b20a4fc987be68b",
@@ -272,6 +276,7 @@
     "miner-dashboard/backend/tests/test_ram_cache.py": "ad2553b1f88f68a2ae6f0921be8ff40599ce12dacd268f8ae50f3caf35cfdcb5",
     "miner-dashboard/backend/tests/test_read_watchdog.py": "75aec2c6f6331709f27e1fbb830d0dd90f8185a1a599488686185e8ea73d68fe",
     "miner-dashboard/backend/tests/test_reference_anchor.py": "f30398a2adb91e5ab016c7d99c7d8c4a0d83d5745cef321b6defa1f17600578a",
+    "miner-dashboard/backend/tests/test_rr4_bms.py": "4872035b29f3be15fc619e54c90b8a1b5ba17c4c0eda235bc896387ab33454c6",
     "miner-dashboard/backend/tests/test_runtime_locks_toggle.py": "492f60f4099234a7b96046f0f84588457c9ab8aaf9c693ff8df968aa3d38ff39",
     "miner-dashboard/backend/tests/test_save_run_mode.py": "f0eef4f6ffc39d1a34f018cc889e43c4c46ab385f46cc59321b2ecf11e3a8c34",
     "miner-dashboard/backend/tests/test_scheduler_time_crossed.py": "8a4b6551c18a197831501666763dd8554fa463212f2cb4653e4185559de185fd",
@@ -280,7 +285,7 @@
     "miner-dashboard/backend/tests/test_soc_priority_neuron.py": "4d29515efcf6fbd33f7c684d17a2c5502da576d1bd98b487842a8aa23b84776f",
     "miner-dashboard/backend/tests/test_solarman_display.py": "2d378f2e5b257b3cafd6eba28a7c17de5c247a3cfc4335191a994b4399ef845e",
     "miner-dashboard/backend/tests/test_solarman_serial_adopt.py": "e8fe4016d18a9e53933419ec94fab2d1c4584f6bbe1dbcd95b2fac9837d71b21",
-    "miner-dashboard/backend/tests/test_sonderbetrieb.py": "f23fc02a15efc2e854144f984659b263d3214d25ffa70e067b6a170fbda079be",
+    "miner-dashboard/backend/tests/test_sonderbetrieb.py": "c501a7133c3c505facb837f15865082e420e4accffc31c1ed775b1c9c2c94bc1",
     "miner-dashboard/backend/tests/test_status_payload_cache.py": "80030075b2517a901a6d351c08e0c00caa272d2c66c8bf256a6a6d48c7a519aa",
     "miner-dashboard/backend/tests/test_steering_history.py": "056a72be9be23230b8307a07a1c53079179c23db5e051ec8714cac32579afcb3",
     "miner-dashboard/backend/tests/test_steuerungsreset.py": "da17637784ac61d599215ed3f8b5e75be33761e185d5e8aed70a894b298c19a6",
@@ -360,5 +365,5 @@
   },
   "format": 2,
   "notes": "Download nutzt den Soft-Scan: nur Token im Programmcode, und der Scan wird nach jedem Update wiederhergestellt. Der Upload-Scan bleibt streng. Standardwerte ohne persönliche Daten.",
-  "version": 127
+  "version": 128
 }

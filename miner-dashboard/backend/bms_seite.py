@@ -2479,6 +2479,155 @@ def _control_item(item: Dict[str, Any], link: Optional[Dict[str, Any]]) -> Dict[
     return chosen
 
 
+
+AUDIT_FLAGS = ("real_mode", "planning_hold", "manual_off", "release_pending")
+AUDIT_MAX_BYTES = 2 * 1024 * 1024
+AUDIT_SNAPSHOT_SEC = 60.0
+_audit_last_snapshot = 0.0
+_audit_flag_cache: Dict[str, bool] = {}
+
+
+def _audit_path() -> Path:
+    return Path("/home/piminer/minersteuerung/logs/bms_audit.jsonl")
+
+
+def _audit_rotate(path: Path) -> None:
+    try:
+        if path.is_file() and path.stat().st_size >= AUDIT_MAX_BYTES:
+            backup = path.with_name(path.name + ".1")
+            if backup.exists():
+                backup.unlink()
+            path.replace(backup)
+    except OSError:
+        pass
+
+
+def _audit_write(event: Dict[str, Any]) -> None:
+    try:
+        path = _audit_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _audit_rotate(path)
+        row = dict(event)
+        row.setdefault("ts", datetime.now(TZ).isoformat(timespec="seconds"))
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _audit_flag_changes(before: Optional[Dict[str, Any]], after: Optional[Dict[str, Any]], trigger: str) -> None:
+    global _audit_flag_cache
+    previous = dict(_audit_flag_cache)
+    if before:
+        for key in AUDIT_FLAGS:
+            previous[key] = bool(before.get(key))
+    current = {key: bool((after or {}).get(key)) for key in AUDIT_FLAGS}
+    changes = {}
+    for key in AUDIT_FLAGS:
+        if key in previous and previous[key] != current[key]:
+            changes[key] = {"from": previous[key], "to": current[key]}
+        elif key not in previous:
+            continue
+    _audit_flag_cache = current
+    if changes:
+        _audit_write({"kind": "flag", "trigger": trigger, "changes": changes})
+
+
+def _read_audit_registers(settings: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Liest 109, 142, 146, 154-159, 172-177 und 178. Logger belegt: None."""
+    data = settings or {}
+    host = _host(data.get("modbus_host") or data.get("logger_ip"))
+    if not host:
+        return None
+    try:
+        hinted = int(data.get("logger_serial") or 0)
+    except (TypeError, ValueError):
+        hinted = 0
+    if not _logger_io.acquire(blocking=False):
+        return None
+    link: Optional[_LoggerRead] = None
+    try:
+        serial = _serial_for_logger(host, hinted, data, refresh=False)
+        if not serial:
+            return None
+        link = _LoggerRead.connect(data, serial)
+        values: Dict[int, int] = {}
+        for address, count in (
+            (0x006D, 1),
+            (0x008E, 1),
+            (0x0092, 1),
+            (REG_PROGRAM_POWER, PROGRAM_SLOTS),
+            (REG_PROGRAM_CHARGE, PROGRAM_SLOTS),
+            (0x00B2, 1),
+        ):
+            words = link.read_span(address, count, attempts=1, timeout=1.5)
+            for offset, word in enumerate(words):
+                values[address + offset] = int(word)
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    finally:
+        if link is not None:
+            link.close()
+        _logger_io.release()
+    return {
+        "max_discharge_a": values.get(0x006D),
+        "work_mode": values.get(0x008E),
+        "time_of_use": values.get(0x0092),
+        "program_powers": [values.get(REG_PROGRAM_POWER + index) for index in range(PROGRAM_SLOTS)],
+        "program_chargings": [values.get(REG_PROGRAM_CHARGE + index) for index in range(PROGRAM_SLOTS)],
+        "system_work_switch": values.get(0x00B2),
+        "raw": {str(address): value for address, value in values.items()},
+    }
+
+
+def _audit_snapshot_if_due(settings: Optional[Dict[str, Any]] = None) -> None:
+    global _audit_last_snapshot
+    now = time.monotonic()
+    if now - _audit_last_snapshot < AUDIT_SNAPSHOT_SEC:
+        return
+    _audit_last_snapshot = now
+    data = settings or {}
+    regs = None
+    try:
+        regs = _read_audit_registers(data)
+    except Exception:
+        regs = None
+    live = None
+    try:
+        live = read_live()
+    except Exception:
+        live = None
+    _audit_write(
+        {
+            "kind": "snapshot",
+            "trigger": "minute",
+            "bms": {
+                "real_mode": bool(data.get("real_mode")),
+                "planning_hold": bool(data.get("planning_hold")),
+                "manual_off": bool(data.get("manual_off")),
+                "release_pending": bool(data.get("release_pending")),
+                "electrician_restore_done": bool(data.get("electrician_restore_done")),
+                "soc_stop": bool(data.get("soc_stop")),
+                "target_grid_kw": data.get("target_grid_kw"),
+            },
+            "live": {
+                "soc_percent": None if not live else live.get("soc_percent"),
+                "grid_kw": None if not live else live.get("grid_kw"),
+            },
+            "registers": None
+            if not regs
+            else {
+                "109": regs.get("max_discharge_a"),
+                "142": regs.get("work_mode"),
+                "146": regs.get("time_of_use"),
+                "154_159": regs.get("program_powers"),
+                "172_177": regs.get("program_chargings"),
+                "178": regs.get("system_work_switch"),
+            },
+        }
+    )
+
+
 def _persist_settings(data: Dict[str, Any]) -> None:
     stored = {
         "inverter": data["inverter"],
@@ -2712,6 +2861,7 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
     global _release_sent, _release_attempts, _release_cooldown_until, _manual_write_hold
     global _release_pause_until, _soc_floor_released, _needs_release
     data = load_settings()
+    _audit_before = {key: bool(data.get(key)) for key in AUDIT_FLAGS}
     if "inverter" in updates and updates["inverter"] in INVERTERS:
         data["inverter"] = updates["inverter"]
     if "manual_off" in updates:
@@ -2871,6 +3021,7 @@ def save_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
         data["modbus_unit"] = _unit(updates["modbus_unit"])
     data = _apply_ha_link(data)
     _persist_settings(data)
+    _audit_flag_changes(_audit_before, data, "save_settings")
     # Eine gerade bestätigte IP ist schon nach Home Assistant geschrieben.
     # Ein abgelehnter Wechsel darf nicht über die alte MAC doch noch als Erfolg landen.
     if (
@@ -4215,10 +4366,12 @@ def _send_holding(host: str, port: int, unit: int, serial: int, address: int, va
 def _persist_release_flag(pending: bool) -> None:
     """Nur das Freigabe-Flag schreiben. Ein alter Tick darf real_mode nicht zurücksetzen."""
     fresh = load_settings()
+    before = dict(fresh)
     if bool(fresh.get("release_pending")) == bool(pending):
         return
     fresh["release_pending"] = bool(pending)
     _persist_settings(fresh)
+    _audit_flag_changes(before, fresh, "persist_release_flag")
 
 
 def _mark_release_pending(settings: Dict[str, Any]) -> None:
@@ -4298,7 +4451,13 @@ def _observed_gap(regs: Optional[Dict[str, Any]]) -> tuple:
     sell = str((regs or {}).get("solar_sell") or "").strip().lower()
     export_w = str((regs or {}).get("max_export_w") or "").strip()
     discharge_a = str((regs or {}).get("max_discharge_a") or "").strip()
-    return (sell, export_w, discharge_a)
+    powers = (regs or {}).get("program_powers")
+    if isinstance(powers, (list, tuple)):
+        power_key = tuple(str(item) for item in powers)
+    else:
+        power_key = (str((regs or {}).get("program_power") or "").strip(),)
+    tou = str((regs or {}).get("time_of_use") or "").strip()
+    return (sell, export_w, discharge_a, power_key, tou)
 
 
 def _clear_release_block() -> None:
@@ -4356,10 +4515,15 @@ def _expected_register_targets(settings: Optional[Dict[str, Any]]) -> Dict[str, 
     """
     if (settings or {}).get("surplus_charge_hold"):
         return {"max_export_w": 0, "max_discharge_a": _surplus_discharge_a(settings), "solar_sell_on": False}
+    powers = _coerce_program_list((settings or {}).get("program_power"))
+    if not powers:
+        powers = [_idle_tou_power_w(settings)] * PROGRAM_SLOTS
     return {
         "max_export_w": _max_sell_w(settings),
         "max_discharge_a": _max_discharge_a(settings),
         "solar_sell_on": bool(_install_solar_sell(settings)),
+        "program_power": list(powers),
+        "time_of_use": _install_time_of_use(settings),
     }
 
 
@@ -4369,18 +4533,39 @@ def _registers_match_targets(regs: Dict[str, Any], expected: Dict[str, Any]) -> 
     sell_on = _sell_is_on(regs.get("solar_sell"))
     if export_w is None or discharge_a is None or sell_on is None:
         return False
-    return (
+    matched = (
         abs(export_w - float(expected["max_export_w"])) <= 1.0
         and abs(discharge_a - float(expected["max_discharge_a"])) <= 0.0
         and sell_on is bool(expected["solar_sell_on"])
     )
+    if not matched:
+        return False
+    powers = regs.get("program_powers")
+    expected_powers = expected.get("program_power") or []
+    if isinstance(powers, (list, tuple)) and expected_powers:
+        if len(powers) != len(expected_powers):
+            return False
+        for actual, wanted in zip(powers, expected_powers):
+            number = _register_number(actual)
+            if number is None or abs(number - float(wanted)) > 1.0:
+                return False
+    elif not _register_text_missing(regs.get("program_power")) and expected_powers:
+        number = _register_number(regs.get("program_power"))
+        wanted = float(expected_powers[4] if len(expected_powers) > 4 else expected_powers[-1])
+        if number is None or abs(number - wanted) > 1.0 or number <= 1.0:
+            return False
+    if regs.get("time_of_use") not in (None, "") and expected.get("time_of_use") is not None:
+        tou = _register_number(regs.get("time_of_use"))
+        if tou is None or int(tou) != int(expected["time_of_use"]):
+            return False
+    return True
 
 
 def _normalbetrieb_drift(
     settings: Optional[Dict[str, Any]] = None,
     regs: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """True, wenn Exportgrenze, Entladestrom oder Solar Sell nicht zum Soll passen.
+    """True, wenn Exportgrenze, Entladestrom, Solar Sell, Programmleistung oder TOU nicht zum Soll passen.
 
     Der Soll ist das Lade-Soll, solange es gehalten wird, sonst der Elektrikerstand.
     Die Werte kommen aus der direkten Solarman-Lesung.
@@ -4393,10 +4578,9 @@ def _normalbetrieb_drift(
 
 
 def _queue_release_if_drift(settings: Dict[str, Any]) -> bool:
-    """Einmalig Freigabe anstoßen, wenn Exportgrenze, Entladestrom oder Solar Sell nicht zum Soll passen.
+    """Freigabe anstoßen, wenn Export, Entladen, Solar Sell, Programmleistung oder TOU abweichen.
 
-    Der Hintergrundlauf ruft das nur, solange eine Freigabe offen ist. Nach erfolgreicher
-    Verifikation bleibt es still, damit ein späterer Zwangslademodus nicht überschrieben wird.
+    Läuft auch nach electrician_restore_done weiter, damit 0-W-Programmleistung oder abgeschaltetes TOU erkannt und korrigiert wird.
     """
     global _last_drift_release, _last_drift_check, _release_sent
     if settings.get("surplus_charge_hold"):
@@ -4411,6 +4595,17 @@ def _queue_release_if_drift(settings: Dict[str, Any]) -> bool:
         regs = read_register_state()
     except Exception:
         regs = None
+    extra = None
+    try:
+        extra = _read_audit_registers(settings)
+    except Exception:
+        extra = None
+    if extra:
+        regs = dict(regs or {})
+        regs["program_powers"] = extra.get("program_powers")
+        regs["time_of_use"] = extra.get("time_of_use")
+        if extra.get("max_discharge_a") is not None and _register_text_missing(regs.get("max_discharge_a")):
+            regs["max_discharge_a"] = extra.get("max_discharge_a")
     # Unveränderter Abstand nach dem Abbruch bleibt liegen. Neustart ohne Merker,
     # neuer Soll oder ein anderer gelesener Abstand dürfen weiter anstoßen.
     if _release_loop_locked(settings, regs):
@@ -4420,7 +4615,13 @@ def _queue_release_if_drift(settings: Dict[str, Any]) -> bool:
     _clear_release_block()
     _last_drift_release = now
     _release_sent = False
+    settings["electrician_restore_done"] = False
+    try:
+        save_settings({"electrician_restore_done": False})
+    except Exception:
+        pass
     _mark_release_pending(settings)
+    _audit_write({"kind": "drift", "trigger": "normalbetrieb_drift", "release_pending": True})
     return True
 
 
@@ -5978,10 +6179,7 @@ def apply_write(
         keep_cloud = False if restore_electrician else _device_forces_grid_charge(settings, serial, item)
         writes = _release_writes(item, settings, keep_cloud_charge=keep_cloud)
         if not host or not writes:
-            _needs_release = False
-            _release_sent = True
-            _clear_release_pending(settings)
-            return _write_result(False, "Aus. Es wird nichts geschrieben.")
+            return _write_result(False, "Aus. Freigabe bleibt offen: Modbus-Host oder Schreibliste fehlt.")
         peak_flags = _read_peak_flags(item, settings, serial)
         writes = writes + _release_flag_row(item, peak_flags, settings)
         soc_now = _live_soc(live)
@@ -6002,7 +6200,7 @@ def apply_write(
                 writes.append(
                     (int(start), "Battery Grid Charging Start", _purchase_charge_start(float(soc_now)))
                 )
-        elif _soc_limit_blocks(settings, live):
+        else:
             start = item.get("grid_charge_start_register")
             if start is not None:
                 writes.append((int(start), "Battery Grid Charging Start", ELECTRICIAN_GRID_CHARGE_START))
@@ -6360,16 +6558,25 @@ def apply_planning_hold(
             return save_settings({"real_mode": False, "planning_hold": False})
         return settings
     _manual_write_hold = False
+    raw = None
     try:
         from grundverbrauch_rechner import recommended_import_kw
 
-        kw = planning_write_kw(recommended_import_kw(str(BACKEND_DIR)))
+        raw = recommended_import_kw(str(BACKEND_DIR))
     except Exception:
-        kw = None
+        # Lesefehler ist kein fehlender Bezug und schaltet das BMS nicht ab.
+        return settings
+    if raw is None:
+        return settings
+    try:
+        risk_kw = round(float(raw), 2)
+    except (TypeError, ValueError):
+        return settings
+    if risk_kw < PLANNING_MIN_KW:
+        # Unter 0,2 kW nicht abschalten. Letzten Soll definiert halten.
+        return settings
+    kw = planning_write_kw(risk_kw)
     if kw is None:
-        if holding:
-            # Kein Netzspitzen-Zukauf mehr: Schreiben aus, Elektrikerwerte zurück.
-            return save_settings({"real_mode": False, "planning_hold": False})
         return settings
     stopped = _stopped_for_soc(settings, live, now)
     if stopped is not None:
@@ -7348,6 +7555,16 @@ def _read_loop() -> None:
                 text = write.get("write_text") or ""
                 if settings.get("real_mode") or write.get("command_sent") or "Abweichung" in text:
                     _remember(live, plan, write, item["label"])
+            if not settings.get("real_mode"):
+                try:
+                    if _queue_release_if_drift(settings):
+                        settings = load_settings()
+                except Exception:
+                    pass
+            try:
+                _audit_snapshot_if_due(settings)
+            except Exception:
+                pass
             # Einmal pro Takt: echter Hänger, wenn der Register-Snapshot nicht mehr
             # aktualisiert wird (nicht Soll/Last-Abweichung). Bei Zukauf-Halt bleiben
             # Elektrikerwerte unangetastet.

@@ -207,12 +207,19 @@ class SonderbetriebTests(unittest.TestCase):
         return mock.patch.object(bms_seite, "read_holding", side_effect=read)
 
     def _verified_words(self, peak_flags=0x0010):
-        return {
+        words = {
             0x0068: 20,
             0x00BF: 10000,
             0x0082: 0,
             0x00B2: peak_flags,
+            0x008E: 2,
+            0x0092: 255,
+            0x006D: 240,
         }
+        for index in range(6):
+            words[0x009A + index] = 12000
+            words[0x00AC + index] = 1
+        return words
 
     def test_matching_registers_are_not_written(self):
         settings = self._electrician_settings(logger_serial=7)

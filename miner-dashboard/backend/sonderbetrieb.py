@@ -798,25 +798,28 @@ def _read_restore_word(settings: Dict[str, Any], serial: int, address: int) -> i
     ) & 0xFFFF
 
 
-def _verify_electrician_restore(
-    settings: Dict[str, Any],
-    item: Dict[str, Any],
-    serial: int,
-) -> List[str]:
-    """Liest 0x0068, Peak, Netzladen und 0x00B2 und vergleicht mit dem Elektrikerstand."""
+def _restore_program_list(settings: Dict[str, Any], key: str, fallback: int) -> List[int]:
+    raw = settings.get(key)
+    if isinstance(raw, (list, tuple)) and len(raw) == 6:
+        try:
+            return [int(value) for value in raw]
+        except (TypeError, ValueError):
+            pass
+    return [int(fallback)] * 6
+
+
+def _restore_check_rows(settings: Dict[str, Any], item: Dict[str, Any]) -> List[tuple]:
     from bms_seite import (
-        GRID_PEAK_ENABLE_BIT,
-        MICRO_EXPORT_CUTOFF_BIT,
-        _flag_pref,
         _idle_grid_w,
         _idle_peak_w,
+        _idle_tou_power_w,
+        _idle_work_mode,
         _install_grid_charge,
+        _install_time_of_use,
+        _max_discharge_a,
     )
 
-    errors: List[str] = []
-    if not serial:
-        return ["Logger-Seriennummer fehlt, Elektrikerwerte ungeprüft."]
-    checks = []
+    checks: List[tuple] = []
     register = item.get("register")
     if register is not None:
         checks.append((int(register), "Zero Export power", int(_idle_grid_w(settings))))
@@ -826,7 +829,36 @@ def _verify_electrician_restore(
     charge_register = item.get("grid_charge_register")
     if charge_register is not None:
         checks.append((int(charge_register), "Battery Grid Charging", int(_install_grid_charge(settings))))
-    for address, name, wanted in checks:
+    if item.get("work_mode_register") is not None:
+        checks.append((int(item["work_mode_register"]), "Work Mode", int(_idle_work_mode(settings))))
+    if item.get("time_of_use_register") is not None:
+        checks.append((int(item["time_of_use_register"]), "Time of Use", int(_install_time_of_use(settings))))
+    if item.get("max_discharge_register") is not None:
+        checks.append((int(item["max_discharge_register"]), "Battery Max Discharging Current", int(_max_discharge_a(settings))))
+    powers = _restore_program_list(settings, "program_power", _idle_tou_power_w(settings))
+    charges = _restore_program_list(settings, "program_charging", 1)
+    for index in range(6):
+        checks.append((0x009A + index, f"Program {index + 1} Power", powers[index]))
+        checks.append((0x00AC + index, f"Program {index + 1} Charging", charges[index]))
+    return checks
+
+
+def _verify_electrician_restore(
+    settings: Dict[str, Any],
+    item: Dict[str, Any],
+    serial: int,
+) -> List[str]:
+    """Liest Elektrikerwerte inkl. Programmleistung, TOU, Laden, Work Mode und Entladestrom."""
+    from bms_seite import (
+        GRID_PEAK_ENABLE_BIT,
+        MICRO_EXPORT_CUTOFF_BIT,
+        _flag_pref,
+    )
+
+    errors: List[str] = []
+    if not serial:
+        return ["Logger-Seriennummer fehlt, Elektrikerwerte ungeprüft."]
+    for address, name, wanted in _restore_check_rows(settings, item):
         try:
             actual = _read_restore_word(settings, serial, address)
         except OSError as exc:
@@ -852,6 +884,28 @@ def _verify_electrician_restore(
                     f"und Export-Abschaltung {'an' if cutoff_on else 'aus'}"
                 )
     return errors
+
+
+def _rewrite_restore_mismatches(
+    settings: Dict[str, Any],
+    item: Dict[str, Any],
+    serial: int,
+) -> List[tuple]:
+    """Schreibt abweichende Restore-Register gezielt nach."""
+    from bms_seite import _send_verified, _idle_grid_w
+
+    writes: List[tuple] = []
+    for address, name, wanted in _restore_check_rows(settings, item):
+        try:
+            actual = _read_restore_word(settings, serial, address)
+        except OSError:
+            writes.append((int(address), name, int(wanted)))
+            continue
+        if actual != (int(wanted) & 0xFFFF):
+            writes.append((int(address), name, int(wanted)))
+    if writes:
+        _send_verified(settings, serial, writes, _idle_grid_w(settings))
+    return writes
 
 
 def _mark_electrician_restore_done(settings: Dict[str, Any]) -> None:
@@ -921,7 +975,12 @@ def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None)
         if not errors:
             _mark_electrician_restore_done(settings)
             return {"ok": True, "wrote": False, "message": ""}
-        # Abweichung bei Peak oder 0x00B2: nicht als erledigt werten, sondern schreiben.
+        rewritten = _rewrite_restore_mismatches(settings, item, serial)
+        errors = _verify_electrician_restore(settings, item, serial)
+        if not errors:
+            _mark_electrician_restore_done(settings)
+            return {"ok": True, "wrote": bool(rewritten), "message": "Abweichende Elektrikerwerte nachgeschrieben."}
+        # Abweichung bleibt: nicht als erledigt werten, sondern vollständig schreiben.
 
     writes = _release_writes(item, settings, keep_cloud_charge=False)
     peak_flags = _read_peak_flags(item, settings, serial) if serial else None
@@ -943,6 +1002,12 @@ def restore_electrician_if_idle(settings: Dict[str, Any], registers: Any = None)
         wrote = True
         last_message = str(result.get("write_text") or "")
         errors = _verify_electrician_restore(settings, item, serial)
+        if errors:
+            rewritten = _rewrite_restore_mismatches(settings, item, serial)
+            if rewritten:
+                wrote = True
+                last_message = (last_message + " Nachgeschrieben: " + ", ".join(name for _a, name, _v in rewritten)).strip()
+            errors = _verify_electrician_restore(settings, item, serial)
         if result.get("command_sent") and not errors:
             _mark_electrician_restore_done(settings)
             return {
