@@ -718,21 +718,22 @@ class LockTests(unittest.TestCase):
         self.assertEqual(blocked["kw"], 0.0)
         self.assertEqual(open_room["kw"], 0.75)
 
-    def test_forward_doubled_48h_load_raises_setpoint(self):
+    def test_forward_load_uses_weekday_profile_unmixed(self):
         from grundverbrauch_rechner import blend_forward_load_kwh, forward_purchase_kw
 
-        calm = blend_forward_load_kwh(17, 17, 17)
-        surge = blend_forward_load_kwh(17, 17, 34)
-        self.assertAlmostEqual(calm, 17.0)
-        self.assertAlmostEqual(surge, 0.70 * 34 + 0.20 * 17 + 0.10 * 17)
-        # Ohne PV-Gutschrift folgt der Soll der höheren Last ohne Leistungsdeckel.
+        # Mittwoch 115 kWh bleibt 115, auch wenn 48 Stunden nur 48 kWh zeigen.
+        self.assertAlmostEqual(blend_forward_load_kwh(70, 115, 48), 115.0)
+        self.assertAlmostEqual(blend_forward_load_kwh(17, 17, 34), 17.0)
+        self.assertAlmostEqual(blend_forward_load_kwh(21.8, 21.8, 27.13), 21.8)
+        # Ohne Wochentagsprofil gilt das 7-Tage-Mittel, weiter ohne 48-Stunden-Anteil.
+        self.assertAlmostEqual(blend_forward_load_kwh(19, None, 48), 19.0)
         out = forward_purchase_kw(
             soc_percent=35,
             storage_kwh=41,
             min_soc_percent=35,
-            daily_base_kwh=17,
-            weekday_kwh=17,
-            recent_48h_kwh=34,
+            daily_base_kwh=70,
+            weekday_kwh=115,
+            recent_48h_kwh=48,
             base_load_scale=1.0,
             tomorrow_pv_kwh=0.0,
             day_after_pv_kwh=0.0,
@@ -741,8 +742,8 @@ class LockTests(unittest.TestCase):
             daylight=False,
             max_soc_percent=95,
         )
+        self.assertEqual(out["load_kwh"], 115.0)
         self.assertGreater(out["kw"], 1.0)
-        self.assertEqual(out["kw"], 1.2)
         self.assertIsNone(out["cap_kw"])
         self.assertNotEqual(out["kw"], 12.0)
         self.assertEqual(out["band_factor"], 1.0)

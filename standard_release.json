@@ -1,11 +1,13 @@
 {
   "channel": "standard",
-  "created": "2026-12-30T05:09:07+0100",
+  "created": "2026-12-30T05:33:57+0100",
   "files": {
     ".rr4-sicherung-20261229-105954/bms_seite.py": "0289ec202a47f9cd513f77ab94562919092bde6b331b63041c19bb3a06be9cc0",
     ".rr4-sicherung-20261229-105954/sonderbetrieb.py": "eb687751c5f95c002619e1f9e4b191327747805759445423c9cf8352629a77a5",
     ".rr4-sicherung-20261229-105954/test_bms_netzbezug.py": "b2e687b9c983246412bc84aec1f5f470e4c9fd186cabc779cd6880b24391e40e",
     ".rr4-sicherung-20261229-105954/test_sonderbetrieb.py": "f23fc02a15efc2e854144f984659b263d3214d25ffa70e067b6a170fbda079be",
+    ".verbrauch-sicherung-20261230-052223/grundverbrauch_rechner.py": "ef312acfc04b5fd8670290af87e792767a9354353ba4bee798d1fd34239c037d",
+    ".verbrauch-sicherung-20261230-052223/tests/test_grundverbrauch_rechner.py": "ec79db79a109c3b1489a0aa8f3332b4b146479949db232410df09bdf5ac25471",
     "AGENTS.md": "80cbbeae8bec122292d37f093e879ceae5d45f6625e7582e0b4e93288a4988ce",
     "Desktop/Alles starten.desktop": "85873226fbffe9a8d4f9d3ecee426a588e89740ad2da39dd5a47651e4c7a37ca",
     "Desktop/Alt/marker.desktop": "f8ace2f694c575e9c3b7790aee98e912dc45d7ff9ee587ec90892e8fe32cb619",
@@ -134,7 +136,7 @@
     "miner-dashboard/backend/flow_roles.py": "3bda0e7b28f3156139abc5d64d2b835eabb03a268f5cac564dfb87ad40966051",
     "miner-dashboard/backend/goe_charger.py": "eff20d3208b8fb46ac58db93597b09a880a790eb6a2413015dfcd61586bbca8e",
     "miner-dashboard/backend/gpio_pins.py": "490a722b91b9dc440a6cd90b662c1bc9ed3dbb45b6680a79cc3022422ce948b3",
-    "miner-dashboard/backend/grundverbrauch_rechner.py": "ef312acfc04b5fd8670290af87e792767a9354353ba4bee798d1fd34239c037d",
+    "miner-dashboard/backend/grundverbrauch_rechner.py": "c0f8eec602d6a918f51f300b3284ba6fc68548be11307237b5e0566ba27b3c61",
     "miner-dashboard/backend/ha_device_control.py": "e1174a65d73eaff28ce75dd2d886d963ecd99cd50edb3fa48e664dfec9062635",
     "miner-dashboard/backend/ha_devices.json": "00ec972c5bf7f345c9fd2a816e7d79aea1132a26cd516a026a7e645ea1fc3b48",
     "miner-dashboard/backend/ha_entity_mapping.py": "9d84988a6d6e51f81b998ce213725e310aed4a17f49b0d9c5e8e32de0fb678c8",
@@ -241,7 +243,7 @@
     "miner-dashboard/backend/tests/test_fleet_berichte.py": "88d72acbba78a403d491bdc41710f4c717b552db01293090c4d48ed75d9eb411",
     "miner-dashboard/backend/tests/test_flow_roles.py": "a72367bb4886a1fab254dd96d72b10f065d4375d3888bd71d2b430631e145421",
     "miner-dashboard/backend/tests/test_goe_ueberschuss.py": "75e71af48348e9c2a19709d333531f89f671ec8aa3c51c9674d8542d255363df",
-    "miner-dashboard/backend/tests/test_grundverbrauch_rechner.py": "ec79db79a109c3b1489a0aa8f3332b4b146479949db232410df09bdf5ac25471",
+    "miner-dashboard/backend/tests/test_grundverbrauch_rechner.py": "c5c3e41967c250a11df14cdbfe96f6c555bcdc2e1eddbdc47283bebcbd68b408",
     "miner-dashboard/backend/tests/test_hard_soc_limits.py": "b1c67afdac46e0fcb193fbad1e7e7aa2acbd2816717e53cd139c444f90e788dd",
     "miner-dashboard/backend/tests/test_health_monitor.py": "401100666c02babfc8f38a5fb97973810d14cf4dbd5986404f07e2dcc3e08658",
     "miner-dashboard/backend/tests/test_ip_recovery_streak.py": "14c50087e51ed8949996ec55c66e84a5223eb06df2c1c7a45226572b4b420390",
@@ -365,5 +367,5 @@
   },
   "format": 2,
   "notes": "Download nutzt den Soft-Scan: nur Token im Programmcode, und der Scan wird nach jedem Update wiederhergestellt. Der Upload-Scan bleibt streng. Standardwerte ohne persönliche Daten.",
-  "version": 128
+  "version": 129
 }

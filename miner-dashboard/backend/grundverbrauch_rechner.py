@@ -73,7 +73,7 @@ CLEAR_DAYLIGHT_SUN = 0.45
 WEATHER_SWING = 0.50
 WEATHER_FACTOR_MIN = 0.85
 WEATHER_FACTOR_MAX = 1.35
-# Dauer-Zukauf voraus: Lastmischung, zwei Plateaus, Glättung.
+# Dauer-Zukauf voraus: Last aus dem Wochentagsprofil, zwei Plateaus, Glättung.
 FORWARD_LOOKBACK_DAYS = 7
 # Tag-Gutschrift: noch erwarteter Rest von heute voll, morgen 0,6, übermorgen 0,4.
 # Dieselbe Mischung gilt für Empfohlener Zukauf und Rest der letzten Tage.
@@ -92,7 +92,8 @@ REST_SOC_SETPOINT_MAX = 95.0
 REST_BV_RISK_MAX = 100.0
 REST_TOTAL_RISK_DEFAULT = 100.0
 REST_TOTAL_RISK_MAX = 200.0
-# Normal 50/35/15. Liegt die 48-Stunden-Last über dem 1,5-fachen des Wochentags: 70/20/10.
+# Planung nimmt das Wochentagsprofil unvermischt. Die alten Mischgewichte
+# bleiben nur, damit vorhandene Importe nicht brechen.
 FORWARD_RECENT_WEIGHT = 0.50
 FORWARD_WEEKDAY_WEIGHT = 0.35
 FORWARD_WEEK_WEIGHT = 0.15
@@ -1921,42 +1922,15 @@ def blend_forward_load_kwh(
     weekday_kwh: Optional[float] = None,
     recent_48h_kwh: Optional[float] = None,
 ) -> Optional[float]:
-    """Tageslast aus 48 Stunden, gleichem Wochentag und 7-Tage-Mittel.
+    """Tageslast für die Planung: Wochentagsprofil unvermischt.
 
-    recent_48h_kwh und weekday_kwh sind schon auf 24 Stunden hochgerechnet.
-    Fehlt ein Teil, werden die Gewichte der vorhandenen Teile neu normiert.
+    recent_48h_kwh bleibt in der Signatur, fließt aber nicht in die Last.
+    Fehlt das Wochentagsprofil, gilt das 7-Tage-Mittel ohne Mischung.
     """
-    week = _optional_kwh(week_kwh)
     weekday = _optional_kwh(weekday_kwh)
-    recent = _optional_kwh(recent_48h_kwh)
-    if recent is None and weekday is None:
-        return week
-    surge = (
-        recent is not None
-        and weekday is not None
-        and recent > FORWARD_SURGE_RATIO * weekday
-    )
-    if surge:
-        weights = (
-            FORWARD_SURGE_RECENT_WEIGHT,
-            FORWARD_SURGE_WEEKDAY_WEIGHT,
-            FORWARD_SURGE_WEEK_WEIGHT,
-        )
-    else:
-        weights = (FORWARD_RECENT_WEIGHT, FORWARD_WEEKDAY_WEIGHT, FORWARD_WEEK_WEIGHT)
-    pieces: List[Tuple[float, float]] = []
-    if recent is not None:
-        pieces.append((weights[0], recent))
     if weekday is not None:
-        pieces.append((weights[1], weekday))
-    if week is not None:
-        pieces.append((weights[2], week))
-    if not pieces:
-        return None
-    weight = sum(item[0] for item in pieces)
-    if weight <= 0:
-        return None
-    return sum(item[0] * item[1] for item in pieces) / weight
+        return weekday
+    return _optional_kwh(week_kwh)
 
 
 def recent_48h_daily_kwh(
@@ -2429,7 +2403,7 @@ def forward_purchase_kw(
 
     Die vier Rest-Regler ändern kw nicht. Sie stecken nur in new_risk_kw.
 
-    Last = Mischung aus 48 Stunden, Wochentag und 7-Tage-Mittel, mal base_load_scale.
+    Last = Wochentagsprofil unvermischt, mal base_load_scale.
     Zukauf = (Last − PV-Gutschrift − Speicher über dem Pufferband) / 24, Tag und Nacht.
     Am Tag mit day_production_kwh (Ertrag heute geschätzt aus der Rollenübersicht)
     ist die PV-Gutschrift genau dieser Tageswert. Sonst: Horizonte-Mischung
@@ -3818,8 +3792,8 @@ def get_report(base_dir: str) -> Dict[str, Any]:
                 else "PV-Gutschrift am Tag = Ertrag heute geschätzt aus der Rollenübersicht. "
             )
             report["formula"] = (
-                "Empfohlener Zukauf: Last aus den letzten 48 Stunden, dem gleichen Wochentag "
-                "und dem 7-Tage-Mittel, mal base_load_scale. "
+                "Empfohlener Zukauf: Last aus dem Wochentagsprofil unvermischt, "
+                "mal base_load_scale. "
                 + algo_note
                 + "Nachts Last/24 ohne PV-Tagesgutschrift (nur Horizont morgen/übermorgen). "
                 "Tags (Last minus Ertrag heute geschätzt minus Speicher über dem Pufferband) / 24. "
